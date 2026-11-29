@@ -626,6 +626,33 @@ def _push_payload(outcome: ExecutionOutcome) -> dict[str, object]:
     }
 
 
+async def _record_unified_completion(
+    module_id: int, outcome: ExecutionOutcome, trigger: str
+) -> None:
+    """Submit a scheduled module completion to the unified pool immediately.
+
+    This is deliberately separate from notification rendering so a push
+    template/config failure cannot prevent the pool row from being written.
+    """
+    if trigger != TRIGGER_SCHEDULE:
+        return
+    try:
+        async with SessionLocal() as db:
+            module = await db.get(Module, module_id)
+            if module is None or not bool(module.push_unified):
+                return
+        details = _push_payload(outcome).get("details", "")
+        await record_unified_result(
+            module_id,
+            status=outcome.status,
+            message=outcome.message,
+            details=details,
+            trigger=trigger,
+        )
+    except Exception:
+        logger.exception("写入统一推送池失败（模块 %s）", module_id)
+
+
 async def _send_execution_notification(
     module_id: int, outcome: ExecutionOutcome, duration_ms: int, trigger: str
 ) -> None:
@@ -655,13 +682,6 @@ async def _send_execution_notification(
         if push_unified:
             if push_independent:
                 logger.info("模块 %s 同时开启两种推送，统一推送优先", module_id)
-            await record_unified_result(
-                module_id,
-                status=outcome.status,
-                message=outcome.message,
-                details=payload.get("details", ""),
-                trigger=trigger,
-            )
             return
         if push_independent or legacy_enabled:
             result = await send_independent_module(
@@ -730,6 +750,7 @@ async def _execute(
                 log_id, outcome.status, redact_text(outcome.message), duration_ms
             )
             if not cancelled:
+                await _record_unified_completion(module_id, outcome, trigger)
                 await _send_execution_notification(
                     module_id, outcome, duration_ms, trigger
                 )

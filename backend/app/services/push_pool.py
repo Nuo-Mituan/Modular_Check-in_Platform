@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 
 from .push_delivery import (
@@ -79,6 +79,35 @@ async def configure_daily_batch(cycle_id: str | None = None):
     return batch
 
 
+async def _flush_early_if_complete(cycle_id: str) -> None:
+    """Flush as soon as every expected module has a terminal pool result."""
+    from sqlalchemy import func, select
+
+    from ..models import PushBatch, PushPool
+
+    async with SessionLocal() as db:
+        batch = await db.scalar(
+            select(PushBatch).where(PushBatch.cycle_id == cycle_id)
+        )
+        if batch is None or batch.status != BATCH_PENDING or batch.expected_count <= 0:
+            return
+        pending = await db.scalar(
+            select(func.count())
+            .select_from(PushPool)
+            .where(
+                PushPool.cycle_id == cycle_id,
+                PushPool.status == POOL_PENDING,
+            )
+        )
+        if pending:
+            return
+        # Make the normal main-trigger guard eligible without waiting for the
+        # per-module execution timeout deadline.
+        batch.trigger_at = datetime.now(timezone.utc)
+        await db.commit()
+    await flush_batch(cycle_id, mode=FLUSH_MAIN)
+
+
 async def record_unified_result(
     module_id: int,
     *,
@@ -142,6 +171,9 @@ async def record_unified_result(
                         ),
                     )
                     await outbox_db.commit()
+
+    if decision.applied:
+        await _flush_early_if_complete(cycle_id)
 
 
 __all__ = [

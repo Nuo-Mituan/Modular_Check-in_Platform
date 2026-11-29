@@ -719,6 +719,44 @@ def _count_cleanup_events(events: list[dict[str, object]], stats: FlushStats) ->
             stats.expired += 1
 
 
+async def _due_batch_state(
+    cycle_id: str, now: datetime, all_skipped: bool = False
+) -> tuple[datetime | None, datetime | None, str] | None:
+    """Load a batch and settings only when its stored trigger/timeout is due."""
+    async with SessionLocal() as db:
+        stored = await db.scalar(
+            select(PushBatch).where(PushBatch.cycle_id == cycle_id)
+        )
+        if stored is None:
+            return None
+        status = stored.status
+        if all_skipped and status == BATCH_PENDING:
+            # All-skipped batches finalize without a time-based trigger.
+            return None, None, status
+        trigger_at = stored.trigger_at
+        timeout_at = stored.timeout_at
+        main_due = (
+            status == BATCH_PENDING
+            and trigger_at is not None
+            and now >= trigger_at.astimezone(timezone.utc)
+        )
+        timeout_due = (
+            status in {BATCH_PENDING, BATCH_FAILED}
+            and timeout_at is not None
+            and now >= timeout_at.astimezone(timezone.utc)
+        )
+        if not main_due and not timeout_due:
+            return None
+        timeout_settings = await load_unified_settings(db)
+        computed_timeout = _timeout_at_for_cycle(
+            cycle_id, trigger_at, timeout_settings
+        )
+        if stored.timeout_at != computed_timeout:
+            stored.timeout_at = computed_timeout
+            await db.commit()
+        return trigger_at, computed_timeout, status
+
+
 async def flush_due_batches() -> FlushStats:
     """Sweep persisted batches and execute due main/timeout deliveries."""
     await drain_outbox()
@@ -733,22 +771,10 @@ async def flush_due_batches() -> FlushStats:
     for batch, all_skipped in batches:
         cycle_id = batch.cycle_id
         try:
-            async with SessionLocal() as db:
-                stored = await db.scalar(
-                    select(PushBatch).where(PushBatch.cycle_id == cycle_id)
-                )
-                if stored is None:
-                    continue
-                timeout_settings = await load_unified_settings(db)
-                computed_timeout = _timeout_at_for_cycle(
-                    cycle_id, stored.trigger_at, timeout_settings
-                )
-                if stored.timeout_at != computed_timeout:
-                    stored.timeout_at = computed_timeout
-                    await db.commit()
-                trigger_at = stored.trigger_at
-                timeout_at = stored.timeout_at
-                status = stored.status
+            due = await _due_batch_state(cycle_id, now, all_skipped)
+            if due is None:
+                continue
+            trigger_at, timeout_at, status = due
             if all_skipped and status == BATCH_PENDING:
                 await flush_batch(cycle_id, mode=FLUSH_MAIN)
                 async with SessionLocal() as db:
@@ -794,5 +820,6 @@ async def flush_due_batches() -> FlushStats:
         except Exception:
             stats.failed += 1
             logger.exception("统一推送批次检查失败：%s", cycle_id)
-    await drain_outbox()
+    if batches:
+        await drain_outbox()
     return stats

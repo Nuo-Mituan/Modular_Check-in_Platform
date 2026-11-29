@@ -30,6 +30,9 @@
 
 ### Fixed
 
+- 统一推送增加“全部模块已完成立即触发”，同时保留 execution_timeout 主触发/兜底条件。
+- 定时执行完成结果由执行器直接写入 push_pool，与通知渲染解耦，不依赖 sweep 采集。
+- 提前发送成功后进入 sent 终态，阻止主触发/超时兜底重复推送。
 - 修复 ruff F/E9 与 Python 3.13 目标下的 mypy 类型问题。
 - 修复 import-linter CI 无效安装步骤。
 

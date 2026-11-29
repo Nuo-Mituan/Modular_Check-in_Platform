@@ -67,6 +67,19 @@ async def _add_modules(*modules: Module) -> list[int]:
         return [module.id for module in modules]
 
 
+async def _set_pool_status(cycle_id: str, module_id: int, status: str) -> None:
+    async with SessionLocal() as db:
+        row = await db.scalar(
+            select(PushPool).where(
+                PushPool.cycle_id == cycle_id,
+                PushPool.module_id == module_id,
+            )
+        )
+        assert row is not None
+        row.status = status
+        await db.commit()
+
+
 @pytest.fixture
 def fast_retries(monkeypatch):
     old_attempts = settings.push_retry_attempts
@@ -157,14 +170,7 @@ async def test_flush_clears_pool_idempotent_and_manual_after_flush(fast_retries)
     module = _module(cycle="daily")
     (module_id,) = await _add_modules(module)
     await push_pool.ensure_batch(cycle)
-    await push_pool.record_unified_result(
-        module_id,
-        status="success",
-        message="签到成功",
-        details="账号 1 成功",
-        trigger="schedule",
-        cycle_id=cycle,
-    )
+    await _set_pool_status(cycle, module_id, "success")
     assert await push_pool.flush_batch(cycle) is True
     async with SessionLocal() as db:
         batch = await db.scalar(
@@ -227,14 +233,7 @@ async def test_skip_manual_override_and_skip_notice(fast_retries) -> None:
     skipped_id, executed_id = await _add_modules(skipped, executed)
     await push_pool.ensure_batch(cycle)
     settings.push_skip_notice = False
-    await push_pool.record_unified_result(
-        executed_id,
-        status="success",
-        message="正常签到",
-        details="one",
-        trigger="schedule",
-        cycle_id=cycle,
-    )
+    await _set_pool_status(cycle, executed_id, "success")
     assert await push_pool.flush_batch(cycle) is True
     async with SessionLocal() as db:
         batch = await db.scalar(
@@ -312,14 +311,7 @@ async def test_flush_failure_clears_body_and_keeps_summary(monkeypatch) -> None:
     settings.push_retry_attempts = 1
     settings.push_retry_base_seconds = 0
     try:
-        await push_pool.record_unified_result(
-            module_id,
-            status="failed",
-            message="签到失败",
-            details="error",
-            trigger="schedule",
-            cycle_id=cycle,
-        )
+        await _set_pool_status(cycle, module_id, "failed")
     finally:
         settings.push_retry_attempts = old_attempts
         settings.push_retry_base_seconds = old_base
@@ -365,7 +357,6 @@ async def test_concurrent_results_only_one_summary(fast_retries) -> None:
             cycle_id=cycle,
         ),
     )
-    assert await push_pool.flush_batch(cycle) is True
     async with SessionLocal() as db:
         batch = await db.scalar(
             select(PushBatch).where(PushBatch.cycle_id == cycle)
@@ -480,7 +471,6 @@ async def test_concurrent_retention_flush_and_supplement_no_deadlock(fast_retrie
             )
 
         await asyncio.wait_for(asyncio.gather(trim(), flush()), timeout=10)
-        assert await push_pool.flush_batch(cycle) is True
         async with SessionLocal() as db:
             batch = await db.scalar(
                 select(PushBatch).where(PushBatch.cycle_id == cycle)
@@ -588,6 +578,7 @@ async def test_timeout_fallback_marks_unfinished_and_warns(fast_retries) -> None
         trigger="schedule",
         cycle_id=cycle,
     )
+    fast_retries.clear()
     async with SessionLocal() as db:
         batch = await db.scalar(
             select(PushBatch).where(PushBatch.cycle_id == cycle)
@@ -1309,3 +1300,152 @@ async def test_manual_terminal_late_result_has_no_supplement_audit() -> None:
             )
         )
         assert count == 0
+
+
+@pytest.mark.asyncio
+async def test_all_modules_done_flushes_before_main_trigger(monkeypatch) -> None:
+    from app.services.push_delivery import SendOutcome
+
+    await init_db()
+    await _disable_pool_modules()
+    cycle = "2026-11-30"
+    first = _module(cycle="daily")
+    second = _module(cycle="daily")
+    first_id, second_id = await _add_modules(first, second)
+    await push_pool.ensure_batch(cycle)
+    async with SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None
+        batch.trigger_at = datetime.now(timezone.utc) + timedelta(hours=3)
+        first_row = await db.scalar(
+            select(PushPool).where(
+                PushPool.cycle_id == cycle, PushPool.module_id == first_id
+            )
+        )
+        assert first_row is not None
+        first_row.status = "success"
+        await db.commit()
+    sent: list[str] = []
+
+    async def fake_send(db, batch, summary, *, config, timeout=False):
+        sent.append(batch.cycle_id)
+        return config, SendOutcome(sent=True)
+
+    monkeypatch.setattr(push_delivery, "_send_summary", fake_send)
+    await push_pool.record_unified_result(
+        second_id,
+        status="success",
+        message="done",
+        details="done",
+        trigger="schedule",
+        cycle_id=cycle,
+    )
+    assert sent == [cycle]
+    async with SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None and batch.status == "sent"
+
+
+@pytest.mark.asyncio
+async def test_scheduled_completion_writes_unified_pool_immediately(monkeypatch) -> None:
+    from app.services import execution
+    from app.services.execution import ExecutionOutcome, _record_unified_completion
+
+    await init_db()
+    await _disable_pool_modules()
+    module = _module(cycle="daily")
+    (module_id,) = await _add_modules(module)
+    calls: list[tuple] = []
+
+    async def fake_record(module_id_arg, **kwargs):
+        calls.append((module_id_arg, kwargs))
+
+    monkeypatch.setattr(execution, "record_unified_result", fake_record)
+    outcome = ExecutionOutcome(status="success", message="完成")
+    await _record_unified_completion(module_id, outcome, "schedule")
+    assert calls and calls[0][0] == module_id
+    assert calls[0][1]["trigger"] == "schedule"
+    await _record_unified_completion(module_id, outcome, "manual")
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_early_flush_blocks_timeout_fallback(fast_retries) -> None:
+    await init_db()
+    await _disable_pool_modules()
+    cycle = "2026-12-01"
+    module = _module(cycle="daily")
+    (module_id,) = await _add_modules(module)
+    await push_pool.ensure_batch(cycle)
+    async with SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None
+        batch.trigger_at = datetime.now(timezone.utc) + timedelta(hours=2)
+        await db.commit()
+    await push_pool.record_unified_result(
+        module_id,
+        status="success",
+        message="done",
+        details="done",
+        trigger="schedule",
+        cycle_id=cycle,
+    )
+    assert len(fast_retries) == 1
+    async with SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None
+        batch.timeout_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        await db.commit()
+    await push_pool.flush_due_batches()
+    assert len(fast_retries) == 1
+    async with SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None and batch.status == "sent"
+
+
+@pytest.mark.asyncio
+async def test_sweep_skips_settings_for_future_batch(monkeypatch) -> None:
+    await init_db()
+    await _disable_pool_modules()
+    cycle = datetime.now(settings.timezone_info).date().isoformat()
+    module = _module(cycle="daily")
+    await _add_modules(module)
+    await push_pool.ensure_batch(cycle)
+    async with SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None
+        batch.trigger_at = datetime.now(timezone.utc) + timedelta(hours=2)
+        batch.timeout_at = None
+        await db.commit()
+    calls = 0
+
+    async def forbidden(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("unified settings should not be loaded before trigger")
+
+    monkeypatch.setattr("app.services.push_delivery.load_unified_settings", forbidden)
+    await push_pool.flush_due_batches()
+    assert calls == 0
+
+
+@pytest.mark.asyncio
+async def test_sweep_skips_final_drain_when_idle(monkeypatch) -> None:
+    from sqlalchemy import delete
+
+    await init_db()
+    await _disable_pool_modules()
+    async with SessionLocal() as db:
+        await db.execute(delete(PushPool))
+        await db.execute(delete(PushBatch))
+        await db.commit()
+    calls = 0
+
+    async def fake_drain(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return 0
+
+    monkeypatch.setattr("app.services.push_delivery.drain_outbox", fake_drain)
+    await push_pool.flush_due_batches()
+    assert calls == 1
