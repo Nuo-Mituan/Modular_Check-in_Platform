@@ -8,6 +8,10 @@
 - 开发依赖升级为 pytest 9.2.0 + pytest-asyncio 1.5.0，修复安装冲突。
 - Pillow/redis/hypothesis 下限提升到具备 cp313 wheel 的版本。
 
+### Tests
+
+- 固定长链路 API 集成测试时钟，消除跨午夜偶发失败；新增 freezegun。
+
 ### Backend
 
 - FastAPI 0.165.0、Uvicorn 0.55.0、SQLAlchemy 2.1.9、aiosqlite 0.22.1。
@@ -22,6 +26,7 @@
 - Vite 8.4.0、@vitejs/plugin-vue 6.0.11、Vitest 5.1.2、jsdom 31.0.1。
 - 适配 Vite 8/Rolldown 的 manualChunks 配置，Node 要求 >=22.22.2。
 - Element Plus 按需组件导入并移除全量图标注册，vendor JS 体积约减半。
+- 抽取共享 Vite 插件配置，Vitest 与生产构建共用 Element Plus 自动解析。
 
 ### Fixed
 

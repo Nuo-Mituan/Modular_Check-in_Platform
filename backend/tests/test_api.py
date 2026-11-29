@@ -64,8 +64,17 @@ async def wait_for_log(client: AsyncClient, log_id: int) -> dict:
     raise AssertionError(f"执行未在超时内结束：{payload}")
 
 
+@pytest.fixture
+def frozen_clock():
+    """Keep this long integration test away from midnight date rollover."""
+    from freezegun import freeze_time
+
+    with freeze_time("2026-01-15 12:00:00", tick=True, real_asyncio=True):
+        yield
+
+
 @pytest.mark.asyncio
-async def test_cookie_auth_security_and_modules() -> None:
+async def test_cookie_auth_security_and_modules(frozen_clock) -> None:
     await init_db()
     await seed_admin()
     await initialize_modules()

@@ -18,7 +18,7 @@
 - Vite 8.4.0、@vitejs/plugin-vue 6.0.11、Vitest 5.1.2、jsdom 31.0.1。
 - 适配 Vite 8/Rolldown 的 manualChunks 函数式配置；Node 引擎要求提升到 >=22.22.2。
 - Element Plus 改为按需组件解析并移除全量图标注册；Element Plus vendor JS 从约 1.14 MB（gzip 358 KB）降至约 547 KB（gzip 186 KB）。
-- npm audit 0，前端单测 37 + 组件 7 全部通过。
+- npm audit 0，前端单测 37 + 组件 8 全部通过。
 
 ## 后端依赖升级
 
@@ -28,3 +28,9 @@
 - Pillow 13.0.0、redis 8.2.0、hypothesis 6.170.23。
 - 开发工具升级到 ruff 0.17.6、mypy 2.4.1。
 - SQLAlchemy 2.1 默认异步 SQLite 连接池会变为 QueuePool；显式保持 SQLite NullPool，并对 pool 指标做非负钳制。
+
+- 抽取 `vite.shared.js`，生产构建与 Vitest 共用 Element Plus 自动解析；新增自动导入冒烟测试。
+
+## 测试稳定性
+
+- `test_cookie_auth_security_and_modules` 固定到午间时间运行，避免跨午夜日期切换导致偶发失败；新增 freezegun 测试依赖。
