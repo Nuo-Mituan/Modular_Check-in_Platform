@@ -84,6 +84,12 @@ async def update_unified_settings(
         timeout_enabled=payload.timeout_enabled,
         timeout_time=payload.timeout_time,
     )
+    from ..services.push_pool import refresh_unified_plan
+
+    try:
+        await refresh_unified_plan()
+    except Exception:
+        logger.exception("保存统一推送设置后刷新批次计划失败")
     return PushUnifiedSettingsOut(**data)
 
 

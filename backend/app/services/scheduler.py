@@ -13,7 +13,7 @@ daily maintenance job prunes old logs.  There are no per-module CronTriggers.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from sqlalchemy import select
 
@@ -254,12 +254,12 @@ class SchedulerService:
             misfire_grace_time=300,
         )
 
-    async def refresh_module(self, module_id: int) -> bool:
-        """Recompute jobs for one module. Safe to call after any config change."""
-        self.unschedule_module(module_id)
+    async def _load_validated_module(
+        self, module_id: int
+    ) -> tuple[Module, str, str, str, str] | None:
         module = await self._load_module(module_id)
         if module is None or not module.enabled or module.load_error:
-            return False
+            return None
         try:
             start_time, end_time, cycle, sub_value = validate_schedule(
                 module.start_time,
@@ -269,11 +269,94 @@ class SchedulerService:
             )
         except ScheduleError as exc:
             logger.warning("模块 %s 随机时间配置无效：%s", module.key, exc)
+            return None
+        return module, start_time, end_time, cycle, sub_value
+
+    def _schedule_plan_job(self, module: Module, cycle: str, sub_value: str) -> None:
+        now = datetime.now(timezone.utc)
+        plan_at = next_plan_at(cycle, settings.timezone_info, now, sub_value)
+        try:
+            self._add_job(
+                self._make_plan_job(module.id),
+                DateTrigger(run_date=plan_at),
+                self._plan_id(module.id),
+                f"{module.name} 执行日生成随机时间",
+            )
+        except Exception:
+            logger.exception("模块 %s 注册周期计划任务失败", module.key)
+
+    def _schedule_execution_job(
+        self, module: Module, schedule, start_time: str, end_time: str,
+        cycle: str, sub_value: str, now: datetime,
+    ) -> None:
+        if (
+            schedule is None
+            or schedule.status not in {SCHEDULE_PENDING, SCHEDULE_FALLBACK}
+            or not schedule.scheduled_at
+            or schedule.scheduled_at
+            <= now - timedelta(seconds=SCHEDULE_MISFIRE_GRACE_SECONDS)
+        ):
+            return
+        try:
+            run_at = schedule.scheduled_at
+            if run_at <= now:
+                run_at = now + timedelta(seconds=1)
+            self._add_job(
+                self._make_execution_job(module.id, schedule.id),
+                DateTrigger(run_date=run_at),
+                self._exec_id(module.id),
+                f"{module.name} 随机执行",
+            )
+            logger.info(
+                "模块 %s 已安排本次执行：%s（%s，%s-%s）",
+                module.key,
+                schedule.scheduled_at.astimezone(settings.timezone_info).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                ),
+                repeat_sub_label(cycle, sub_value),
+                start_time,
+                end_time,
+            )
+        except Exception:
+            logger.exception("模块 %s 注册执行任务失败", module.key)
+
+    def _schedule_fallback_job(
+        self, module: Module, schedule, start_time: str, end_time: str,
+        cycle: str, sub_value: str, today: date, now: datetime,
+    ) -> None:
+        if today != period_start_for(cycle, today, sub_value):
+            return
+        midpoint = midpoint_scheduled_at(
+            period_start_for(cycle, today, sub_value),
+            start_time,
+            end_time,
+            settings.timezone_info,
+        )
+        needs_watchdog = (
+            schedule is None
+            or schedule.status in {SCHEDULE_CANCELLED, SCHEDULE_MISSED}
+        )
+        if not needs_watchdog or midpoint <= now:
+            return
+        try:
+            self._add_job(
+                self._make_fallback_job(module.id),
+                DateTrigger(run_date=midpoint),
+                self._fallback_id(module.id),
+                f"{module.name} 随机时间兜底检查",
+            )
+        except Exception:
+            logger.exception("模块 %s 注册兜底任务失败", module.key)
+
+    async def refresh_module(self, module_id: int) -> bool:
+        """Recompute module plan/execution/fallback jobs."""
+        self.unschedule_module(module_id)
+        loaded = await self._load_validated_module(module_id)
+        if loaded is None:
             return False
+        module, start_time, end_time, cycle, sub_value = loaded
 
         if self._scheduler is None:
-            # Unit tests and maintenance scripts may call the service without a
-            # running APScheduler; still keep the persisted schedule consistent.
             try:
                 await ensure_current_schedule(module_id)
             except Exception:
@@ -281,8 +364,6 @@ class SchedulerService:
                 return False
             return True
 
-        # Generate the current period if we're on its start day. Failures are
-        # retried by the hourly safety job.
         try:
             schedule = await ensure_current_schedule(module_id)
         except Exception:
@@ -290,76 +371,14 @@ class SchedulerService:
             schedule = None
 
         now = datetime.now(timezone.utc)
-        local_now = now.astimezone(settings.timezone_info)
-        today = local_now.date()
-        period = period_start_for(cycle, today, sub_value)
-
-        # Next occurrence job (local midnight).
-        plan_at = next_plan_at(
-            cycle, settings.timezone_info, now, sub_value
+        today = now.astimezone(settings.timezone_info).date()
+        self._schedule_plan_job(module, cycle, sub_value)
+        self._schedule_execution_job(
+            module, schedule, start_time, end_time, cycle, sub_value, now
         )
-        try:
-            self._add_job(
-                self._make_plan_job(module_id),
-                DateTrigger(run_date=plan_at),
-                self._plan_id(module_id),
-                f"{module.name} 执行日生成随机时间",
-            )
-        except Exception:
-            logger.exception("模块 %s 注册周期计划任务失败", module.key)
-
-        # Execution job for the current pending schedule.
-        if (
-            schedule is not None
-            and schedule.status in {SCHEDULE_PENDING, SCHEDULE_FALLBACK}
-            and schedule.scheduled_at
-            > now - timedelta(seconds=SCHEDULE_MISFIRE_GRACE_SECONDS)
-        ):
-            try:
-                run_at = schedule.scheduled_at
-                if run_at <= now:
-                    # Late recovery within APScheduler's grace window.
-                    run_at = now + timedelta(seconds=1)
-                self._add_job(
-                    self._make_execution_job(module_id, schedule.id),
-                    DateTrigger(run_date=run_at),
-                    self._exec_id(module_id),
-                    f"{module.name} 随机执行",
-                )
-                logger.info(
-                    "模块 %s 已安排本次执行：%s（%s，%s-%s）",
-                    module.key,
-                    schedule.scheduled_at.astimezone(settings.timezone_info).strftime(
-                        "%Y-%m-%d %H:%M:%S"
-                    ),
-                    repeat_sub_label(cycle, sub_value),
-                    start_time,
-                    end_time,
-                )
-            except Exception:
-                logger.exception("模块 %s 注册执行任务失败", module.key)
-
-        # Midpoint watchdog: it only creates a fallback if no schedule exists at
-        # midnight/through the retries.  If the midpoint has already passed and no
-        # schedule exists, the hourly retry will handle the same situation.
-        if today == period:
-            midpoint = midpoint_scheduled_at(
-                period, start_time, end_time, settings.timezone_info
-            )
-            needs_watchdog = (
-                schedule is None
-                or schedule.status in {SCHEDULE_CANCELLED, SCHEDULE_MISSED}
-            )
-            if needs_watchdog and midpoint > now:
-                try:
-                    self._add_job(
-                        self._make_fallback_job(module_id),
-                        DateTrigger(run_date=midpoint),
-                        self._fallback_id(module_id),
-                        f"{module.name} 随机时间兜底检查",
-                    )
-                except Exception:
-                    logger.exception("模块 %s 注册兜底任务失败", module.key)
+        self._schedule_fallback_job(
+            module, schedule, start_time, end_time, cycle, sub_value, today, now
+        )
         return True
 
     def _make_plan_job(self, module_id: int):

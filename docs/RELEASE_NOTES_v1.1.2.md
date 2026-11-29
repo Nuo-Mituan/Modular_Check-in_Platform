@@ -59,3 +59,8 @@
 - 统一推送 sweep 从固定每分钟改为 `DateTrigger` 一次性调度：按下一个 trigger_at/timeout_at/跨日节点唤醒。
 - 计划、执行完成提前推送、主触发和兜底完成后都会重新计算下一次活动时间。
 - 无活动时保留 5 分钟最大空闲安全间隔。
+
+## 调度与设置一致性
+
+- 保存统一推送超时设置后立即重新计算当天批次 trigger_at/timeout_at，并刷新动态 sweep 与主触发任务。
+- 拆分 `scheduler.refresh_module`：模块校验、计划 job、执行 job、兜底 job 分别下沉为私有方法。

@@ -182,6 +182,13 @@ async def record_unified_result(
             logger.exception("刷新统一推送 sweep 计划失败")
 
 
+async def refresh_unified_plan() -> None:
+    """Recompute today's batch times and refresh the dynamic sweep."""
+    from .scheduler import scheduler_service
+
+    await scheduler_service.plan_unified_batch()
+
+
 __all__ = [
     "BATCH_EXPIRED", "BATCH_FAILED", "BATCH_NOOP", "BATCH_PENDING",
     "BATCH_SENT", "BATCH_TIMEOUT", "FLUSH_MAIN", "FLUSH_TIMEOUT",
@@ -189,5 +196,6 @@ __all__ = [
     "POOL_TIMEOUT", "_timeout_at_for_cycle", "business_date",
     "calculate_unified_trigger_at", "configure_daily_batch", "cycle_id_for",
     "ensure_batch", "flush_batch", "flush_due_batches", "list_batches",
+    "refresh_unified_plan",
     "list_records", "maybe_flush_batch", "record_unified_result",
 ]

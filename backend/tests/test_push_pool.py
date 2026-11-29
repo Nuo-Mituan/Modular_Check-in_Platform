@@ -1449,3 +1449,60 @@ async def test_sweep_skips_final_drain_when_idle(monkeypatch) -> None:
     monkeypatch.setattr("app.services.push_delivery.drain_outbox", fake_drain)
     await push_pool.flush_due_batches()
     assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_refresh_unified_plan_replans_and_reschedules(monkeypatch) -> None:
+    calls: list[str] = []
+
+    async def fake_plan() -> None:
+        calls.append("plan")
+
+    monkeypatch.setattr(
+        "app.services.scheduler.scheduler_service.plan_unified_batch", fake_plan
+    )
+    await push_pool.refresh_unified_plan()
+    assert calls == ["plan"]
+
+
+@pytest.mark.asyncio
+async def test_settings_refresh_recomputes_batch_timeout() -> None:
+    from datetime import time
+
+    from app.models import ModuleSchedule
+
+    await init_db()
+    await _disable_pool_modules()
+    today = datetime.now(settings.timezone_info).date()
+    module = _module(cycle="daily")
+    (module_id,) = await _add_modules(module)
+    async with SessionLocal() as db:
+        db.add(
+            ModuleSchedule(
+                module_id=module_id,
+                period_start=today,
+                scheduled_at=datetime.combine(
+                    today, time(1, 0), tzinfo=settings.timezone_info
+                ),
+            )
+        )
+        await db.commit()
+    await push_pool.ensure_batch(today.isoformat())
+    async with SessionLocal() as db:
+        from app.services.push import save_unified_settings
+
+        await save_unified_settings(
+            db, timeout_enabled=True, timeout_time="23:30"
+        )
+    await push_pool.refresh_unified_plan()
+    async with SessionLocal() as db:
+        batch = await db.scalar(
+            select(PushBatch).where(PushBatch.cycle_id == today.isoformat())
+        )
+        assert batch is not None
+        assert batch.timeout_at is not None
+        from app.services.push import save_unified_settings
+
+        await save_unified_settings(
+            db, timeout_enabled=False, timeout_time="23:30"
+        )
