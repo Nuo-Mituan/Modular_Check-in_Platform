@@ -63,6 +63,7 @@ UNIFIED_SWEEP_MAX_IDLE = timedelta(minutes=5)
 class SchedulerService:
     def __init__(self) -> None:
         self._scheduler: AsyncIOScheduler | None = None
+        self._schedule_log_keys: dict[int, tuple[object, datetime]] = {}
 
     @property
     def scheduler(self) -> AsyncIOScheduler | None:
@@ -307,16 +308,22 @@ class SchedulerService:
                 self._exec_id(module.id),
                 f"{module.name} 随机执行",
             )
-            logger.info(
-                "模块 %s 已安排本次执行：%s（%s，%s-%s）",
-                module.key,
-                schedule.scheduled_at.astimezone(settings.timezone_info).strftime(
-                    "%Y-%m-%d %H:%M:%S"
-                ),
-                repeat_sub_label(cycle, sub_value),
-                start_time,
-                end_time,
+            marker = (
+                schedule.scheduled_at.astimezone(settings.timezone_info).date(),
+                schedule.scheduled_at.astimezone(timezone.utc),
             )
+            if self._schedule_log_keys.get(module.id) != marker:
+                self._schedule_log_keys[module.id] = marker
+                logger.info(
+                    "模块 %s 已安排本次执行：%s（%s，%s-%s）",
+                    module.key,
+                    schedule.scheduled_at.astimezone(settings.timezone_info).strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    ),
+                    repeat_sub_label(cycle, sub_value),
+                    start_time,
+                    end_time,
+                )
         except Exception:
             logger.exception("模块 %s 注册执行任务失败", module.key)
 

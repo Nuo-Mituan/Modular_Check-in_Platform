@@ -30,6 +30,7 @@
 
 ### Fixed
 
+- 模块预期执行时间日志按模块/日期/时间点去重，避免整点补偿每小时刷屏。
 - 拆分 module_loader 的 validate_config 与参数归一化函数，全部后端函数低于 80 行。
 - 拆分 Settings.prepare 与 schedules._ensure_current_locked，降低配置和调度生成耦合。
 - 统一设置响应新增 plan_refresh_pending；刷新失败不再静默返回成功。

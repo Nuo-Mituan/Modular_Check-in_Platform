@@ -80,3 +80,9 @@
 
 - 拆分 `ModuleConfig.validate_config`：参数、标识、图标、旧 cron、周期校验分别独立。
 - 拆分 `validate_and_normalize_params`：switch/number/select/text 四类参数分别归一化，主函数只遍历汇总。
+
+## 调度日志降噪
+
+- 模块“已安排本次执行”日志按模块、日期和 scheduled_at 去重；同一模块同一执行时间每天只输出一次。
+- 手动修改执行时间导致 scheduled_at 变化时重新输出一次。
+- 进程重启后首次调度仍会记录一次。

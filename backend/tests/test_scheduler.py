@@ -174,3 +174,27 @@ async def test_scheduled_job_runs_module_and_updates_schedule() -> None:
                 )
                 await db.commit()
         await dispose_db()
+
+
+def test_schedule_execution_log_is_daily_once(caplog) -> None:
+    import logging
+    from types import SimpleNamespace
+    from app.services.scheduler import SchedulerService
+
+    service = SchedulerService()
+    service._add_job = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    module = Module(id=1, key="log-once", name="Log Once")
+    schedule = SimpleNamespace(
+        id=1,
+        status="pending",
+        scheduled_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+    caplog.set_level(logging.INFO, logger="app.services.scheduler")
+    service._schedule_execution_job(
+        module, schedule, "08:00", "10:00", "daily", "", datetime.now(timezone.utc)
+    )
+    service._schedule_execution_job(
+        module, schedule, "08:00", "10:00", "daily", "", datetime.now(timezone.utc)
+    )
+    messages = [r.message for r in caplog.records if "已安排本次执行" in r.message]
+    assert len(messages) == 1
