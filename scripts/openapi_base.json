@@ -2132,6 +2132,11 @@
       },
       "PushUnifiedSettingsOut": {
         "properties": {
+          "plan_refresh_pending": {
+            "default": false,
+            "title": "Plan Refresh Pending",
+            "type": "boolean"
+          },
           "timeout_enabled": {
             "title": "Timeout Enabled",
             "type": "boolean"

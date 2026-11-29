@@ -68,6 +68,14 @@
 - `html_url`
 - `check_failed`
 
+## 统一推送设置响应
+
+`GET/PUT /api/push/unified-settings` 返回：
+
+- `timeout_enabled`
+- `timeout_time`
+- `plan_refresh_pending`：保存设置后批次计划刷新失败时为 `true`；设置已保存，但需重试/刷新计划。
+
 ## 错误响应
 
 项目统一使用 FastAPI 标准格式：

@@ -177,6 +177,7 @@ async def test_scheduled_job_runs_module_and_updates_schedule() -> None:
 
 
 def test_schedule_execution_log_is_daily_once(caplog) -> None:
+    # Dedupe is per SchedulerService/process; this test uses one instance.
     import logging
     from types import SimpleNamespace
     from app.services.scheduler import SchedulerService

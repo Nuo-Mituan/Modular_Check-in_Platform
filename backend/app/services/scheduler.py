@@ -61,8 +61,15 @@ UNIFIED_SWEEP_MAX_IDLE = timedelta(minutes=5)
 
 
 class SchedulerService:
+    """APScheduler facade.
+
+    Execution-time log dedupe is process-local: the same module/day/schedule
+    logs once while this process lives; a restart may log it once again.
+    """
+
     def __init__(self) -> None:
         self._scheduler: AsyncIOScheduler | None = None
+        # Per-process only; intentionally not persisted to the business DB.
         self._schedule_log_keys: dict[int, tuple[object, datetime]] = {}
 
     @property
