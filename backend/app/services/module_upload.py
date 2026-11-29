@@ -113,6 +113,96 @@ def _validate_archive(zf: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, PurePo
     return files
 
 
+def _resolve_upload_target(
+    files,
+    zip_filename: str,
+    requested_name: str | None,
+    overwrite: bool,
+    directory_name: str | None,
+    modules_dir: Path,
+) -> tuple[tuple[str, ...], str, str, Path]:
+    config_entry = next(item for item in files if item[1].name == "config.json")
+    prefix_parts = config_entry[1].parent.parts
+    if requested_name and requested_name.strip():
+        key = validate_module_key(requested_name.strip())
+    elif prefix_parts:
+        key = _sanitize_key(prefix_parts[-1])
+    else:
+        key = _sanitize_key(Path(zip_filename).stem)
+    physical_directory = validate_module_key(directory_name or key)
+    target = modules_dir / physical_directory
+    key_directory = modules_dir / key
+    if physical_directory != key and key_directory.exists():
+        if not target.exists():
+            raise ModuleUploadError(
+                f"检测到 key 目录 modules/{key} 仍存在，但物理目录 "
+                f"modules/{physical_directory} 不存在；请先清理残留目录"
+            )
+        raise ModuleUploadError(
+            f"模块标识「{key}」与物理目录「{physical_directory}」同时存在，"
+            "请先清理冲突目录"
+        )
+    if target.exists() and not overwrite:
+        raise ModuleUploadError(
+            f"模块标识「{key}」已存在。如需覆盖，请勾选“覆盖同名模块”。"
+        )
+    return prefix_parts, key, physical_directory, target
+
+
+def _extract_archive_files(zf: zipfile.ZipFile, files, prefix_parts, temp_root: Path) -> None:
+    resolved_root = temp_root.resolve()
+    extracted_total = 0
+    for info, path in files:
+        if path.parts[: len(prefix_parts)] != prefix_parts:
+            continue
+        relative_parts = path.parts[len(prefix_parts) :]
+        if not relative_parts:
+            continue
+        destination = (temp_root / Path(*relative_parts)).resolve()
+        if resolved_root not in destination.parents:
+            raise ModuleUploadError("压缩包路径校验失败")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with zf.open(info) as source, destination.open("wb") as output:
+                while True:
+                    chunk = source.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    extracted_total += len(chunk)
+                    if extracted_total > MAX_TOTAL_UNCOMPRESSED:
+                        raise ModuleUploadError("压缩包解压后总大小超过 64 MB 限制")
+                    output.write(chunk)
+        except (RuntimeError, zipfile.BadZipFile, OSError) as exc:
+            raise ModuleUploadError(f"解压文件失败：{info.filename}（{exc}）") from exc
+
+
+def _validate_extracted_module(temp_root: Path) -> ModuleConfig:
+    if not (temp_root / "config.json").is_file():
+        raise ModuleUploadError("解压后未找到 config.json")
+    if not (temp_root / "main.py").is_file():
+        raise ModuleUploadError("解压后未找到 main.py")
+    config = parse_config_file(temp_root / "config.json", strict_icon=True)
+    if config.icon.startswith(("http://", "https://")):
+        try:
+            normalize_remote_url(config.icon, field_label="模块图标")
+        except RemoteUrlError as exc:
+            raise ModuleUploadError(str(exc)) from exc
+    elif not config.icon.startswith("data:"):
+        icon_path = temp_root / config.icon.removeprefix("./")
+        try:
+            icon_path = icon_path.resolve()
+            if temp_root.resolve() not in icon_path.parents:
+                raise ModuleUploadError("模块图标路径非法")
+            data = icon_path.read_bytes() if icon_path.is_file() else None
+            if data is not None:
+                if len(data) > 64 * 1024:
+                    raise ModuleUploadError("图标文件过大")
+                validate_file_extension_format(icon_path.suffix, data)
+        except IconPolicyError as exc:
+            raise ModuleUploadError(str(exc)) from exc
+    return config
+
+
 def _install_zip_sync(
     zip_path: Path,
     zip_filename: str,
@@ -122,7 +212,6 @@ def _install_zip_sync(
 ) -> tuple[str, ModuleConfig]:
     modules_dir = settings.modules_dir.resolve()
     modules_dir.mkdir(parents=True, exist_ok=True)
-
     try:
         zf = zipfile.ZipFile(zip_path)
     except zipfile.BadZipFile as exc:
@@ -134,99 +223,18 @@ def _install_zip_sync(
     try:
         with zf:
             files = _validate_archive(zf)
-            config_entry = next(item for item in files if item[1].name == "config.json")
-            prefix_parts = config_entry[1].parent.parts
-
-            if requested_name and requested_name.strip():
-                key = validate_module_key(requested_name.strip())
-            elif prefix_parts:
-                key = _sanitize_key(prefix_parts[-1])
-            else:
-                stem = Path(zip_filename).stem
-                key = _sanitize_key(stem)
-
-            physical_directory = validate_module_key(directory_name or key)
-            target = modules_dir / physical_directory
-            key_directory = modules_dir / key
-            if physical_directory != key and key_directory.exists():
-                if not target.exists():
-                    raise ModuleUploadError(
-                        f"检测到 key 目录 modules/{key} 仍存在，但物理目录 "
-                        f"modules/{physical_directory} 不存在；请先清理残留目录"
-                    )
-                raise ModuleUploadError(
-                    f"模块标识「{key}」与物理目录「{physical_directory}」同时存在，"
-                    "请先清理冲突目录"
-                )
-            if target.exists() and not overwrite:
-                raise ModuleUploadError(
-                    f"模块标识「{key}」已存在。如需覆盖，请勾选“覆盖同名模块”。"
-                )
-
+            prefix_parts, key, physical_directory, target = _resolve_upload_target(
+                files, zip_filename, requested_name, overwrite, directory_name,
+                modules_dir,
+            )
             temp_root = Path(
                 tempfile.mkdtemp(prefix=".upload-", dir=str(modules_dir))
             )
-            extracted_total = 0
-            for info, path in files:
-                if path.parts[: len(prefix_parts)] != prefix_parts:
-                    continue
-                relative_parts = path.parts[len(prefix_parts) :]
-                if not relative_parts:
-                    continue
-                destination = (temp_root / Path(*relative_parts)).resolve()
-                if temp_root.resolve() not in destination.parents:
-                    raise ModuleUploadError("压缩包路径校验失败")
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    with zf.open(info) as source, destination.open("wb") as output:
-                        while True:
-                            chunk = source.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            extracted_total += len(chunk)
-                            if extracted_total > MAX_TOTAL_UNCOMPRESSED:
-                                raise ModuleUploadError(
-                                    "压缩包解压后总大小超过 64 MB 限制"
-                                )
-                            output.write(chunk)
-                except (RuntimeError, zipfile.BadZipFile, OSError) as exc:
-                    raise ModuleUploadError(f"解压文件失败：{info.filename}（{exc}）") from exc
-
-        if temp_root is None or target is None:
-            raise ModuleUploadError("模块解压目录未就绪")
-        if not (temp_root / "config.json").is_file():
-            raise ModuleUploadError("解压后未找到 config.json")
-        if not (temp_root / "main.py").is_file():
-            raise ModuleUploadError("解压后未找到 main.py")
-        config = parse_config_file(temp_root / "config.json", strict_icon=True)
-        if config.icon.startswith(("http://", "https://")):
-            try:
-                normalize_remote_url(config.icon, field_label="模块图标")
-            except RemoteUrlError as exc:
-                raise ModuleUploadError(str(exc)) from exc
-        elif not config.icon.startswith("data:") and not config.icon.startswith(("http://", "https://")):
-            icon_path = temp_root / config.icon.removeprefix("./")
-            try:
-                icon_path = icon_path.resolve()
-                if temp_root.resolve() not in icon_path.parents:
-                    raise ModuleUploadError("模块图标路径非法")
-                if not icon_path.is_file():
-                    data = None
-                else:
-                    data = icon_path.read_bytes()
-                if data is None:
-                    pass
-                elif len(data) > 64 * 1024:
-                    raise ModuleUploadError("图标文件过大")
-                else:
-                    validate_file_extension_format(icon_path.suffix, data)
-            except IconPolicyError as exc:
-                raise ModuleUploadError(str(exc)) from exc
-
+            _extract_archive_files(zf, files, prefix_parts, temp_root)
+        config = _validate_extracted_module(temp_root)
         if target.exists():
-            backup = modules_dir / f".backup-{physical_directory}-{secrets.token_hex(4)}"
-            backup_path = backup
-            os.replace(target, backup)
+            backup_path = modules_dir / f".backup-{physical_directory}-{secrets.token_hex(4)}"
+            os.replace(target, backup_path)
         try:
             os.replace(temp_root, target)
             temp_root = None

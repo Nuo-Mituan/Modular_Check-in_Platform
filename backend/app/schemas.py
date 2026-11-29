@@ -274,6 +274,7 @@ class DriverRollbackRequest(BaseModel):
 class PushUnifiedSettingsOut(BaseModel):
     timeout_enabled: bool
     timeout_time: str
+    plan_refresh_pending: bool = False
 
 
 class PushUnifiedSettingsUpdate(BaseModel):

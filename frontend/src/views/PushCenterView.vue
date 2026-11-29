@@ -260,6 +260,11 @@ async function saveTimeoutSettings(payload = {}) {
     })
     timeoutEnabled.value = Boolean(data.timeout_enabled)
     timeoutTime.value = data.timeout_time
+    if (data.plan_refresh_pending) {
+      ElMessage.warning('设置已保存，但批次计划刷新失败，请稍后重试或刷新页面')
+      await loadTimeoutSettings().catch(() => {})
+      return
+    }
     if (Boolean(data.timeout_enabled) !== requestedEnabled) {
       ElMessage.error('超时推送设置未生效，请检查前置条件')
       await loadTimeoutSettings().catch(() => {})

@@ -88,9 +88,11 @@ async def update_unified_settings(
 
     try:
         await refresh_unified_plan()
+        refresh_pending = False
     except Exception:
         logger.exception("保存统一推送设置后刷新批次计划失败")
-    return PushUnifiedSettingsOut(**data)
+        refresh_pending = True
+    return PushUnifiedSettingsOut(plan_refresh_pending=refresh_pending, **data)
 
 
 @router.put("/config", response_model=PushConfigOut, summary="保存全局推送配置")

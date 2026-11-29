@@ -1506,3 +1506,30 @@ async def test_settings_refresh_recomputes_batch_timeout() -> None:
         await save_unified_settings(
             db, timeout_enabled=False, timeout_time="23:30"
         )
+
+
+@pytest.mark.asyncio
+async def test_update_unified_settings_marks_refresh_pending(monkeypatch) -> None:
+    from app.routers.push import update_unified_settings
+    from app.schemas import PushUnifiedSettingsUpdate
+
+    await init_db()
+
+    async def fail_refresh() -> None:
+        raise RuntimeError("replan failed")
+
+    monkeypatch.setattr("app.services.push_pool.refresh_unified_plan", fail_refresh)
+    async with SessionLocal() as db:
+        result = await update_unified_settings(
+            PushUnifiedSettingsUpdate(
+                timeout_enabled=True, timeout_time="23:30"
+            ),
+            db,
+        )
+    assert result.plan_refresh_pending is True
+    async with SessionLocal() as db:
+        from app.services.push import save_unified_settings
+
+        await save_unified_settings(
+            db, timeout_enabled=False, timeout_time="23:30"
+        )

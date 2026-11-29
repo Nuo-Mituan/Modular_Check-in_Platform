@@ -64,3 +64,9 @@
 
 - 保存统一推送超时设置后立即重新计算当天批次 trigger_at/timeout_at，并刷新动态 sweep 与主触发任务。
 - 拆分 `scheduler.refresh_module`：模块校验、计划 job、执行 job、兜底 job 分别下沉为私有方法。
+
+## 设置刷新反馈与结构收尾
+
+- 统一设置响应新增 `plan_refresh_pending`；计划刷新失败时接口明确标记，前端提示设置已保存但计划未刷新。
+- 拆分 `_install_zip_sync`：解压、路径校验、目标解析、配置校验分别独立，保留统一回滚。
+- 拆分 `migrate_modules`：显式映射、自动匹配、单条迁移和报告分离。

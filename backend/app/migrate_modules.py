@@ -27,6 +27,121 @@ class MigrationReport:
     failed: list[dict[str, str]] = field(default_factory=list)
 
 
+async def _migrate_record(
+    db,
+    row: Module,
+    directory: str,
+    *,
+    dry_run: bool,
+    matched_by: str,
+    report: MigrationReport,
+) -> None:
+    before = {"directory_name": row.directory_name, "legacy_key": row.legacy_key}
+    entry = {
+        "old_key": row.key,
+        "directory": directory,
+        "before": before["directory_name"],
+        "after": directory,
+        "matched_by": matched_by,
+    }
+    if dry_run:
+        report.migrated.append(entry)
+        return
+    try:
+        row.directory_name = directory
+        row.legacy_key = row.key
+        row.load_error = None
+        await db.commit()
+        report.migrated.append(entry)
+    except Exception as exc:
+        await db.rollback()
+        report.failed.append(
+            {"old_key": row.key, "directory": directory, "reason": str(exc)}
+        )
+
+
+async def _apply_explicit_mapping(
+    db,
+    rows: list[Module],
+    by_directory: dict[str, object],
+    mapping: dict[str, str],
+    *,
+    dry_run: bool,
+    report: MigrationReport,
+) -> None:
+    for old_key, directory in mapping.items():
+        row = next((r for r in rows if r.key == old_key), None)
+        item = by_directory.get(directory)
+        if row is None or item is None:
+            report.skipped.append(
+                {"old_key": old_key, "directory": directory,
+                 "reason": "记录或物理目录不存在"}
+            )
+            continue
+        if any(
+            other.key != row.key and other.directory_name == directory
+            for other in rows
+        ):
+            report.conflicts.append(
+                {"old_key": row.key, "directory": directory,
+                 "reason": "目标目录已被其他记录占用"}
+            )
+            continue
+        await _migrate_record(
+            db, row, directory, dry_run=dry_run,
+            matched_by="explicit --map", report=report,
+        )
+
+
+async def _apply_auto_mapping(
+    db,
+    rows: list[Module],
+    scanned,
+    *,
+    dry_run: bool,
+    report: MigrationReport,
+) -> None:
+    for item in scanned:
+        config = item.config
+        if config is None or not config.directory_name:
+            continue
+        candidates = [
+            row
+            for row in rows
+            if row.key != item.key
+            and row.directory_name is None
+            and row.name == config.name
+        ]
+        if len(candidates) > 1:
+            report.conflicts.append(
+                {
+                    "directory": item.key,
+                    "reason": "多个同名、未关联的数据库记录",
+                    "candidates": ",".join(row.key for row in candidates),
+                }
+            )
+            continue
+        if not candidates:
+            report.skipped.append(
+                {"directory": item.key, "reason": "没有可安全关联的旧记录"}
+            )
+            continue
+        row = candidates[0]
+        if any(
+            other.key != row.key and other.directory_name == item.key
+            for other in rows
+        ):
+            report.conflicts.append(
+                {"directory": item.key, "old_key": row.key,
+                 "reason": "目标目录已被其他记录占用"}
+            )
+            continue
+        await _migrate_record(
+            db, row, item.key, dry_run=dry_run,
+            matched_by="unique name", report=report,
+        )
+
+
 async def migrate_modules(
     dry_run: bool = True,
     mappings: dict[str, str] | None = None,
@@ -38,110 +153,14 @@ async def migrate_modules(
         rows = (await db.execute(select(Module))).scalars().all()
         mapping = mappings or {}
         by_directory = {item.key: item for item in scanned}
-
         if mapping:
-            for old_key, directory in mapping.items():
-                row = next((r for r in rows if r.key == old_key), None)
-                item = by_directory.get(directory)
-                if row is None or item is None:
-                    report.skipped.append(
-                        {"old_key": old_key, "directory": directory,
-                         "reason": "记录或物理目录不存在"}
-                    )
-                    continue
-                if any(
-                    other.key != row.key and other.directory_name == directory
-                    for other in rows
-                ):
-                    report.conflicts.append(
-                        {"old_key": row.key, "directory": directory,
-                         "reason": "目标目录已被其他记录占用"}
-                    )
-                    continue
-                before = {"directory_name": row.directory_name, "legacy_key": row.legacy_key}
-                if dry_run:
-                    report.migrated.append(
-                        {"old_key": row.key, "directory": directory,
-                         "before": before[ "directory_name"],
-                         "after": directory, "matched_by": "explicit --map"}
-                    )
-                    continue
-                try:
-                    row.directory_name = directory
-                    row.legacy_key = row.key
-                    row.load_error = None
-                    await db.commit()
-                    report.migrated.append(
-                        {"old_key": row.key, "directory": directory,
-                         "before": before["directory_name"], "after": directory,
-                         "matched_by": "explicit --map"}
-                    )
-                except Exception as exc:
-                    await db.rollback()
-                    report.failed.append(
-                        {"old_key": row.key, "directory": directory, "reason": str(exc)}
-                    )
-            await dispose_db()
-            return report
-
-        for item in scanned:
-            config = item.config
-            if config is None or not config.directory_name:
-                continue
-            candidates = [
-                row
-                for row in rows
-                if row.key != item.key
-                and row.directory_name is None
-                and row.name == config.name
-            ]
-            if len(candidates) > 1:
-                report.conflicts.append(
-                    {
-                        "directory": item.key,
-                        "reason": "多个同名、未关联的数据库记录",
-                        "candidates": ",".join(row.key for row in candidates),
-                    }
-                )
-                continue
-            if not candidates:
-                report.skipped.append(
-                    {"directory": item.key, "reason": "没有可安全关联的旧记录"}
-                )
-                continue
-            row = candidates[0]
-            if any(
-                other.key != row.key and other.directory_name == item.key
-                for other in rows
-            ):
-                report.conflicts.append(
-                    {"directory": item.key, "old_key": row.key,
-                     "reason": "目标目录已被其他记录占用"}
-                )
-                continue
-            before = {"directory_name": row.directory_name, "legacy_key": row.legacy_key}
-            if dry_run:
-                report.migrated.append(
-                    {"directory": item.key, "old_key": row.key,
-                     "before": before["directory_name"], "after": item.key,
-                     "matched_by": "unique name"}
-                )
-                continue
-            try:
-                row.directory_name = item.key
-                row.legacy_key = row.key
-                row.load_error = None
-                await db.commit()
-                report.migrated.append(
-                    {"directory": item.key, "old_key": row.key,
-                     "before": before["directory_name"], "after": item.key,
-                     "matched_by": "unique name"}
-                )
-            except Exception as exc:
-                await db.rollback()
-                report.failed.append(
-                    {"directory": item.key, "old_key": row.key, "reason": str(exc)}
-                )
+            await _apply_explicit_mapping(
+                db, rows, by_directory, mapping, dry_run=dry_run, report=report
+            )
+        else:
+            await _apply_auto_mapping(
+                db, rows, scanned, dry_run=dry_run, report=report
+            )
     await dispose_db()
     return report
 
