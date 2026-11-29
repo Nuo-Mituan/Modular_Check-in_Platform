@@ -30,6 +30,10 @@
 
 ### Fixed
 
+- 拆分 module_loader 的 validate_config 与参数归一化函数，全部后端函数低于 80 行。
+- 拆分 Settings.prepare 与 schedules._ensure_current_locked，降低配置和调度生成耦合。
+- 统一设置响应新增 plan_refresh_pending；刷新失败不再静默返回成功。
+- 拆分 module_upload 安装流程与 migrate_modules 迁移流程。
 - 保存统一推送超时设置后立即重算当天批次时间并刷新调度，避免新设置当天不生效。
 - 统一推送增加“全部模块已完成立即触发”，同时保留 execution_timeout 主触发/兜底条件。
 - 定时执行完成结果由执行器直接写入 push_pool，与通知渲染解耦，不依赖 sweep 采集。

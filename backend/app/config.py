@@ -99,16 +99,13 @@ class Settings(BaseSettings):
     cors_origins: str = ""
     trust_proxy_headers: bool = True
 
-    def prepare(self) -> None:
-        """Create runtime directories and resolve a persistent secret key."""
-        # New DB/WAL/log/secret files must not be world-readable.
+    def _prepare_directories(self) -> None:
         os.umask(0o077)
         self.data_dir = self.data_dir.expanduser().resolve()
         self.modules_dir = self.modules_dir.expanduser().resolve()
         self.logs_dir = self.logs_dir.expanduser().resolve()
         self.down_dir = self.down_dir.expanduser().resolve()
         self.frontend_dir = self.frontend_dir.expanduser().resolve()
-
         for directory in (
             self.data_dir,
             self.modules_dir,
@@ -117,37 +114,34 @@ class Settings(BaseSettings):
             self.logs_dir / "executions",
         ):
             directory.mkdir(parents=True, exist_ok=True)
-
-        # Sensitive runtime state must not be world-readable on a shared host.
         for private_dir in (self.data_dir, self.logs_dir, self.down_dir):
             try:
                 private_dir.chmod(0o700)
             except OSError:  # pragma: no cover - non-POSIX filesystems
                 pass
-
-        # Modules run in-process and discover the shared download directory via
-        # this environment variable; always expose the resolved absolute path.
         os.environ["DOWN_DIR"] = str(self.down_dir)
 
+    def _prepare_secret_key(self) -> None:
         if self.secret_key and self.secret_key.strip():
             self.secret_key = self.secret_key.strip()
-        else:
-            key_file = self.data_dir / ".secret_key"
-            if key_file.exists():
-                self.secret_key = key_file.read_text(encoding="utf-8").strip()
-            if not self.secret_key:
-                self.secret_key = secrets.token_urlsafe(48)
-                key_file.write_text(self.secret_key, encoding="utf-8")
-                try:
-                    key_file.chmod(0o600)
-                except OSError:  # pragma: no cover - non-POSIX filesystems
-                    pass
-                logger.warning(
-                    "SECRET_KEY 未配置，已在 %s 生成持久化密钥。请勿删除该文件，"
-                    "否则已保存的模块参数将无法解密。",
-                    key_file,
-                )
+            return
+        key_file = self.data_dir / ".secret_key"
+        if key_file.exists():
+            self.secret_key = key_file.read_text(encoding="utf-8").strip()
+        if not self.secret_key:
+            self.secret_key = secrets.token_urlsafe(48)
+            key_file.write_text(self.secret_key, encoding="utf-8")
+            try:
+                key_file.chmod(0o600)
+            except OSError:  # pragma: no cover - non-POSIX filesystems
+                pass
+            logger.warning(
+                "SECRET_KEY 未配置，已在 %s 生成持久化密钥。请勿删除该文件，"
+                "否则已保存的模块参数将无法解密。",
+                key_file,
+            )
 
+    def _prepare_runtime_limits(self) -> None:
         self.cookie_max_age_seconds = max(3600, int(self.cookie_max_age_seconds))
         self.session_renew_interval_seconds = max(
             0, int(self.session_renew_interval_seconds)
@@ -164,18 +158,12 @@ class Settings(BaseSettings):
         self.log_retention_days = min(365, max(1, int(self.log_retention_days)))
         self.log_max_chars = max(16_000, int(self.log_max_chars))
         for name in (
-            "ring_log_max_rows",
-            "ring_log_max_bytes",
-            "ring_system_max_rows",
-            "ring_system_max_bytes",
-            "ring_module_max_rows",
-            "ring_module_max_bytes",
-            "ring_push_max_rows",
-            "ring_push_max_bytes",
-            "ring_trim_batch_size",
-            "ring_queue_max",
-            "ring_trim_max_loops",
-            "sse_queue_max",
+            "ring_log_max_rows", "ring_log_max_bytes",
+            "ring_system_max_rows", "ring_system_max_bytes",
+            "ring_module_max_rows", "ring_module_max_bytes",
+            "ring_push_max_rows", "ring_push_max_bytes",
+            "ring_trim_batch_size", "ring_queue_max",
+            "ring_trim_max_loops", "sse_queue_max",
         ):
             setattr(self, name, max(10, int(getattr(self, name))))
         self.ring_write_retries = max(1, min(20, int(self.ring_write_retries)))
@@ -184,6 +172,8 @@ class Settings(BaseSettings):
         )
         self.sse_keepalive_seconds = max(5, min(120, int(self.sse_keepalive_seconds)))
         self.upload_max_mb = max(1, int(self.upload_max_mb))
+
+    def _prepare_push_limits(self) -> None:
         self.push_retry_attempts = max(0, min(10, int(self.push_retry_attempts)))
         self.push_retry_base_seconds = max(
             0.0, min(30.0, float(self.push_retry_base_seconds))
@@ -200,9 +190,14 @@ class Settings(BaseSettings):
         self.push_response_max_chars = max(200, int(self.push_response_max_chars))
         self.push_driver_max_versions = max(1, int(self.push_driver_max_versions))
         mode = str(self.push_after_flush_mode or "single").strip().lower()
-        if mode not in {"single", "none"}:
-            mode = "single"
-        self.push_after_flush_mode = mode
+        self.push_after_flush_mode = mode if mode in {"single", "none"} else "single"
+
+    def prepare(self) -> None:
+        """Create runtime directories and normalize limits in place."""
+        self._prepare_directories()
+        self._prepare_secret_key()
+        self._prepare_runtime_limits()
+        self._prepare_push_limits()
 
     @property
     def sqlite_file_path(self) -> Path | None:

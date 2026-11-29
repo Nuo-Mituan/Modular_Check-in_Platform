@@ -105,6 +105,91 @@ def _new_schedule(
     )
 
 
+async def _settle_existing_schedule(
+    db: AsyncSession,
+    module: Module,
+    row: ModuleSchedule,
+    current_local: datetime,
+    period: date,
+    start_time: str,
+    end_time: str,
+) -> ModuleSchedule:
+    if row.status in {SCHEDULE_EXECUTED, SCHEDULE_RUNNING, SCHEDULE_MISSED}:
+        return row
+    if row.status == SCHEDULE_CANCELLED:
+        end_dt = schedule_window(
+            period, start_time, end_time, settings.timezone_info
+        )[1]
+        if current_local.date() != period or current_local >= end_dt:
+            return row
+        scheduled_at = random_scheduled_at(
+            period, start_time, end_time, settings.timezone_info,
+            now=current_local,
+            min_lead_seconds=settings.schedule_min_lead_seconds,
+        )
+        if scheduled_at is None:
+            return row
+        row.scheduled_at = scheduled_at
+        row.status = SCHEDULE_PENDING
+        row.source = "auto"
+        row.fallback_used = False
+        row.generated_at = utcnow()
+        row.executed_at = None
+        row.note = "配置变更后重新生成"
+        await db.commit()
+        await db.refresh(row)
+        return row
+    if row.status in {SCHEDULE_PENDING, SCHEDULE_FALLBACK}:
+        now_utc = datetime.now(timezone.utc)
+        if row.scheduled_at > now_utc:
+            return row
+        if (
+            now_utc - row.scheduled_at
+        ).total_seconds() <= SCHEDULE_MISFIRE_GRACE_SECONDS:
+            return row
+        row.status = SCHEDULE_MISSED
+        row.note = "执行时间已过，未触发执行"
+        await db.commit()
+        await db.refresh(row)
+    return row
+
+
+async def _create_schedule_for_period(
+    db: AsyncSession,
+    module: Module,
+    current_local: datetime,
+    period: date,
+    start_time: str,
+    end_time: str,
+) -> ModuleSchedule | None:
+    if current_local.date() != period:
+        return None
+    end_dt = schedule_window(
+        period, start_time, end_time, settings.timezone_info
+    )[1]
+    if current_local >= end_dt:
+        return None
+    scheduled_at = random_scheduled_at(
+        period, start_time, end_time, settings.timezone_info,
+        now=current_local,
+        min_lead_seconds=settings.schedule_min_lead_seconds,
+    )
+    if scheduled_at is None:
+        return None
+    row = _new_schedule(
+        module, period, scheduled_at,
+        status=SCHEDULE_PENDING, source="auto",
+    )
+    db.add(row)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        return await get_schedule_for_period(db, module.id, period)
+    await db.refresh(row)
+    return row
+
+
 async def _ensure_current_locked(
     module_id: int,
     *,
@@ -123,89 +208,15 @@ async def _ensure_current_locked(
         except ScheduleError as exc:
             logger.warning("模块 %s 的随机时间配置无效：%s", module.key, exc)
             return None
-
         period = period_start_for(cycle, current_local.date(), sub_value)
         row = await get_schedule_for_period(db, module_id, period)
-
         if row is not None:
-            if row.status in {SCHEDULE_EXECUTED, SCHEDULE_RUNNING, SCHEDULE_MISSED}:
-                return row
-            if row.status == SCHEDULE_CANCELLED:
-                if current_local.date() != period or current_local >= schedule_window(
-                    period, start_time, end_time, settings.timezone_info
-                )[1]:
-                    return row
-                scheduled_at = random_scheduled_at(
-                    period,
-                    start_time,
-                    end_time,
-                    settings.timezone_info,
-                    now=current_local,
-                    min_lead_seconds=settings.schedule_min_lead_seconds,
-                )
-                if scheduled_at is None:
-                    return row
-                row.scheduled_at = scheduled_at
-                row.status = SCHEDULE_PENDING
-                row.source = "auto"
-                row.fallback_used = False
-                row.generated_at = utcnow()
-                row.executed_at = None
-                row.note = "配置变更后重新生成"
-                await db.commit()
-                await db.refresh(row)
-                return row
-            if row.status in {SCHEDULE_PENDING, SCHEDULE_FALLBACK}:
-                now_utc = datetime.now(timezone.utc)
-                if row.scheduled_at > now_utc:
-                    return row
-                # Allow APScheduler's misfire grace window; a late startup or a
-                # concurrent hourly retry must not cancel a job that is about to
-                # fire. After the grace window, mark the period as missed.
-                if (now_utc - row.scheduled_at).total_seconds() <= SCHEDULE_MISFIRE_GRACE_SECONDS:
-                    return row
-                row.status = SCHEDULE_MISSED
-                row.note = "执行时间已过，未触发执行"
-                await db.commit()
-                await db.refresh(row)
-                return row
-            return row
-
-        if current_local.date() != period:
-            return None
-
-        _start_dt, end_dt = schedule_window(
-            period, start_time, end_time, settings.timezone_info
+            return await _settle_existing_schedule(
+                db, module, row, current_local, period, start_time, end_time
+            )
+        return await _create_schedule_for_period(
+            db, module, current_local, period, start_time, end_time
         )
-        if current_local >= end_dt:
-            return None
-
-        scheduled_at = random_scheduled_at(
-            period,
-            start_time,
-            end_time,
-            settings.timezone_info,
-            now=current_local,
-            min_lead_seconds=settings.schedule_min_lead_seconds,
-        )
-        if scheduled_at is None:
-            return None
-
-        row = _new_schedule(
-            module,
-            period,
-            scheduled_at,
-            status=SCHEDULE_PENDING,
-            source="auto",
-        )
-        db.add(row)
-        try:
-            await db.commit()
-        except IntegrityError:
-            await db.rollback()
-            return await get_schedule_for_period(db, module_id, period)
-        await db.refresh(row)
-        return row
 
 
 async def ensure_current_schedule(

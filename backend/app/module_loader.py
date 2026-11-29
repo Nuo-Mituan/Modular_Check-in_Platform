@@ -198,15 +198,7 @@ class ModuleConfig(BaseModel):
     multi_account: bool = False
     params: list[ModuleParam] = Field(default_factory=list)
 
-    @model_validator(mode="after")
-    def validate_config(self, info: ValidationInfo) -> "ModuleConfig":
-        """Validate config; strict_icon is set only by upload/save callers.
-
-        Non-strict (load/scan) invalid icon data is cleared **on this parsed
-        object only**; it is never written back to the DB or config.json. The
-        original value therefore remains unchanged and warns again next load.
-        """
-        strict_icon = bool((info.context or {}).get("strict_icon"))
+    def _validate_params(self) -> None:
         if len(self.params) > MAX_PARAMS:
             raise ValueError(f"参数数量不能超过 {MAX_PARAMS} 个")
         seen: set[str] = set()
@@ -215,7 +207,7 @@ class ModuleConfig(BaseModel):
                 raise ValueError(f"参数 key 重复：{param.key}")
             seen.add(param.key)
 
-        data_uri = self.icon_data
+    def _normalize_identity_fields(self) -> None:
         if self.directory_name is not None:
             self.directory_name = self.directory_name.strip() or None
             if self.directory_name is not None and not MODULE_KEY_PATTERN.fullmatch(
@@ -228,11 +220,13 @@ class ModuleConfig(BaseModel):
                 self.legacy_key
             ):
                 raise ValueError("legacy_key 只能包含字母、数字、下划线和短横线")
+
+    def _normalize_icon_fields(self, strict_icon: bool) -> None:
+        data_uri = self.icon_data
         if isinstance(self.icon, str) and self.icon.startswith(("http://", "https://")):
             try:
                 normalize_remote_url(self.icon, field_label="模块图标")
             except RemoteUrlError as exc:
-                # Existing modules must still load; new uploads are rejected explicitly.
                 logger.warning("模块图标远程地址不合规：%s", exc)
         if self.icon.startswith("data:"):
             data_uri = self.icon
@@ -246,7 +240,6 @@ class ModuleConfig(BaseModel):
                 self.icon = ""
                 self.icon_data = None
                 self.icon_source = "url"
-                data_uri = None
         elif self.icon_source == "base64":
             if strict_icon:
                 raise ValueError("icon_source=base64 时必须提供 icon_data")
@@ -255,8 +248,7 @@ class ModuleConfig(BaseModel):
             self.icon_data = None
             self.icon_source = "url"
 
-        # Backward compatibility: derive a reasonable daily window from a simple
-        # legacy cron expression when the new fields were not supplied.
+    def _apply_legacy_cron_window(self) -> None:
         fields_set = self.model_fields_set
         if self.default_cron and (
             "default_start_time" not in fields_set
@@ -269,6 +261,7 @@ class ModuleConfig(BaseModel):
                 if "default_end_time" not in fields_set:
                     self.default_end_time = derived[1]
 
+    def _validate_schedule_fields(self) -> None:
         legacy_cycle = self.default_repeat_cycle.strip().lower()
         if legacy_cycle in LEGACY_CYCLE_MAP:
             logger.warning(
@@ -291,6 +284,19 @@ class ModuleConfig(BaseModel):
         except ScheduleError as exc:
             raise ValueError(str(exc)) from exc
 
+    @model_validator(mode="after")
+    def validate_config(self, info: ValidationInfo) -> "ModuleConfig":
+        """Validate config; strict_icon is set only by upload/save callers.
+
+        Non-strict (load/scan) invalid icon data is cleared **on this parsed
+        object only**; it is never written back to the DB or config.json.
+        """
+        strict_icon = bool((info.context or {}).get("strict_icon"))
+        self._validate_params()
+        self._normalize_identity_fields()
+        self._normalize_icon_fields(strict_icon)
+        self._apply_legacy_cron_window()
+        self._validate_schedule_fields()
         self.name = self.name.strip() or "未命名模块"
         self.description = self.description.strip()
         return self
@@ -1367,6 +1373,90 @@ def normalize_accounts(
     return normalized
 
 
+def _normalize_switch_param(param: ModuleParam, value: Any) -> Any:
+    if _is_empty(value):
+        return param.default if isinstance(param.default, bool) else False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.lower() in {"true", "1", "on", "yes"}:
+        return True
+    if isinstance(value, str) and value.lower() in {"false", "0", "off", "no"}:
+        return False
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    raise ModuleConfigError(f"参数「{param.label}」必须是开关值")
+
+
+def _normalize_number_param(
+    param: ModuleParam, value: Any
+) -> tuple[Any, str | None]:
+    if _is_empty(value):
+        value = param.default
+    if _is_empty(value):
+        return None, param.label if param.required else None
+    if isinstance(value, bool):
+        raise ModuleConfigError(f"参数「{param.label}」必须是数字")
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise ModuleConfigError(f"参数「{param.label}」必须是数字") from None
+    if not math.isfinite(number):
+        raise ModuleConfigError(f"参数「{param.label}」必须是有限数字")
+    if param.min is not None and number < param.min:
+        raise ModuleConfigError(f"参数「{param.label}」不能小于 {param.min:g}")
+    if param.max is not None and number > param.max:
+        raise ModuleConfigError(f"参数「{param.label}」不能大于 {param.max:g}")
+    normalized_value = int(number) if number.is_integer() else number
+    if param.key == "chrome_version":
+        if not isinstance(normalized_value, int) or not 1 <= normalized_value <= 999:
+            raise ModuleConfigError("参数「Chrome 主版本号」必须是 1-999 的整数")
+    return normalized_value, None
+
+
+def _normalize_select_param(
+    param: ModuleParam, value: Any, spec: dict[str, Any]
+) -> tuple[Any, str | None]:
+    if _is_empty(value):
+        value = param.default
+    if _is_empty(value):
+        return None, param.label if param.required else None
+    matched = next(
+        (
+            option
+            for option in select_option_values(spec)
+            if option == value or str(option) == str(value)
+        ),
+        None,
+    )
+    if matched is None:
+        raise ModuleConfigError(f"参数「{param.label}」的值不在可选范围内")
+    return matched, None
+
+
+def _normalize_text_param(
+    param: ModuleParam, value: Any
+) -> tuple[Any, str | None]:
+    if _is_empty(value):
+        value = param.default
+    if _is_empty(value):
+        return "", param.label if param.required else None
+    if isinstance(value, (dict, list)):
+        raise ModuleConfigError(f"参数「{param.label}」必须是文本")
+    return str(value), None
+
+
+def _normalize_param_value(
+    param: ModuleParam, value: Any, spec: dict[str, Any]
+) -> tuple[Any, str | None]:
+    if param.type == "switch":
+        return _normalize_switch_param(param, value), None
+    if param.type == "number":
+        return _normalize_number_param(param, value)
+    if param.type == "select":
+        return _normalize_select_param(param, value, spec)
+    return _normalize_text_param(param, value)
+
+
 def validate_and_normalize_params(
     config: ModuleConfig, raw: dict[str, Any] | None
 ) -> dict[str, Any]:
@@ -1377,86 +1467,13 @@ def validate_and_normalize_params(
 
     normalized: dict[str, Any] = {}
     missing: list[str] = []
-
     for param in config.params:
-        value = raw.get(param.key)
-        spec = param.model_dump(mode="json")
-
-        if param.type == "switch":
-            if _is_empty(value):
-                value = param.default if isinstance(param.default, bool) else False
-            elif isinstance(value, bool):
-                pass
-            elif isinstance(value, str) and value.lower() in {"true", "1", "on", "yes"}:
-                value = True
-            elif isinstance(value, str) and value.lower() in {"false", "0", "off", "no"}:
-                value = False
-            elif isinstance(value, (int, float)) and value in (0, 1):
-                value = bool(value)
-            else:
-                raise ModuleConfigError(f"参数「{param.label}」必须是开关值")
-            normalized[param.key] = value
-            continue
-
-        if param.type == "number":
-            if _is_empty(value):
-                value = param.default
-            if _is_empty(value):
-                if param.required:
-                    missing.append(param.label)
-                normalized[param.key] = None
-                continue
-            if isinstance(value, bool):
-                raise ModuleConfigError(f"参数「{param.label}」必须是数字")
-            try:
-                number = float(value)  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-            except (TypeError, ValueError):
-                raise ModuleConfigError(f"参数「{param.label}」必须是数字") from None
-            if not math.isfinite(number):
-                raise ModuleConfigError(f"参数「{param.label}」必须是有限数字")
-            if param.min is not None and number < param.min:
-                raise ModuleConfigError(f"参数「{param.label}」不能小于 {param.min:g}")
-            if param.max is not None and number > param.max:
-                raise ModuleConfigError(f"参数「{param.label}」不能大于 {param.max:g}")
-            normalized_value = int(number) if number.is_integer() else number
-            if param.key == "chrome_version":
-                if not isinstance(normalized_value, int) or not 1 <= normalized_value <= 999:
-                    raise ModuleConfigError("参数「Chrome 主版本号」必须是 1-999 的整数")
-            normalized[param.key] = normalized_value
-            continue
-
-        if param.type == "select":
-            if _is_empty(value):
-                value = param.default
-            if _is_empty(value):
-                if param.required:
-                    missing.append(param.label)
-                normalized[param.key] = None
-                continue
-            matched = next(
-                (
-                    option
-                    for option in select_option_values(spec)
-                    if option == value or str(option) == str(value)
-                ),
-                None,
-            )
-            if matched is None:
-                raise ModuleConfigError(f"参数「{param.label}」的值不在可选范围内")
-            normalized[param.key] = matched
-            continue
-
-        if _is_empty(value):
-            value = param.default
-        if _is_empty(value):
-            if param.required:
-                missing.append(param.label)
-            normalized[param.key] = ""
-            continue
-        if isinstance(value, (dict, list)):
-            raise ModuleConfigError(f"参数「{param.label}」必须是文本")
-        normalized[param.key] = str(value)
-
+        value, missing_label = _normalize_param_value(
+            param, raw.get(param.key), param.model_dump(mode="json")
+        )
+        normalized[param.key] = value
+        if missing_label is not None:
+            missing.append(missing_label)
     if missing:
         raise ModuleConfigError("请填写必填参数：" + "、".join(missing))
     return normalized

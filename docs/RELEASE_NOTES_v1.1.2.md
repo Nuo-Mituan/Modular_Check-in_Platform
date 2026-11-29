@@ -70,3 +70,13 @@
 - 统一设置响应新增 `plan_refresh_pending`；计划刷新失败时接口明确标记，前端提示设置已保存但计划未刷新。
 - 拆分 `_install_zip_sync`：解压、路径校验、目标解析、配置校验分别独立，保留统一回滚。
 - 拆分 `migrate_modules`：显式映射、自动匹配、单条迁移和报告分离。
+
+## 结构收尾（配置与调度）
+
+- 拆分 `Settings.prepare`：目录/密钥/运行限制/推送限制分别独立。
+- 拆分 `_ensure_current_locked`：现有 schedule 收口、候选生成、持久化分别独立，锁粒度与提交顺序保持不变。
+
+## module_loader 结构收尾
+
+- 拆分 `ModuleConfig.validate_config`：参数、标识、图标、旧 cron、周期校验分别独立。
+- 拆分 `validate_and_normalize_params`：switch/number/select/text 四类参数分别归一化，主函数只遍历汇总。
