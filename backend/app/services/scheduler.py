@@ -13,7 +13,7 @@ daily maintenance job prunes old logs.  There are no per-module CronTriggers.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 
 from sqlalchemy import select
 
@@ -56,6 +56,8 @@ logger = logging.getLogger(__name__)
 MODULE_JOB_PREFIX = "module:"
 MAINTENANCE_JOB_ID = "system:log-retention"
 RETRY_JOB_ID = "system:schedule-retry"
+UNIFIED_SWEEP_JOB_ID = "system:unified-batch-sweep"
+UNIFIED_SWEEP_MAX_IDLE = timedelta(minutes=5)
 
 
 class SchedulerService:
@@ -109,13 +111,13 @@ class SchedulerService:
         )
         self._scheduler.add_job(
             self._sweep_unified_batches,
-            trigger=IntervalTrigger(minutes=1),
-            id="system:unified-batch-sweep",
+            trigger=DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(seconds=1)),
+            id=UNIFIED_SWEEP_JOB_ID,
             name="统一推送主触发与超时兜底检查",
             replace_existing=True,
             max_instances=1,
             coalesce=True,
-            misfire_grace_time=60,
+            misfire_grace_time=300,
         )
         self._scheduler.add_job(
             recover_pending_supplements,
@@ -188,6 +190,69 @@ class SchedulerService:
     async def _load_module(self, module_id: int) -> Module | None:
         async with SessionLocal() as db:
             return await db.get(Module, module_id)
+
+    async def _next_unified_sweep_at(self) -> datetime:
+        """Return the next meaningful push activity, bounded by a safety idle."""
+        from ..models import PushBatch
+        from .push_state import BATCH_FAILED, BATCH_PENDING
+
+        now = datetime.now(timezone.utc)
+        local_now = now.astimezone(settings.timezone_info)
+        candidates: list[datetime] = []
+        async with SessionLocal() as db:
+            batches = list(
+                (
+                    await db.execute(
+                        select(PushBatch).where(
+                            PushBatch.cycle_id == local_now.date().isoformat(),
+                            PushBatch.status.in_((BATCH_PENDING, BATCH_FAILED)),
+                        )
+                    )
+                ).scalars()
+            )
+        for batch in batches:
+            values = (
+                (batch.trigger_at, batch.timeout_at)
+                if batch.status == BATCH_PENDING
+                else (batch.timeout_at,)
+            )
+            for value in values:
+                if value is None:
+                    continue
+                value = value.astimezone(timezone.utc)
+                if value <= now:
+                    # Already-due work retries at most once a minute.
+                    candidates.append(now + timedelta(seconds=60))
+                else:
+                    candidates.append(value)
+        next_midnight = datetime.combine(
+            local_now.date() + timedelta(days=1),
+            time(0, 0, 5),
+            tzinfo=settings.timezone_info,
+        ).astimezone(timezone.utc)
+        candidates.append(next_midnight)
+        due = min(candidates)
+        return min(due, now + UNIFIED_SWEEP_MAX_IDLE)
+
+    async def refresh_unified_sweep(self) -> None:
+        """Replace the one-shot sweep with the next activity deadline."""
+        if self._scheduler is None or not self._scheduler.running:
+            return
+        try:
+            run_at = await self._next_unified_sweep_at()
+        except Exception:
+            logger.exception("计算下一次统一推送检查时间失败，使用安全间隔")
+            run_at = datetime.now(timezone.utc) + UNIFIED_SWEEP_MAX_IDLE
+        self._scheduler.add_job(
+            self._sweep_unified_batches,
+            trigger=DateTrigger(run_date=run_at),
+            id=UNIFIED_SWEEP_JOB_ID,
+            name="统一推送主触发与超时兜底检查",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=300,
+        )
 
     async def refresh_module(self, module_id: int) -> bool:
         """Recompute jobs for one module. Safe to call after any config change."""
@@ -462,6 +527,8 @@ class SchedulerService:
             logger.info("已注册统一推送主触发 %s → %s", batch.cycle_id, run_date)
         except Exception:
             logger.exception("计算统一推送时间失败")
+        finally:
+            await self.refresh_unified_sweep()
 
     async def _run_unified_main(self, cycle_id: str) -> None:
         try:
@@ -470,6 +537,8 @@ class SchedulerService:
             await flush_batch(cycle_id, mode=FLUSH_MAIN)
         except Exception:
             logger.exception("统一推送主触发失败：%s", cycle_id)
+        finally:
+            await self.refresh_unified_sweep()
 
     async def _plan_unified_batch(self) -> None:
         await self.plan_unified_batch()
@@ -479,12 +548,16 @@ class SchedulerService:
             await ensure_batch()
         except Exception:
             logger.exception("初始化统一推送批次失败")
+        finally:
+            await self.refresh_unified_sweep()
 
     async def _sweep_unified_batches(self) -> None:
         try:
             await flush_due_batches()
         except Exception:
             logger.exception("统一推送批次超时检查失败")
+        finally:
+            await self.refresh_unified_sweep()
 
     async def _cleanup_logs(self) -> None:
         try:

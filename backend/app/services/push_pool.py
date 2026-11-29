@@ -174,6 +174,12 @@ async def record_unified_result(
 
     if decision.applied:
         await _flush_early_if_complete(cycle_id)
+        try:
+            from .scheduler import scheduler_service
+
+            await scheduler_service.refresh_unified_sweep()
+        except Exception:
+            logger.exception("刷新统一推送 sweep 计划失败")
 
 
 __all__ = [

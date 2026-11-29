@@ -9,7 +9,7 @@
 1. 读取所有 `enabled=true` 且 `push_unified=true` 的模块；
 2. 读取每个模块当天的实际随机签到时间 `ModuleSchedule.scheduled_at`；
 3. 按现有规则取最晚执行截止时间（含模块 `execution_timeout_seconds`），写入 `push_batches.trigger_at`；
-4. 每分钟 sweep 检查 `now >= trigger_at`，立即汇总并发送；
+4. 主触发与兜底由动态 sweep 在下一个活动时间检查，空闲时最长 5 分钟唤醒一次；
 5. 若主触发前全部预期模块都已写入终态结果，系统会立即提前触发汇总，不再等待 `execution_timeout_seconds` 截止时间。
 
 若主触发发送成功：
@@ -23,7 +23,7 @@
 ## 1.1 结果入池
 
 定时模块执行完成后，执行器通过 `record_unified_result` **立即写入** `push_pool`；
-该写入与通知模板/渠道渲染解耦。每分钟 sweep 只负责时间触发、超时兜底和跨日清理，
+该写入与通知模板/渠道渲染解耦。动态 sweep 只负责时间触发、超时兜底和跨日清理，
 不负责收集模块执行结果。
 
 ## 2. 超时兜底（仅异常补偿）
@@ -73,7 +73,7 @@ pending
 | 任务 | 时间 | 作用 |
 | --- | --- | --- |
 | `system:unified-batch-plan` | 每日 01:00 | 计算并持久化主触发时间 |
-| `system:unified-batch-sweep` | 每分钟 | 主触发到达检查 + 超时兜底 |
+| `system:unified-batch-sweep` | 动态一次性 | 下一次 trigger/timeout/跨日节点，最长 5 分钟安全间隔 |
 | `system:unified-batch-init` | 每日 00:05 | 创建当天预期批次 |
 
 应用启动时也会调用一次 `plan_unified_batch()`，兼容错过 01:00 的进程重启。
