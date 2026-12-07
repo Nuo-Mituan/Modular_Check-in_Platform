@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 
 from app.config import settings
 from app.database import SessionLocal, init_db
@@ -77,6 +77,15 @@ async def _set_pool_status(cycle_id: str, module_id: int, status: str) -> None:
         )
         assert row is not None
         row.status = status
+        await db.commit()
+
+
+async def _clear_push_state() -> None:
+    async with SessionLocal() as db:
+        from app.models import PushOutbox
+        await db.execute(delete(PushOutbox))
+        await db.execute(delete(PushPool))
+        await db.execute(delete(PushBatch))
         await db.commit()
 
 
@@ -856,6 +865,7 @@ async def test_noop_batch_restores_outbox_audit() -> None:
     from app.models import PushOutbox
 
     await init_db()
+    await _clear_push_state()
     await _disable_pool_modules()
     cycle = datetime.now(settings.timezone_info).date().isoformat()
     only_skip = _module(cycle="yearly", sub="01-01")
@@ -879,6 +889,7 @@ async def test_cross_day_pending_batches_are_terminalized() -> None:
     from datetime import timedelta
 
     await init_db()
+    await _clear_push_state()
     await _disable_pool_modules()
     from sqlalchemy import delete
     async with SessionLocal() as db:
@@ -1372,8 +1383,9 @@ async def test_scheduled_completion_writes_unified_pool_immediately(monkeypatch)
 @pytest.mark.asyncio
 async def test_early_flush_blocks_timeout_fallback(fast_retries) -> None:
     await init_db()
+    await _clear_push_state()
     await _disable_pool_modules()
-    cycle = "2026-12-01"
+    cycle = datetime.now(settings.timezone_info).date().isoformat()
     module = _module(cycle="daily")
     (module_id,) = await _add_modules(module)
     await push_pool.ensure_batch(cycle)
@@ -1406,6 +1418,7 @@ async def test_early_flush_blocks_timeout_fallback(fast_retries) -> None:
 @pytest.mark.asyncio
 async def test_sweep_skips_settings_for_future_batch(monkeypatch) -> None:
     await init_db()
+    await _clear_push_state()
     await _disable_pool_modules()
     cycle = datetime.now(settings.timezone_info).date().isoformat()
     module = _module(cycle="daily")
