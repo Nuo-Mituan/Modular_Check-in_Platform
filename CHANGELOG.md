@@ -30,6 +30,10 @@
 - Element Plus 按需组件导入并移除全量图标注册，vendor JS 体积约减半。
 - 抽取共享 Vite 插件配置，Vitest 与生产构建共用 Element Plus 自动解析。
 
+### Docs
+
+- `.cursorrules` / `.cursorrules.md` 合并迁移为 `AGENTS.md`。
+
 ### Fixed
 
 - 模块预期执行时间日志按模块/日期/时间点去重，避免整点补偿每小时刷屏。
