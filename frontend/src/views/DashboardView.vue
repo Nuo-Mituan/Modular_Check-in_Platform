@@ -113,8 +113,8 @@
       <section class="panel recent-panel">
         <div class="panel-head">
           <div>
-            <div class="panel-title">最近执行</div>
-            <div class="panel-desc">所有模块最新的运行结果，点击行可查看实时 / 历史日志</div>
+            <div class="panel-title">最近失败</div>
+            <div class="panel-desc">最近执行失败的项目，点击行可查看实时 / 历史日志</div>
           </div>
           <router-link to="/logs" class="text-link">
             全部记录 <el-icon><ArrowRight /></el-icon>
@@ -192,8 +192,8 @@
           </el-table>
           <div v-else class="empty-state">
             <div class="empty-state__icon"><el-icon><Document /></el-icon></div>
-            <div class="empty-state__title">还没有执行记录</div>
-            <div class="empty-state__desc">配置好模块后点击「立即执行」，或等待定时任务触发。</div>
+            <div class="empty-state__title">最近没有失败记录</div>
+            <div class="empty-state__desc">所有模块执行正常，或尚未产生执行记录。</div>
           </div>
         </div>
       </section>
@@ -393,7 +393,7 @@ async function refresh() {
   loading.value = true
   try {
     const [dashboard, moduleList] = await Promise.all([
-      dashboardApi.get({ recent_limit: 7 }),
+      dashboardApi.get({ recent_limit: 7, recent_status: 'failed' }),
       modulesApi.list(),
     ])
     stats.value = dashboard.stats

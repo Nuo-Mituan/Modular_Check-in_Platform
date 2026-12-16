@@ -1,6 +1,6 @@
 # API 契约清单
 
-版本：`1.1.2`
+版本：`1.1.3`
 
 > 由 `scripts/openapi_base.json` 生成；请求/响应字段以 OpenAPI schema 为准。
 
@@ -67,6 +67,14 @@
 - `has_update`
 - `html_url`
 - `check_failed`
+
+## 运行概览最近记录
+
+`GET /api/dashboard`：
+
+- `recent_limit`：返回条数，默认 8，范围 1–30；
+- `recent_status`：可选，`success` 或 `failed`；不传时保持原有最近执行行为；
+- 运行概览页面当前使用 `recent_status=failed`，仅展示最近失败记录。
 
 ## 统一推送设置响应
 

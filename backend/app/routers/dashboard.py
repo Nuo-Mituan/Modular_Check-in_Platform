@@ -27,9 +27,12 @@ router = APIRouter(
 )
 
 
-@router.get("", response_model=DashboardOut, summary="仪表盘统计与最近执行")
+@router.get("", response_model=DashboardOut, summary="仪表盘统计与最近记录")
 async def get_dashboard(
     recent_limit: int = Query(default=8, ge=1, le=30),
+    recent_status: str | None = Query(
+        default=None, pattern="^(success|failed)$"
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> DashboardOut:
     start_utc, end_utc = today_bounds_utc(settings.timezone_info)
@@ -80,16 +83,13 @@ async def get_dashboard(
     completed = today_success + today_failed
     success_rate = round(today_success / completed * 100, 1) if completed else 0.0
 
+    recent_stmt = select(ExecutionLog).order_by(
+        ExecutionLog.started_at.desc(), ExecutionLog.id.desc()
+    )
+    if recent_status is not None:
+        recent_stmt = recent_stmt.where(ExecutionLog.status == recent_status)
     recent_rows = (
-        (
-            await db.execute(
-                select(ExecutionLog)
-                .order_by(ExecutionLog.started_at.desc(), ExecutionLog.id.desc())
-                .limit(recent_limit)
-            )
-        )
-        .scalars()
-        .all()
+        (await db.execute(recent_stmt.limit(recent_limit))).scalars().all()
     )
 
     return DashboardOut(

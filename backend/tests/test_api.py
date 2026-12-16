@@ -744,6 +744,16 @@ async def test_cookie_auth_security_and_modules(frozen_clock) -> None:
 
             dashboard = (await client.get("/api/dashboard")).json()
             assert dashboard["stats"]["today_runs"] >= 2
+            failed_dashboard = (
+                await client.get("/api/dashboard?recent_status=failed")
+            ).json()
+            assert all(
+                row["status"] == "failed" for row in failed_dashboard["recent"]
+            )
+            invalid_status = await client.get(
+                "/api/dashboard?recent_status=unknown"
+            )
+            assert invalid_status.status_code == 422
             logs = (await client.get("/api/logs?page=1&page_size=20")).json()
             assert logs["total"] >= 2
 
