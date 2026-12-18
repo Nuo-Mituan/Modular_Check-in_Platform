@@ -13,6 +13,10 @@
           <el-icon><Refresh /></el-icon>
           扫描目录
         </el-button>
+        <el-button @click="openGroupDialog">
+          <el-icon><Folder /></el-icon>
+          新建分组
+        </el-button>
         <el-button type="primary" @click="openUpload">
           <el-icon><Plus /></el-icon>
           上传模块
@@ -60,6 +64,70 @@
         </button>
       </div>
       <span class="result-note">共 {{ filtered.length }} 个模块</span>
+    </div>
+
+    <div v-if="groups.length" class="groups-block">
+      <div class="groups-head">
+        <div>
+          <span class="eyebrow">GROUPS</span>
+          <h2>模块分组</h2>
+        </div>
+        <span class="result-note">共 {{ groups.length }} 个分组</span>
+      </div>
+      <div class="module-grid">
+        <article
+          v-for="(group, index) in groups"
+          :key="`group-${group.id}`"
+          class="module-card group-card"
+          @click="goGroup(group)"
+        >
+          <div class="card-top">
+            <ModuleIcon
+              v-if="group.icon_module"
+              :icon="group.icon_module.icon"
+              :source="group.icon_module.icon_source"
+              :icon-data="group.icon_module.icon_data"
+              :module-key="group.icon_module.key"
+              :module-id="group.icon_module.id"
+              :size="48"
+              :tone="index + group.id"
+            />
+            <div v-else class="group-fallback-icon"><el-icon><Folder /></el-icon></div>
+            <div class="card-heading">
+              <div class="card-title-line">
+                <h2 :title="group.name">{{ group.name }}</h2>
+                <span class="version-badge">{{ group.type === 'execution' ? '执行分组' : '普通分组' }}</span>
+              </div>
+              <div class="card-key-line">
+                <span class="mono">{{ group.type === 'execution' ? describeSchedule(group.start_time, group.end_time, group.repeat_cycle, group.repeat_sub_value) : '自由组合模块' }}</span>
+              </div>
+            </div>
+          </div>
+          <p class="card-description">
+            {{ group.type === 'execution' ? '按顺序执行组内模块，任一模块失败后停止后续模块。' : '用于整理和快速查看一组模块。' }}
+          </p>
+          <div class="card-meta">
+            <div class="meta-row">
+              <span class="meta-label"><el-icon><Grid /></el-icon>模块</span>
+              <span class="meta-value">{{ group.module_count }} 个模块</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label"><el-icon><CircleCheck /></el-icon>成功</span>
+              <span class="meta-value success-text">{{ group.success_count }} 个</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label"><el-icon><Warning /></el-icon>失败</span>
+              <span class="meta-value fail-text">{{ group.failed_count }} 个</span>
+            </div>
+          </div>
+          <div class="card-footer" @click.stop>
+            <button type="button" class="card-action" @click="goGroup(group)">
+              <el-icon><Setting /></el-icon>
+              管理分组
+            </button>
+          </div>
+        </article>
+      </div>
     </div>
 
     <div v-if="initialLoading" class="module-grid">
@@ -243,6 +311,38 @@
       @finished="handleRunFinished"
     />
 
+    <el-dialog v-model="groupDialogOpen" title="新建分组" width="460px" @closed="resetGroupForm">
+      <el-form label-width="86px">
+        <el-form-item label="分组名称">
+          <el-input v-model="groupForm.name" maxlength="120" placeholder="例如：日常任务 / 顺序执行组" />
+        </el-form-item>
+        <el-form-item label="分组类型">
+          <el-radio-group v-model="groupForm.type">
+            <el-radio value="normal">普通分组</el-radio>
+            <el-radio value="execution">执行分组</el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <template v-if="groupForm.type === 'execution'">
+          <el-form-item label="执行时间">
+            <RandomScheduleField
+              v-model:start-time="groupForm.startTime"
+              v-model:end-time="groupForm.endTime"
+              v-model:repeat-cycle="groupForm.repeatCycle"
+              v-model:repeat-sub-value="groupForm.repeatSubValue"
+            />
+          </el-form-item>
+          <el-form-item label="组级推送">
+            <el-checkbox v-model="groupForm.pushUnified">统一推送</el-checkbox>
+            <el-checkbox v-model="groupForm.pushIndependent">独立推送</el-checkbox>
+          </el-form-item>
+        </template>
+      </el-form>
+      <template #footer>
+        <el-button @click="groupDialogOpen = false">取消</el-button>
+        <el-button type="primary" :loading="groupSaving" @click="submitGroup">创建</el-button>
+      </template>
+    </el-dialog>
+
     <el-dialog
       v-model="uploadDialogOpen"
       title="上传模块"
@@ -335,6 +435,9 @@ import {
   Close,
   Delete,
   Document,
+  Folder,
+  Grid,
+  CircleCheck,
   MoreFilled,
   Plus,
   Refresh,
@@ -348,15 +451,20 @@ import {
   WarningFilled,
 } from '@element-plus/icons-vue'
 import ModuleIcon from '@/components/ModuleIcon.vue'
+import RandomScheduleField from '@/components/RandomScheduleField.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import RunLogDrawer from '@/components/RunLogDrawer.vue'
-import { modulesApi } from '@/api'
-import { cycleDayLabel, scheduleStatusMeta } from '@/utils/schedule'
+import { groupsApi, modulesApi } from '@/api'
+import { cycleDayLabel, describeSchedule, scheduleStatusMeta } from '@/utils/schedule'
 import { formatDateTime, timeFromNow } from '@/utils/format'
 
 const router = useRouter()
 
 const modules = ref([])
+const groups = ref([])
+const groupDialogOpen = ref(false)
+const groupSaving = ref(false)
+const groupForm = reactive({ name: '', type: 'normal', startTime: '08:00', endTime: '09:00', repeatCycle: 'daily', repeatSubValue: '', pushUnified: false, pushIndependent: false })
 const keyword = ref('')
 const filter = ref('all')
 const loading = ref(false)
@@ -412,7 +520,12 @@ function resetFilters() {
 async function load(silent = false) {
   if (!silent) loading.value = true
   try {
-    modules.value = await modulesApi.list()
+    const [moduleList, groupList] = await Promise.all([
+      modulesApi.list(),
+      groupsApi.list(),
+    ])
+    modules.value = moduleList
+    groups.value = groupList
   } catch {
     // The HTTP layer shows the error.
   } finally {
@@ -517,6 +630,55 @@ async function deleteModule(module) {
   } catch {
     // Error already displayed.
   }
+}
+
+function openGroupDialog() {
+  groupForm.name = ''
+  groupForm.type = 'normal'
+  groupForm.startTime = '08:00'
+  groupForm.endTime = '09:00'
+  groupForm.repeatCycle = 'daily'
+  groupForm.repeatSubValue = ''
+  groupForm.pushUnified = false
+  groupForm.pushIndependent = false
+  groupDialogOpen.value = true
+}
+
+function resetGroupForm() {
+  groupSaving.value = false
+}
+
+async function submitGroup() {
+  const name = groupForm.name.trim()
+  if (!name) {
+    ElMessage.warning('请填写分组名称')
+    return
+  }
+  groupSaving.value = true
+  try {
+    const created = await groupsApi.create({
+      name,
+      type: groupForm.type,
+      start_time: groupForm.type === 'execution' ? groupForm.startTime : null,
+      end_time: groupForm.type === 'execution' ? groupForm.endTime : null,
+      repeat_cycle: groupForm.type === 'execution' ? groupForm.repeatCycle : null,
+      repeat_sub_value: groupForm.type === 'execution' ? groupForm.repeatSubValue : null,
+      push_unified: groupForm.type === 'execution' && groupForm.pushUnified,
+      push_independent: groupForm.type === 'execution' && groupForm.pushIndependent,
+    })
+    groupDialogOpen.value = false
+    ElMessage.success('分组已创建')
+    await load(true)
+    router.push({ name: 'group-detail', params: { id: created.id } })
+  } catch {
+    // Error already displayed.
+  } finally {
+    groupSaving.value = false
+  }
+}
+
+function goGroup(group) {
+  router.push({ name: 'group-detail', params: { id: group.id } })
 }
 
 function openUpload() {
@@ -1489,5 +1651,44 @@ onMounted(() => load())
     display: flex;
     margin-top: 8px;
   }
+}
+.groups-block {
+  margin-bottom: 26px;
+}
+
+.groups-head {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.groups-head h2 {
+  margin: 4px 0 0;
+  font-size: 18px;
+}
+
+.group-card {
+  cursor: pointer;
+}
+
+.group-fallback-icon {
+  display: grid;
+  width: 48px;
+  height: 48px;
+  flex: none;
+  place-items: center;
+  color: #7c6ee6;
+  background: linear-gradient(145deg, #f4f0ff, #e8e1ff);
+  border-radius: 14px;
+  font-size: 24px;
+}
+
+.group-card .success-text {
+  color: #059669;
+}
+
+.group-card .fail-text {
+  color: #dc2626;
 }
 </style>

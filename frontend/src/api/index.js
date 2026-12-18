@@ -30,6 +30,18 @@ export const modulesApi = {
     http.post(`/modules/${id}/reveal-sensitive`, payload),
 }
 
+export const groupsApi = {
+  list: () => http.get('/groups'),
+  get: (id) => http.get(`/groups/${id}`),
+  create: (payload) => http.post('/groups', payload),
+  update: (id, payload) => http.put(`/groups/${id}`, payload),
+  remove: (id) => http.delete(`/groups/${id}`),
+  addModule: (id, moduleId) => http.post(`/groups/${id}/modules`, { module_id: moduleId }),
+  removeModule: (id, moduleId) => http.delete(`/groups/${id}/modules/${moduleId}`),
+  reorder: (id, moduleIds) => http.put(`/groups/${id}/order`, { module_ids: moduleIds }),
+  run: (id) => http.post(`/groups/${id}/run`),
+}
+
 export const pushApi = {
   getConfig: () => http.get('/push/config'),
   saveConfig: (payload) => http.put('/push/config', payload),

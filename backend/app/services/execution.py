@@ -199,7 +199,7 @@ async def _launch_execution(module_id: int, trigger: str) -> int:
             lock.release()
 
 
-async def run_scheduled(module_id: int) -> int | None:
+async def run_scheduled(module_id: int, *, suppress_push: bool = False) -> int | None:
     """Scheduled entry point. Skips when the module is disabled or already running."""
     lock = _lock_for(module_id)
     if lock.locked():
@@ -221,7 +221,14 @@ async def run_scheduled(module_id: int) -> int | None:
 
         hub.begin(log_id)
         handed_off = True
-        await _execute(module_id, log_id, started_at, TRIGGER_SCHEDULE, module.key)
+        await _execute(
+            module_id,
+            log_id,
+            started_at,
+            TRIGGER_SCHEDULE,
+            module.key,
+            suppress_push=suppress_push,
+        )
         return log_id
     finally:
         if not handed_off and lock.locked():
@@ -641,6 +648,10 @@ async def _record_unified_completion(
             module = await db.get(Module, module_id)
             if module is None or not bool(module.push_unified):
                 return
+            from .module_groups import execution_group_for_module
+
+            if await execution_group_for_module(db, module_id) is not None:
+                return
         details = _push_payload(outcome).get("details", "")
         await record_unified_result(
             module_id,
@@ -669,6 +680,10 @@ async def _send_execution_notification(
         async with SessionLocal() as db:
             module = await db.get(Module, module_id)
             if module is None:
+                return
+            from .module_groups import execution_group_for_module
+
+            if await execution_group_for_module(db, module_id) is not None:
                 return
             push_unified = bool(module.push_unified)
             push_independent = bool(module.push_independent)
@@ -701,6 +716,8 @@ async def _execute(
     started_at: datetime,
     trigger: str,
     module_key: str = "unknown",
+    *,
+    suppress_push: bool = False,
 ) -> None:
     capture = OutputCapture(hub, log_id, settings.log_max_chars, module_key)
     started_perf = time.perf_counter()
@@ -749,7 +766,7 @@ async def _execute(
             hub.finish(
                 log_id, outcome.status, redact_text(outcome.message), duration_ms
             )
-            if not cancelled:
+            if not cancelled and not suppress_push:
                 await _record_unified_completion(module_id, outcome, trigger)
                 await _send_execution_notification(
                     module_id, outcome, duration_ms, trigger

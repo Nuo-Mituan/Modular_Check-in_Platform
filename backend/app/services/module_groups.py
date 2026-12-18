@@ -1,0 +1,503 @@
+"""Module group CRUD, summaries and serial execution-group runner."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from ..database import SessionLocal
+from ..models import (
+    GROUP_TYPE_EXECUTION,
+    GROUP_TYPE_NORMAL,
+    ExecutionLog,
+    Module,
+    ModuleGroup,
+    ModuleGroupMember,
+)
+from ..scheduling import ScheduleError, parse_hhmm, validate_schedule
+from ..timeutils import utcnow
+
+logger = logging.getLogger(__name__)
+GROUP_TYPES = {GROUP_TYPE_NORMAL, GROUP_TYPE_EXECUTION}
+
+
+def _validate_name(name: str) -> str:
+    value = (name or "").strip()
+    if not value:
+        raise ValueError("分组名称不能为空")
+    if len(value) > 120:
+        raise ValueError("分组名称不能超过 120 个字符")
+    return value
+
+
+def _validate_execute_time(value: str | None) -> str | None:
+    if value is None or not str(value).strip():
+        return None
+    try:
+        hour, minute = parse_hhmm(str(value).strip())
+    except ScheduleError as exc:
+        raise ValueError(str(exc)) from exc
+    return f"{hour:02d}:{minute:02d}"
+
+
+async def _load_group(
+    db: AsyncSession, group_id: int
+) -> ModuleGroup | None:
+    return await db.scalar(
+        select(ModuleGroup)
+        .where(ModuleGroup.id == group_id)
+        .options(selectinload(ModuleGroup.members))
+        .execution_options(populate_existing=True)
+    )
+
+
+async def _member_modules(db: AsyncSession, group: ModuleGroup) -> list[tuple[ModuleGroupMember, Module]]:
+    if not group.members:
+        return []
+    ids = [member.module_id for member in group.members]
+    modules = {
+        row.id: row
+        for row in (
+            (await db.execute(select(Module).where(Module.id.in_(ids)))).scalars().all()
+        )
+    }
+    return [
+        (member, modules[member.module_id])
+        for member in sorted(group.members, key=lambda item: (item.position, item.id))
+        if member.module_id in modules
+    ]
+
+
+def _icon_payload(module: Module | None) -> dict[str, Any] | None:
+    if module is None:
+        return None
+    return {
+        "id": module.id,
+        "key": module.key,
+        "name": module.name,
+        "icon": module.icon,
+        "icon_source": module.icon_source,
+        "icon_data": module.icon_data,
+    }
+
+
+async def group_summary(db: AsyncSession, group: ModuleGroup) -> dict[str, Any]:
+    members = await _member_modules(db, group)
+    modules = [module for _, module in members]
+    icon_module = None
+    if group.icon_module_id is not None:
+        icon_module = next(
+            (module for module in modules if module.id == group.icon_module_id),
+            None,
+        )
+        if icon_module is None:
+            icon_module = await db.get(Module, group.icon_module_id)
+    if group.type == GROUP_TYPE_EXECUTION:
+        success_count = int(group.last_success_count or 0)
+        failed_count = int(group.last_failed_count or 0)
+    else:
+        success_count = sum(1 for module in modules if module.last_status == "success")
+        failed_count = sum(1 for module in modules if module.last_status == "failed")
+    return {
+        "id": group.id,
+        "name": group.name,
+        "type": group.type,
+        "icon_module_id": group.icon_module_id,
+        "icon_module": _icon_payload(icon_module),
+        "execute_time": group.execute_time,
+        "start_time": group.start_time,
+        "end_time": group.end_time,
+        "repeat_cycle": group.repeat_cycle,
+        "repeat_sub_value": group.repeat_sub_value,
+        "push_unified": bool(group.push_unified),
+        "push_independent": bool(group.push_independent),
+        "module_count": len(members),
+        "success_count": success_count,
+        "failed_count": failed_count,
+        "last_run_at": group.last_run_at,
+        "created_at": group.created_at,
+        "updated_at": group.updated_at,
+    }
+
+
+async def list_groups(db: AsyncSession) -> list[dict[str, Any]]:
+    groups = list(
+        (
+            await db.execute(
+                select(ModuleGroup)
+                .options(selectinload(ModuleGroup.members))
+                .order_by(ModuleGroup.type.desc(), ModuleGroup.created_at.asc())
+            )
+        ).scalars().all()
+    )
+    return [await group_summary(db, group) for group in groups]
+
+
+async def get_group(db: AsyncSession, group_id: int) -> ModuleGroup:
+    group = await _load_group(db, group_id)
+    if group is None:
+        raise HTTPException(status_code=404, detail="分组不存在")
+    return group
+
+
+async def group_member_modules(db: AsyncSession, group_id: int) -> list[Module]:
+    group = await get_group(db, group_id)
+    return [module for _, module in await _member_modules(db, group)]
+
+
+def _resolve_schedule(
+    start_time: str | None,
+    end_time: str | None,
+    repeat_cycle: str | None,
+    repeat_sub_value: str | None,
+    execute_time: str | None,
+) -> tuple[str, str, str, str]:
+    if start_time is None and end_time is None and execute_time:
+        start_time = execute_time
+        end_time = execute_time
+    try:
+        return validate_schedule(
+            start_time or "08:00",
+            end_time or "09:00",
+            repeat_cycle or "daily",
+            repeat_sub_value or "",
+        )
+    except ScheduleError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+async def create_group(
+    db: AsyncSession,
+    *,
+    name: str,
+    type: str,
+    execute_time: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    repeat_cycle: str | None = None,
+    repeat_sub_value: str | None = None,
+    push_unified: bool = False,
+    push_independent: bool = False,
+) -> ModuleGroup:
+    value = _validate_name(name)
+    if type not in GROUP_TYPES:
+        raise ValueError("分组类型不合法")
+    start, end, cycle, sub_value = _resolve_schedule(
+        start_time, end_time, repeat_cycle, repeat_sub_value, execute_time
+    )
+    execute_time = start if start == end else None
+    if await db.scalar(select(ModuleGroup).where(ModuleGroup.name == value)):
+        raise ValueError("分组名称已存在")
+    group = ModuleGroup(
+        name=value,
+        type=type,
+        execute_time=execute_time,
+        start_time=start,
+        end_time=end,
+        repeat_cycle=cycle,
+        repeat_sub_value=sub_value,
+        push_unified=push_unified,
+        push_independent=push_independent,
+    )
+    db.add(group)
+    await db.commit()
+    await db.refresh(group)
+    return await _load_group(db, group.id) or group
+
+
+async def update_group(
+    db: AsyncSession,
+    group_id: int,
+    *,
+    name: str | None = None,
+    icon_module_id: int | None = None,
+    clear_icon: bool = False,
+    execute_time: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    repeat_cycle: str | None = None,
+    repeat_sub_value: str | None = None,
+    push_unified: bool | None = None,
+    push_independent: bool | None = None,
+) -> ModuleGroup:
+    group = await get_group(db, group_id)
+    if name is not None:
+        value = _validate_name(name)
+        duplicate = await db.scalar(
+            select(ModuleGroup).where(
+                ModuleGroup.name == value, ModuleGroup.id != group_id
+            )
+        )
+        if duplicate:
+            raise ValueError("分组名称已存在")
+        group.name = value
+    if clear_icon:
+        group.icon_module_id = None
+    elif icon_module_id is not None:
+        member_ids = {member.module_id for member in group.members}
+        if icon_module_id not in member_ids:
+            raise ValueError("分组图标必须选择组内模块")
+        group.icon_module_id = icon_module_id
+    if (
+        start_time is not None
+        or end_time is not None
+        or repeat_cycle is not None
+        or repeat_sub_value is not None
+        or execute_time is not None
+    ):
+        if execute_time is not None and start_time is None and end_time is None:
+            start_time = execute_time
+            end_time = execute_time
+        start, end, cycle, sub_value = _resolve_schedule(
+            start_time if start_time is not None else group.start_time,
+            end_time if end_time is not None else group.end_time,
+            repeat_cycle if repeat_cycle is not None else group.repeat_cycle,
+            repeat_sub_value
+            if repeat_sub_value is not None
+            else group.repeat_sub_value,
+            execute_time,
+        )
+        group.start_time = start
+        group.end_time = end
+        group.repeat_cycle = cycle
+        group.repeat_sub_value = sub_value
+        group.execute_time = start if start == end else None
+    if push_unified is not None:
+        group.push_unified = push_unified
+    if push_independent is not None:
+        group.push_independent = push_independent
+    await db.commit()
+    return await _load_group(db, group_id) or group
+
+
+async def delete_group(db: AsyncSession, group_id: int) -> None:
+    group = await get_group(db, group_id)
+    await db.delete(group)
+    await db.commit()
+
+
+async def add_module(
+    db: AsyncSession, group_id: int, module_id: int
+) -> ModuleGroup:
+    group = await get_group(db, group_id)
+    module = await db.get(Module, module_id)
+    if module is None:
+        raise HTTPException(status_code=404, detail="模块不存在")
+    existing = next(
+        (member for member in group.members if member.module_id == module_id),
+        None,
+    )
+    if existing is not None:
+        return group
+    if group.type == GROUP_TYPE_EXECUTION:
+        other = await db.scalar(
+            select(ModuleGroupMember)
+            .join(ModuleGroup, ModuleGroup.id == ModuleGroupMember.group_id)
+            .where(
+                ModuleGroup.type == GROUP_TYPE_EXECUTION,
+                ModuleGroupMember.module_id == module_id,
+                ModuleGroupMember.group_id != group_id,
+            )
+        )
+        if other is not None:
+            raise ValueError("该模块已在其他执行分组中")
+    position = max((member.position for member in group.members), default=-1) + 1
+    db.add(
+        ModuleGroupMember(
+            group_id=group_id, module_id=module_id, position=position
+        )
+    )
+    await db.commit()
+    return await _load_group(db, group_id) or group
+
+
+async def remove_module(
+    db: AsyncSession, group_id: int, module_id: int
+) -> ModuleGroup:
+    group = await get_group(db, group_id)
+    member = next(
+        (item for item in group.members if item.module_id == module_id), None
+    )
+    if member is None:
+        return group
+    if group.icon_module_id == module_id:
+        group.icon_module_id = None
+    await db.delete(member)
+    await db.flush()
+    remaining = [
+        item
+        for item in group.members
+        if item.module_id != module_id
+    ]
+    for index, item in enumerate(
+        sorted(remaining, key=lambda value: (value.position, value.id))
+    ):
+        item.position = index
+    await db.commit()
+    return await _load_group(db, group_id) or group
+
+
+async def reorder_modules(
+    db: AsyncSession, group_id: int, module_ids: list[int]
+) -> ModuleGroup:
+    group = await get_group(db, group_id)
+    current = {member.module_id: member for member in group.members}
+    if len(module_ids) != len(current) or set(module_ids) != set(current):
+        raise ValueError("模块顺序列表与分组成员不一致")
+    for index, module_id in enumerate(module_ids):
+        current[module_id].position = index
+    await db.commit()
+    return await _load_group(db, group_id) or group
+
+
+async def execution_group_for_module(db: AsyncSession, module_id: int) -> int | None:
+    return await db.scalar(
+        select(ModuleGroupMember.group_id)
+        .join(ModuleGroup, ModuleGroup.id == ModuleGroupMember.group_id)
+        .where(
+            ModuleGroup.type == GROUP_TYPE_EXECUTION,
+            ModuleGroupMember.module_id == module_id,
+        )
+    )
+
+
+async def execution_group_module_ids(db: AsyncSession) -> set[int]:
+    return set(
+        (
+            await db.execute(
+                select(ModuleGroupMember.module_id)
+                .join(ModuleGroup, ModuleGroup.id == ModuleGroupMember.group_id)
+                .where(ModuleGroup.type == GROUP_TYPE_EXECUTION)
+            )
+        ).scalars()
+    )
+
+
+async def _mark_unified_failed(module: Module | None, message: str) -> None:
+    if module is None or not bool(module.push_unified):
+        return
+    from .push_pool import record_unified_result
+
+    try:
+        await record_unified_result(
+            module.id,
+            status="failed",
+            message=message,
+            details=message,
+            trigger="schedule",
+        )
+    except Exception:
+        logger.exception("执行分组写入统一推送失败（模块 %s）", module.id)
+
+
+async def _send_group_push(
+    group_id: int,
+    *,
+    group_name: str,
+    status: str,
+    message: str,
+    details: str,
+    push_unified: bool,
+    push_independent: bool,
+) -> None:
+    from .push import send_independent_group
+    from .push_pool import record_group_unified_result
+
+    try:
+        if push_unified:
+            await record_group_unified_result(
+                group_id,
+                status=status,
+                message=message,
+                details=details,
+                trigger="schedule",
+            )
+        elif push_independent:
+            await send_independent_group(
+                group_id,
+                group_name=group_name,
+                message=message,
+                details=details,
+                trigger="schedule",
+                status=status,
+            )
+    except Exception:
+        logger.exception("执行分组推送失败：%s", group_name)
+
+
+async def execute_execution_group(
+    group_id: int, *, notify: bool = True
+) -> dict[str, int]:
+    """Run an execution group sequentially; stop at the first failure."""
+    from .execution import run_scheduled
+
+    async with SessionLocal() as db:
+        group = await _load_group(db, group_id)
+        if group is None or group.type != GROUP_TYPE_EXECUTION:
+            return {"success": 0, "failed": 0}
+        group_name = group.name
+        members = await _member_modules(db, group)
+    success = 0
+    failed = 0
+    for index, (_, module) in enumerate(members):
+        if not module.enabled or module.load_error:
+            failed += 1
+            await _mark_unified_failed(module, "执行分组模块不可用，已停止")
+            for _, tail in members[index + 1 :]:
+                await _mark_unified_failed(tail, "执行分组前序模块失败，未执行")
+            break
+        log_id = await run_scheduled(module.id, suppress_push=True)
+        if log_id is None:
+            failed += 1
+            await _mark_unified_failed(module, "执行分组模块无法启动，已停止")
+            for _, tail in members[index + 1 :]:
+                await _mark_unified_failed(tail, "执行分组前序模块失败，未执行")
+            break
+        async with SessionLocal() as db:
+            log = await db.get(ExecutionLog, log_id)
+            status = log.status if log is not None else "failed"
+        if status == "success":
+            success += 1
+            continue
+        failed += 1
+        for _, tail in members[index + 1 :]:
+            await _mark_unified_failed(tail, "执行分组前序模块失败，未执行")
+        break
+    total = len(members)
+    failed = total - success
+    rate = round(success * 100 / total) if total else 0
+    group_message = (
+        f"{group_name}执行成功"
+        if failed == 0 and success == total
+        else f"{group_name}执行失败，成功率{rate}%"
+    )
+    group_status = "success" if failed == 0 and success == total else "failed"
+    details = (
+        f"{group_name}：成功 {success}/{total}，失败 {total - success}/{total}"
+    )
+    async with SessionLocal() as db:
+        group = await _load_group(db, group_id)
+        if group is not None:
+            group.last_run_at = utcnow()
+            group.last_success_count = success
+            group.last_failed_count = failed
+            await db.commit()
+            group_name = group.name
+            push_unified = bool(group.push_unified)
+            push_independent = bool(group.push_independent)
+    if notify:
+        await _send_group_push(
+            group_id,
+            group_name=group_name,
+            status=group_status,
+            message=group_message,
+            details=details,
+            push_unified=push_unified,
+            push_independent=push_independent,
+        )
+    return {"success": success, "failed": failed}

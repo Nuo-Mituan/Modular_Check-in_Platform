@@ -613,12 +613,13 @@ async def _persist_independent_record(
     title: str,
     body: str,
     result_data: PushSendResult,
+    kind: str = "independent",
 ) -> None:
     try:
         async with SessionLocal() as db:
             db.add(
                 PushRecord(
-                    kind="independent",
+                    kind=kind,
                     channel=channel,
                     module_id=module_id,
                     module_key=module_key,
@@ -707,6 +708,61 @@ async def send_independent_module(
         ring_log.append_push,
         (
             f"独立推送 module={module_key} trigger={trigger} "
+            f"sent={bool(result_data.get('sent'))} channel={channel}"
+        ),
+        "INFO" if result_data.get("sent") else "WARNING",
+    )
+    return result_data
+
+
+async def send_independent_group(
+    group_id: int,
+    *,
+    group_name: str,
+    message: str,
+    details: str = "",
+    trigger: str = "schedule",
+    status: str = "success",
+) -> PushSendResult:
+    """Send one immediate group-level result notification (independent mode)."""
+    try:
+        async with SessionLocal() as db:
+            config_data = await load_push_config(db)
+    except Exception as exc:
+        logger.warning("读取独立推送配置失败：%s", exc)
+        return {"sent": False, "reason": "读取推送配置失败"}
+    failed = status != "success"
+    title, body, empty_result = _independent_message(
+        config_data,
+        group_name,
+        f"group:{group_id}",
+        event="schedule",
+        status_text="失败" if failed else "成功",
+        result=message,
+        account="分组",
+        duration="—",
+        error=message if failed else "",
+        summary=message,
+        details=details,
+    )
+    channel = str(config_data["channel"])
+    result_data = empty_result or await send_message(
+        channel, config_data["config"], title, body  # type: ignore[arg-type]
+    )
+    await _persist_independent_record(
+        module_id=None,  # type: ignore[arg-type]
+        module_key=f"group:{group_id}",
+        module_name=group_name,
+        channel=channel,
+        title=title,
+        body=body,
+        result_data=result_data,
+        kind="group_independent",
+    )
+    await asyncio.to_thread(
+        ring_log.append_push,
+        (
+            f"独立推送 group={group_name} trigger={trigger} "
             f"sent={bool(result_data.get('sent'))} channel={channel}"
         ),
         "INFO" if result_data.get("sent") else "WARNING",

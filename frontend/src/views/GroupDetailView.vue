@@ -1,0 +1,347 @@
+<template>
+  <div v-loading="loading" class="page-shell group-detail-page">
+    <header class="page-header">
+      <div class="group-heading">
+        <router-link :to="{ name: 'modules' }" class="back-link">
+          <el-icon><ArrowLeft /></el-icon>
+          返回模块目录
+        </router-link>
+        <div class="group-title-row">
+          <ModuleIcon
+            v-if="group.icon_module"
+            :icon="group.icon_module.icon"
+            :source="group.icon_module.icon_source"
+            :icon-data="group.icon_module.icon_data"
+            :module-key="group.icon_module.key"
+            :module-id="group.icon_module.id"
+            :size="46"
+            :tone="group.id"
+          />
+          <div v-else class="group-fallback-icon"><el-icon><Folder /></el-icon></div>
+          <div>
+            <span class="eyebrow">{{ group.type === 'execution' ? 'EXECUTION GROUP' : 'MODULE GROUP' }}</span>
+            <h1 class="page-title">{{ group.name || '分组' }}</h1>
+            <p class="page-subtitle">
+              {{ group.type === 'execution' ? `${describeSchedule(group.start_time, group.end_time, group.repeat_cycle, group.repeat_sub_value)}，按顺序执行组内模块` : '普通分组，自由整理与查看模块' }}
+            </p>
+          </div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <el-button @click="openSettings"><el-icon><Setting /></el-icon>分组设置</el-button>
+        <el-button v-if="group.type === 'execution'" type="primary" :loading="running" @click="runGroup">
+          <el-icon><VideoPlay /></el-icon>立即执行
+        </el-button>
+        <el-button type="danger" plain @click="deleteGroup"><el-icon><Delete /></el-icon>删除分组</el-button>
+      </div>
+    </header>
+
+    <section class="stats-grid group-stats">
+      <StatCard label="组内模块" :value="group.module_count || members.length" tone="violet">
+        <template #icon><el-icon><Grid /></el-icon></template>
+      </StatCard>
+      <StatCard label="最近成功" :value="group.success_count || 0" tone="mint">
+        <template #icon><el-icon><CircleCheck /></el-icon></template>
+      </StatCard>
+      <StatCard label="最近失败" :value="group.failed_count || 0" tone="amber">
+        <template #icon><el-icon><Warning /></el-icon></template>
+      </StatCard>
+      <StatCard label="最近运行" :value="group.last_run_at ? timeFromNow(group.last_run_at) : '尚未运行'" tone="sky">
+        <template #icon><el-icon><Timer /></el-icon></template>
+      </StatCard>
+    </section>
+
+    <div class="toolbar">
+      <div>
+        <h2 class="section-title">组内模块</h2>
+        <span class="result-note">{{ group.type === 'execution' ? '顺序执行，失败后停止后续模块；可上下调整顺序' : '可自由添加或移除模块' }}</span>
+      </div>
+      <el-button type="primary" @click="openAdd"><el-icon><Plus /></el-icon>添加模块</el-button>
+    </div>
+
+    <div v-if="members.length" class="module-grid">
+      <article v-for="(module, index) in members" :key="module.id" class="module-card" :class="{ 'is-disabled': !module.enabled }">
+        <div class="card-top">
+          <ModuleIcon :icon="module.icon" :source="module.icon_source" :icon-data="module.icon_data" :module-key="module.key || module.directory_name" :module-id="module.id" :size="48" :tone="index + module.id" />
+          <div class="card-heading">
+            <div class="card-title-line">
+              <h2 :title="module.name">{{ module.name }}</h2>
+              <span class="version-badge">v{{ module.version }}</span>
+            </div>
+            <div class="card-key-line"><span class="key-hash">#</span><span class="mono">{{ module.key }}</span></div>
+          </div>
+          <span v-if="group.type === 'execution'" class="order-badge">{{ index + 1 }}</span>
+        </div>
+        <p class="card-description">{{ module.description || '这个模块还没有填写描述。' }}</p>
+        <div class="card-meta">
+          <div class="meta-row">
+            <span class="meta-label"><el-icon><Timer /></el-icon>时间窗</span>
+            <span class="meta-value"><code>{{ module.start_time }}–{{ module.end_time }}</code></span>
+          </div>
+          <div class="meta-row">
+            <span class="meta-label"><el-icon><Clock /></el-icon>最近</span>
+            <span class="meta-value last-run-value">
+              <template v-if="module.last_status"><StatusTag :status="module.last_status" /><em v-if="module.last_run_at">{{ timeFromNow(module.last_run_at) }}</em></template>
+              <span v-else class="meta-idle">尚未执行</span>
+            </span>
+          </div>
+        </div>
+        <div class="card-footer">
+          <button type="button" class="card-action" @click="goModule(module)"><el-icon><Setting /></el-icon>配置</button>
+          <template v-if="group.type === 'execution'">
+            <button type="button" class="card-action" :disabled="index === 0" @click="move(index, -1)"><el-icon><ArrowUp /></el-icon>上移</button>
+            <button type="button" class="card-action" :disabled="index === members.length - 1" @click="move(index, 1)"><el-icon><ArrowDown /></el-icon>下移</button>
+          </template>
+          <span class="footer-spacer"></span>
+          <button type="button" class="icon-action" title="移除出分组" @click="removeMember(module)"><el-icon><Close /></el-icon></button>
+        </div>
+      </article>
+    </div>
+    <div v-else class="panel empty-group">
+      <div class="empty-state">
+        <div class="empty-state__icon"><el-icon><Folder /></el-icon></div>
+        <div class="empty-state__title">分组内还没有模块</div>
+        <div class="empty-state__desc">点击“添加模块”将模块加入该分组。</div>
+        <el-button type="primary" @click="openAdd"><el-icon><Plus /></el-icon>添加模块</el-button>
+      </div>
+    </div>
+
+    <el-dialog v-model="addOpen" title="添加模块" width="560px">
+      <el-select v-model="selectedToAdd" multiple filterable placeholder="选择要加入分组的模块" style="width: 100%">
+        <el-option v-for="module in availableModules" :key="module.id" :label="`${module.name} (${module.key})`" :value="module.id" />
+      </el-select>
+      <template #footer>
+        <el-button @click="addOpen = false">取消</el-button>
+        <el-button type="primary" :loading="adding" :disabled="!selectedToAdd.length" @click="addMembers">添加</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="settingsOpen" title="分组设置" width="480px">
+      <el-form label-width="86px">
+        <el-form-item label="分组名称"><el-input v-model="settingsForm.name" maxlength="120" /></el-form-item>
+        <el-form-item label="分组图标">
+          <el-select v-model="settingsForm.iconId" clearable placeholder="选择组内模块图标" style="width: 100%">
+            <el-option v-for="module in members" :key="module.id" :label="module.name" :value="module.id" />
+          </el-select>
+        </el-form-item>
+        <template v-if="group.type === 'execution'">
+          <el-form-item label="执行时间">
+            <RandomScheduleField
+              v-model:start-time="settingsForm.startTime"
+              v-model:end-time="settingsForm.endTime"
+              v-model:repeat-cycle="settingsForm.repeatCycle"
+              v-model:repeat-sub-value="settingsForm.repeatSubValue"
+            />
+          </el-form-item>
+          <el-form-item label="组级推送">
+            <el-checkbox v-model="settingsForm.pushUnified">统一推送</el-checkbox>
+            <el-checkbox v-model="settingsForm.pushIndependent">独立推送</el-checkbox>
+          </el-form-item>
+        </template>
+      </el-form>
+      <template #footer>
+        <el-button @click="settingsOpen = false">取消</el-button>
+        <el-button type="primary" :loading="saving" @click="saveSettings">保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup>
+import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { ArrowDown, ArrowLeft, ArrowUp, CircleCheck, Clock, Close, Delete, Folder, Grid, Plus, Setting, Timer, VideoPlay, Warning } from '@element-plus/icons-vue'
+import ModuleIcon from '@/components/ModuleIcon.vue'
+import RandomScheduleField from '@/components/RandomScheduleField.vue'
+import StatCard from '@/components/StatCard.vue'
+import StatusTag from '@/components/StatusTag.vue'
+import { groupsApi, modulesApi } from '@/api'
+import { formatDateTime, timeFromNow } from '@/utils/format'
+import { describeSchedule } from '@/utils/schedule'
+
+const route = useRoute()
+const router = useRouter()
+const loading = ref(false)
+const saving = ref(false)
+const running = ref(false)
+const adding = ref(false)
+const group = ref({})
+const allModules = ref([])
+const addOpen = ref(false)
+const settingsOpen = ref(false)
+const selectedToAdd = ref([])
+const settingsForm = reactive({ name: '', iconId: null, startTime: '08:00', endTime: '09:00', repeatCycle: 'daily', repeatSubValue: '', pushUnified: false, pushIndependent: false })
+
+const members = computed(() => group.value.modules || [])
+const availableModules = computed(() => allModules.value.filter((item) => !members.value.some((m) => m.id === item.id)))
+
+async function load() {
+  loading.value = true
+  try {
+    const [detail, modules] = await Promise.all([
+      groupsApi.get(route.params.id),
+      modulesApi.list(),
+    ])
+    group.value = detail
+    allModules.value = modules
+  } catch {
+    // HTTP interceptor shows the error.
+  } finally {
+    loading.value = false
+  }
+}
+
+function goModule(module) {
+  router.push({ name: 'module-detail', params: { id: module.id } })
+}
+
+function openAdd() {
+  selectedToAdd.value = []
+  addOpen.value = true
+}
+
+async function addMembers() {
+  if (!selectedToAdd.value.length) return
+  adding.value = true
+  try {
+    for (const moduleId of selectedToAdd.value) {
+      group.value = await groupsApi.addModule(group.value.id, moduleId)
+    }
+    addOpen.value = false
+    selectedToAdd.value = []
+    ElMessage.success('模块已加入分组')
+  } catch {
+    // Error already displayed.
+  } finally {
+    adding.value = false
+  }
+}
+
+async function removeMember(module) {
+  try {
+    await ElMessageBox.confirm(`仅将「${module.name}」移出分组，不会删除模块本身。`, '移除模块', { confirmButtonText: '移除', cancelButtonText: '取消', type: 'warning' })
+  } catch {
+    return
+  }
+  try {
+    group.value = await groupsApi.removeModule(group.value.id, module.id)
+    ElMessage.success('已移出分组')
+  } catch {
+    // Error already displayed.
+  }
+}
+
+function move(index, delta) {
+  const target = index + delta
+  if (target < 0 || target >= members.value.length) return
+  const ids = members.value.map((item) => item.id)
+  ;[ids[index], ids[target]] = [ids[target], ids[index]]
+  groupsApi.reorder(group.value.id, ids).then((detail) => {
+    group.value = detail
+  }).catch(() => {})
+}
+
+function openSettings() {
+  settingsForm.name = group.value.name || ''
+  settingsForm.iconId = group.value.icon_module_id || null
+  settingsForm.startTime = group.value.start_time || '08:00'
+  settingsForm.endTime = group.value.end_time || '09:00'
+  settingsForm.repeatCycle = group.value.repeat_cycle || 'daily'
+  settingsForm.repeatSubValue = group.value.repeat_sub_value || ''
+  settingsForm.pushUnified = Boolean(group.value.push_unified)
+  settingsForm.pushIndependent = Boolean(group.value.push_independent)
+  settingsOpen.value = true
+}
+
+async function saveSettings() {
+  if (!settingsForm.name.trim()) {
+    ElMessage.warning('请填写分组名称')
+    return
+  }
+  saving.value = true
+  try {
+    group.value = await groupsApi.update(group.value.id, {
+      name: settingsForm.name.trim(),
+      icon_module_id: settingsForm.iconId || null,
+      clear_icon: !settingsForm.iconId,
+      start_time: group.value.type === 'execution' ? settingsForm.startTime : null,
+      end_time: group.value.type === 'execution' ? settingsForm.endTime : null,
+      repeat_cycle: group.value.type === 'execution' ? settingsForm.repeatCycle : null,
+      repeat_sub_value: group.value.type === 'execution' ? settingsForm.repeatSubValue : null,
+      push_unified: group.value.type === 'execution' && settingsForm.pushUnified,
+      push_independent: group.value.type === 'execution' && settingsForm.pushIndependent,
+    })
+    settingsOpen.value = false
+    ElMessage.success('分组设置已保存')
+  } catch {
+    // Error already displayed.
+  } finally {
+    saving.value = false
+  }
+}
+
+async function runGroup() {
+  running.value = true
+  try {
+    const result = await groupsApi.run(group.value.id)
+    ElMessage.success(`执行完成：成功 ${result.success}，失败 ${result.failed}`)
+    await load()
+  } catch {
+    // Error already displayed.
+  } finally {
+    running.value = false
+  }
+}
+
+async function deleteGroup() {
+  try {
+    await ElMessageBox.confirm(`删除分组「${group.value.name}」只删除分组本身，不会删除组内模块。`, '删除分组', { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' })
+  } catch {
+    return
+  }
+  try {
+    await groupsApi.remove(group.value.id)
+    ElMessage.success('分组已删除')
+    router.push({ name: 'modules' })
+  } catch {
+    // Error already displayed.
+  }
+}
+
+onMounted(load)
+</script>
+
+<style scoped>
+.group-detail-page { padding-top: 30px; }
+.group-heading { display: flex; flex-direction: column; gap: 12px; }
+.back-link { display: inline-flex; align-items: center; gap: 5px; color: #6b7280; text-decoration: none; font-size: 13px; }
+.group-title-row { display: flex; align-items: center; gap: 14px; }
+.group-fallback-icon { display: grid; width: 46px; height: 46px; place-items: center; color: #7c6ee6; background: linear-gradient(145deg, #f4f0ff, #e8e1ff); border-radius: 14px; font-size: 22px; }
+.group-stats { margin: 20px 0; }
+.toolbar { display: flex; align-items: center; justify-content: space-between; margin: 24px 0 14px; }
+.section-title { margin: 0; font-size: 18px; }
+.module-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 18px; }
+.module-card { position: relative; display: flex; flex-direction: column; gap: 14px; padding: 20px; background: #fff; border: 1px solid #e8ebf4; border-radius: 18px; box-shadow: 0 8px 24px rgba(30, 41, 59, .05); }
+.module-card.is-disabled { opacity: .68; }
+.card-top { display: flex; align-items: flex-start; gap: 13px; }
+.card-heading { flex: 1; min-width: 0; }
+.card-title-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.card-title-line h2 { margin: 0; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 190px; }
+.version-badge { padding: 2px 7px; font-size: 11px; color: #6b7280; background: #f3f4f6; border-radius: 999px; }
+.card-key-line { display: flex; align-items: center; gap: 4px; margin-top: 5px; color: #6b7280; font-size: 12px; overflow: hidden; }
+.card-description { margin: 0; color: #6b7280; font-size: 13px; line-height: 1.6; min-height: 42px; }
+.card-meta { display: flex; flex-direction: column; gap: 9px; padding-top: 12px; border-top: 1px dashed #e5e7eb; }
+.meta-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; }
+.meta-label { display: inline-flex; align-items: center; gap: 5px; color: #6b7280; }
+.meta-value { display: inline-flex; align-items: center; gap: 6px; color: #374151; }
+.card-footer { display: flex; align-items: center; gap: 8px; padding-top: 12px; border-top: 1px solid #f0f2f8; }
+.card-action { display: inline-flex; align-items: center; gap: 4px; padding: 5px 8px; color: #4b5563; background: transparent; border: 0; border-radius: 8px; cursor: pointer; font-size: 12px; }
+.card-action:hover:not(:disabled) { color: #4f46e5; background: #f5f3ff; }
+.card-action:disabled { opacity: .35; cursor: not-allowed; }
+.footer-spacer { flex: 1; }
+.icon-action { display: grid; width: 28px; height: 28px; place-items: center; color: #6b7280; background: transparent; border: 0; border-radius: 8px; cursor: pointer; }
+.icon-action:hover { color: #dc2626; background: #fef2f2; }
+.order-badge { display: grid; width: 24px; height: 24px; place-items: center; color: #4f46e5; background: #eef2ff; border-radius: 8px; font-size: 12px; font-weight: 700; }
+.empty-group { padding: 44px 20px; }
+</style>

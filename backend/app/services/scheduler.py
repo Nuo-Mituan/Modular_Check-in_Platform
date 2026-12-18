@@ -24,13 +24,17 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from ..config import settings
 from ..database import SessionLocal
-from ..models import Module
+from ..models import GROUP_TYPE_EXECUTION, Module, ModuleGroup
 from ..scheduling import (
     ScheduleError,
     midpoint_scheduled_at,
     next_plan_at,
     period_start_for,
     repeat_sub_label,
+    next_period_start,
+    parse_hhmm,
+    period_start_for,
+    random_scheduled_at,
     validate_schedule,
 )
 from .execution import run_scheduled
@@ -54,6 +58,7 @@ from .schedules import (
 logger = logging.getLogger(__name__)
 
 MODULE_JOB_PREFIX = "module:"
+GROUP_JOB_PREFIX = "group:"
 MAINTENANCE_JOB_ID = "system:log-retention"
 RETRY_JOB_ID = "system:schedule-retry"
 UNIFIED_SWEEP_JOB_ID = "system:unified-batch-sweep"
@@ -365,6 +370,11 @@ class SchedulerService:
     async def refresh_module(self, module_id: int) -> bool:
         """Recompute module plan/execution/fallback jobs."""
         self.unschedule_module(module_id)
+        from .module_groups import execution_group_for_module
+
+        async with SessionLocal() as db:
+            if await execution_group_for_module(db, module_id) is not None:
+                return True
         loaded = await self._load_validated_module(module_id)
         if loaded is None:
             return False
@@ -525,6 +535,99 @@ class SchedulerService:
             else:
                 self.unschedule_module(module.id)
         return count
+
+    def _group_id(self, group_id: int) -> str:
+        return f"{GROUP_JOB_PREFIX}{group_id}:exec"
+
+    def unschedule_group(self, group_id: int) -> None:
+        if self._scheduler is None:
+            return
+        job_id = self._group_id(group_id)
+        if self._scheduler.get_job(job_id) is not None:
+            try:
+                self._scheduler.remove_job(job_id)
+            except Exception:
+                logger.debug("移除分组调度任务失败：%s", job_id, exc_info=True)
+
+    async def _next_group_run_at(self, group: ModuleGroup) -> datetime | None:
+        now = datetime.now(timezone.utc)
+        local_now = now.astimezone(settings.timezone_info)
+        today = local_now.date()
+        cycle = group.repeat_cycle or "daily"
+        sub_value = group.repeat_sub_value or ""
+        if (
+            group.last_run_at is not None
+            and group.last_run_at.astimezone(settings.timezone_info).date() == today
+        ):
+            today = today + timedelta(days=1)
+        for _ in range(4):
+            try:
+                period = period_start_for(cycle, today, sub_value)
+                if period < today:
+                    period = next_period_start(cycle, period, sub_value)
+                at = random_scheduled_at(
+                    period,
+                    group.start_time or "08:00",
+                    group.end_time or "09:00",
+                    settings.timezone_info,
+                    now=now,
+                )
+            except ScheduleError as exc:
+                logger.warning("执行分组 %s 时间无效：%s", group.name, exc)
+                return None
+            if at is not None:
+                return at
+            today = period + timedelta(days=1)
+        return None
+
+    async def refresh_group(self, group_id: int) -> bool:
+        """Register the next one-shot execution-group job."""
+        self.unschedule_group(group_id)
+        if self._scheduler is None:
+            return False
+        async with SessionLocal() as db:
+            group = await db.get(ModuleGroup, group_id)
+        if group is None or group.type != GROUP_TYPE_EXECUTION:
+            return False
+        run_at = await self._next_group_run_at(group)
+        if run_at is None:
+            return False
+        self._scheduler.add_job(
+            self._run_group,
+            trigger=DateTrigger(run_date=run_at),
+            args=[group_id],
+            id=self._group_id(group_id),
+            name=f"执行分组 {group.name}",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=300,
+        )
+        return True
+
+    async def reconcile_groups(self) -> int:
+        if self._scheduler is None:
+            return 0
+        async with SessionLocal() as db:
+            groups = list((await db.execute(select(ModuleGroup))).scalars().all())
+        count = 0
+        for group in groups:
+            if group.type == GROUP_TYPE_EXECUTION:
+                if await self.refresh_group(group.id):
+                    count += 1
+            else:
+                self.unschedule_group(group.id)
+        return count
+
+    async def _run_group(self, group_id: int) -> None:
+        try:
+            from .module_groups import execute_execution_group
+
+            await execute_execution_group(group_id)
+        except Exception:
+            logger.exception("执行分组运行失败：%s", group_id)
+        finally:
+            await self.refresh_group(group_id)
 
     def remove_unified_main_job(self, cycle_id: str) -> None:
         if self._scheduler is None:

@@ -36,6 +36,7 @@ from .push_state import (
     POOL_SKIPPED,
     POOL_SUCCESS,
     POOL_TIMEOUT,
+    _refresh_batch_counts,
     ensure_batch,
     get_scheduled_deadlines,
     list_batches,
@@ -182,6 +183,72 @@ async def record_unified_result(
             logger.exception("刷新统一推送 sweep 计划失败")
 
 
+async def record_group_unified_result(
+    group_id: int,
+    *,
+    status: str,
+    message: str,
+    details: str,
+    trigger: str = "schedule",
+) -> None:
+    """Record one serial execution-group result in the daily unified pool."""
+    from sqlalchemy import select
+
+    from ..models import ModuleGroup, ModuleGroupMember, PushBatch, PushPool
+
+    cycle_id = cycle_id_for()
+    batch = await ensure_batch(cycle_id)
+    if batch is None:
+        return
+    async with _lock(cycle_id):
+        async with SessionLocal() as db:
+            group = await db.get(ModuleGroup, group_id)
+            if group is None or not bool(group.push_unified):
+                return
+            batch = await db.scalar(
+                select(PushBatch).where(PushBatch.cycle_id == cycle_id)
+            )
+            if batch is None or batch.status not in {BATCH_PENDING, BATCH_FAILED}:
+                return
+            row = await db.scalar(
+                select(PushPool).where(
+                    PushPool.cycle_id == cycle_id,
+                    PushPool.group_id == group_id,
+                )
+            )
+            if row is None:
+                member_id = await db.scalar(
+                    select(ModuleGroupMember.module_id)
+                    .where(ModuleGroupMember.group_id == group_id)
+                    .order_by(ModuleGroupMember.position.asc())
+                    .limit(1)
+                )
+                if member_id is None:
+                    return
+                row = PushPool(
+                    cycle_id=cycle_id,
+                    module_id=member_id,
+                    group_id=group_id,
+                    module_key=f"group:{group_id}",
+                    module_name=group.name,
+                )
+                db.add(row)
+            row.status = POOL_SUCCESS if status == "success" else POOL_FAILED
+            row.trigger = trigger
+            row.message = message
+            row.details = details
+            await db.flush()
+            await _refresh_batch_counts(db, batch)
+            await db.commit()
+    await _flush_early_if_complete(cycle_id)
+    try:
+        from .scheduler import scheduler_service
+
+        await scheduler_service.refresh_unified_sweep()
+    except Exception:
+        logger.exception("刷新统一推送 sweep 计划失败")
+
+
 async def refresh_unified_plan() -> None:
     """Recompute today's batch times and refresh the dynamic sweep."""
     from .scheduler import scheduler_service
@@ -198,4 +265,5 @@ __all__ = [
     "ensure_batch", "flush_batch", "flush_due_batches", "list_batches",
     "refresh_unified_plan",
     "list_records", "maybe_flush_batch", "record_unified_result",
+    "record_group_unified_result",
 ]

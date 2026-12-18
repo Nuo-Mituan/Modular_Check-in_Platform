@@ -13,7 +13,16 @@
 | `GET` | `/api/auth/me` | 当前登录用户 |
 | `GET` | `/api/auth/session` | 校验并续期当前会话 |
 | `PUT` | `/api/auth/username` | 修改用户名 |
-| `GET` | `/api/dashboard` | 仪表盘统计与最近执行 |
+| `GET` | `/api/dashboard` | 仪表盘统计与最近执行（支持 `recent_status`） |
+| `GET` | `/api/groups` | 模块分组列表 |
+| `POST` | `/api/groups` | 创建分组 |
+| `GET` | `/api/groups/{group_id}` | 分组详情 |
+| `PUT` | `/api/groups/{group_id}` | 更新分组 |
+| `DELETE` | `/api/groups/{group_id}` | 删除分组 |
+| `POST` | `/api/groups/{group_id}/modules` | 添加模块到分组 |
+| `DELETE` | `/api/groups/{group_id}/modules/{module_id}` | 从分组移除模块 |
+| `PUT` | `/api/groups/{group_id}/order` | 调整组内模块顺序 |
+| `POST` | `/api/groups/{group_id}/run` | 立即执行执行分组 |
 | `GET` | `/api/health` | 健康检查 |
 | `DELETE` | `/api/logs` | 清空执行记录 |
 | `GET` | `/api/logs` | 分页查询执行记录 |
@@ -91,3 +100,9 @@
 ```json
 {"detail": "错误信息"}
 ```
+
+## 模块分组
+
+- `POST/PUT /api/groups` 支持 `start_time`、`end_time`、`repeat_cycle`、`repeat_sub_value` 及 `push_unified`、`push_independent`。
+- 执行分组按组内 `position` 严格顺序执行；任一模块失败后停止后续模块。
+- 模块加入执行分组后不参与自身调度与自身推送；组级统一推送在 `push_pool` 中以 `group_id` 单行记录，组级独立推送写入 `push_records`（`kind=group_independent`）。

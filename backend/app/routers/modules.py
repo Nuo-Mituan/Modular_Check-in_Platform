@@ -23,14 +23,14 @@ from typing import Any, cast
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..crypto import EncryptionContext, ParameterDecryptionError, parameter_cipher
 from ..database import SessionLocal, get_db
 from ..deps import AuthContext, get_auth_context, get_current_user
-from ..models import ExecutionLog, Module, ModuleSchedule, PushPool, User
+from ..models import ExecutionLog, Module, ModuleGroup, ModuleGroupMember, ModuleSchedule, PushPool, User
 from ..services.remote_url import RemoteUrlError, normalize_remote_url
 from ..services.module_remote_icon import RemoteIconError, get_remote_icon
 from ..services.module_icon import (
@@ -1207,6 +1207,14 @@ async def delete_module(
         await db.execute(delete(ExecutionLog).where(ExecutionLog.module_id == module.id))
         await db.execute(delete(ModuleSchedule).where(ModuleSchedule.module_id == module.id))
         await db.execute(delete(PushPool).where(PushPool.module_id == module.id))
+        await db.execute(
+            delete(ModuleGroupMember).where(ModuleGroupMember.module_id == module.id)
+        )
+        await db.execute(
+            update(ModuleGroup)
+            .where(ModuleGroup.icon_module_id == module.id)
+            .values(icon_module_id=None)
+        )
         await db.delete(module)
         await db.commit()
     except Exception:

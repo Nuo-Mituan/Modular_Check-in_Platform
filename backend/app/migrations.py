@@ -218,6 +218,7 @@ async def migrate_schema() -> None:
     async with engine.begin() as connection:
         await _migrate_module_columns(connection)
         await _migrate_push_columns(connection)
+        await _migrate_group_columns(connection)
         await _migrate_user_columns(connection)
         await _migrate_idempotency_columns(connection)
     await _migrate_legacy_cycles()
@@ -240,6 +241,39 @@ async def _migrate_module_columns(connection) -> None:
     await connection.exec_driver_sql(
         "UPDATE modules SET execution_timeout_seconds=300 "
         "WHERE execution_timeout_seconds IS NULL"
+    )
+
+
+async def _migrate_group_columns(connection) -> None:
+    """Add group scheduling/push fields and the push-pool group link."""
+    for table, columns in (
+        (
+            "module_groups",
+            (
+                ("start_time", "VARCHAR(5) NOT NULL DEFAULT '08:00'"),
+                ("end_time", "VARCHAR(5) NOT NULL DEFAULT '09:00'"),
+                ("repeat_cycle", "VARCHAR(20) NOT NULL DEFAULT 'daily'"),
+                ("repeat_sub_value", "VARCHAR(10) NOT NULL DEFAULT ''"),
+                ("push_unified", "BOOLEAN NOT NULL DEFAULT 0"),
+                ("push_independent", "BOOLEAN NOT NULL DEFAULT 0"),
+            ),
+        ),
+        (
+            "push_pool",
+            (("group_id", "INTEGER"),),
+        ),
+    ):
+        result = await connection.exec_driver_sql(f"PRAGMA table_info({table})")
+        existing = {row[1] for row in result.fetchall()}
+        for name, ddl in columns:
+            if existing and name not in existing:
+                await connection.exec_driver_sql(
+                    f'ALTER TABLE {table} ADD COLUMN "{name}" {ddl}'
+                )
+    await connection.exec_driver_sql(
+        "UPDATE module_groups SET start_time=execute_time, end_time=execute_time "
+        "WHERE execute_time IS NOT NULL AND execute_time <> '' "
+        "AND start_time='08:00' AND end_time='09:00'"
     )
 
 

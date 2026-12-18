@@ -233,6 +233,68 @@ class ModuleSchedule(Base):
     module: Mapped[Module] = relationship(back_populates="schedules")
 
 
+GROUP_TYPE_NORMAL = "normal"
+GROUP_TYPE_EXECUTION = "execution"
+
+
+class ModuleGroup(Base):
+    """User-defined module group; execution groups enforce serial runs."""
+
+    __tablename__ = "module_groups"
+    __table_args__ = (
+        CheckConstraint(
+            "type IN ('normal','execution')", name="ck_module_groups_type"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    type: Mapped[str] = mapped_column(String(16), default=GROUP_TYPE_NORMAL)
+    icon_module_id: Mapped[int | None] = mapped_column(
+        ForeignKey("modules.id", ondelete="SET NULL"), nullable=True
+    )
+    execute_time: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    start_time: Mapped[str] = mapped_column(String(5), default="08:00")
+    end_time: Mapped[str] = mapped_column(String(5), default="09:00")
+    repeat_cycle: Mapped[str] = mapped_column(String(20), default="daily")
+    repeat_sub_value: Mapped[str] = mapped_column(String(10), default="")
+    push_unified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    push_independent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    last_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    last_success_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_failed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, default=utcnow, onupdate=utcnow
+    )
+
+    members: Mapped[list["ModuleGroupMember"]] = relationship(
+        back_populates="group",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="ModuleGroupMember.position",
+    )
+
+
+class ModuleGroupMember(Base):
+    __tablename__ = "module_group_members"
+    __table_args__ = (
+        UniqueConstraint("group_id", "module_id", name="uq_group_member"),
+        Index("ix_group_members_group_position", "group_id", "position"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    group_id: Mapped[int] = mapped_column(
+        ForeignKey("module_groups.id", ondelete="CASCADE"), index=True
+    )
+    module_id: Mapped[int] = mapped_column(
+        ForeignKey("modules.id", ondelete="CASCADE"), index=True
+    )
+    position: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    group: Mapped[ModuleGroup] = relationship(back_populates="members")
+
+
 class PushConfig(Base):
     """Singleton global push-notification configuration."""
 
@@ -322,6 +384,9 @@ class PushPool(Base):
     cycle_id: Mapped[str] = mapped_column(String(10), index=True)
     module_id: Mapped[int] = mapped_column(
         ForeignKey("modules.id", ondelete="CASCADE"), index=True
+    )
+    group_id: Mapped[int | None] = mapped_column(
+        ForeignKey("module_groups.id", ondelete="SET NULL"), nullable=True, index=True
     )
     module_key: Mapped[str] = mapped_column(String(80))
     module_name: Mapped[str] = mapped_column(String(120))

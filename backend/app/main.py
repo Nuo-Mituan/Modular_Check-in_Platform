@@ -22,7 +22,7 @@ from .core.metrics import register_provider
 from .database import SessionLocal, dispose_db, init_db
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import OperationalError, ProgrammingError
-from .routers import auth, dashboard, logs, metrics, modules, push, system
+from .routers import auth, dashboard, groups, logs, metrics, modules, push, system
 from .services.bootstrap import initialize_modules, load_all_modules, seed_admin
 from .services.legacy_wash import wash_legacy_admin_credentials
 from .services.capture import install_stdout_router
@@ -123,6 +123,7 @@ async def lifespan(app: FastAPI):
 
     all_modules = await load_all_modules()
     scheduled_count = await scheduler_service.reconcile(all_modules)
+    await scheduler_service.reconcile_groups()
     logger.info(
         "%s v%s 启动完成 | 模块 %s | 已排程 %s | 时区 %s",
         settings.app_name,
@@ -430,6 +431,7 @@ app.include_router(modules.public_router, prefix=api)
 app.include_router(modules.router, prefix=api)
 app.include_router(logs.router, prefix=api)
 app.include_router(dashboard.router, prefix=api)
+app.include_router(groups.router, prefix=api)
 app.include_router(push.router, prefix=api)
 app.include_router(system.meta_router, prefix=api)
 app.include_router(system.settings_router, prefix=api)

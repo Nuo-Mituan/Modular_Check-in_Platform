@@ -34,6 +34,12 @@ const routes = [
         meta: { title: '模块目录' },
       },
       {
+        path: 'groups/:id',
+        name: 'group-detail',
+        component: () => import('@/views/GroupDetailView.vue'),
+        meta: { title: '分组详情', parent: '模块目录' },
+      },
+      {
         path: 'modules/:id',
         name: 'module-detail',
         component: () => import('@/views/ModuleDetailView.vue'),

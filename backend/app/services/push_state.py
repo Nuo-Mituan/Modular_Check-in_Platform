@@ -7,20 +7,24 @@ from dataclasses import dataclass
 
 from enum import Enum
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, time, timezone
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..database import SessionLocal
+from ..scheduling import ScheduleError
 from .push_lock import get_cycle_lock as _lock
 from .redaction import redact_text
 from .push_outbox import enqueue as enqueue_outbox, make_idempotency_key
 from .push_time import cycle_id_for, module_due
 from ..timeutils import utcnow
 from ..models import (
+    GROUP_TYPE_EXECUTION,
     Module,
+    ModuleGroup,
+    ModuleGroupMember,
     PushBatch,
     PushPool,
     PushRecord,
@@ -118,25 +122,92 @@ async def _counts(db: AsyncSession, cycle_id: str) -> dict[str, int]:
     }
 
 
-async def _load_expected(db: AsyncSession) -> list[Module]:
-    """Load the enabled unified modules that belong to the expected set."""
-    return list(
+async def _execution_group_member_ids(db: AsyncSession) -> set[int]:
+    return set(
         (
             await db.execute(
-                select(Module)
-                .where(Module.enabled.is_(True), Module.push_unified.is_(True))
-                .order_by(Module.id.asc())
+                select(ModuleGroupMember.module_id)
+                .join(ModuleGroup, ModuleGroup.id == ModuleGroupMember.group_id)
+                .where(ModuleGroup.type == GROUP_TYPE_EXECUTION)
             )
-        )
-        .scalars()
-        .all()
+        ).scalars()
     )
 
 
+async def _load_expected(db: AsyncSession) -> list[Module]:
+    """Load enabled unified modules that are not managed by execution groups."""
+    member_ids = await _execution_group_member_ids(db)
+    stmt = (
+        select(Module)
+        .where(Module.enabled.is_(True), Module.push_unified.is_(True))
+        .order_by(Module.id.asc())
+    )
+    if member_ids:
+        stmt = stmt.where(Module.id.not_in(member_ids))
+    return list((await db.execute(stmt)).scalars().all())
+
+
+async def _load_expected_groups(
+    db: AsyncSession,
+) -> list[tuple[ModuleGroup, list[Module]]]:
+    groups = list(
+        (
+            await db.execute(
+                select(ModuleGroup).where(
+                    ModuleGroup.type == GROUP_TYPE_EXECUTION,
+                    ModuleGroup.push_unified.is_(True),
+                )
+            )
+        ).scalars()
+    )
+    result: list[tuple[ModuleGroup, list[Module]]] = []
+    for group in groups:
+        module_ids = list(
+            (
+                await db.execute(
+                    select(ModuleGroupMember.module_id)
+                    .where(ModuleGroupMember.group_id == group.id)
+                    .order_by(ModuleGroupMember.position.asc())
+                )
+            ).scalars()
+        )
+        if not module_ids:
+            continue
+        members = list(
+            (
+                await db.execute(
+                    select(Module).where(
+                        Module.id.in_(module_ids), Module.enabled.is_(True)
+                    )
+                )
+            ).scalars()
+        )
+        if not members:
+            continue
+        members.sort(key=lambda item: module_ids.index(item.id))
+        result.append((group, members))
+    return result
+
+
+def _group_due(group: ModuleGroup, day: date) -> bool:
+    from ..scheduling import period_start_for
+
+    try:
+        return period_start_for(
+            group.repeat_cycle or "daily", day, group.repeat_sub_value or ""
+        ) == day
+    except ScheduleError:
+        return True
+
+
 async def _sync_pool_rows(
-    db: AsyncSession, modules: list[Module], cycle_id: str, day: date
+    db: AsyncSession,
+    modules: list[Module],
+    groups: list[tuple[ModuleGroup, list[Module]]],
+    cycle_id: str,
+    day: date,
 ) -> None:
-    """Create missing pool rows, pre-marking modules that are not due today."""
+    """Create missing pool rows; group rows use a member id as FK placeholder."""
     existing = (
         (
             await db.execute(
@@ -147,11 +218,17 @@ async def _sync_pool_rows(
         .all()
     )
     expected_ids = {module.id for module in modules}
+    expected_group_ids = {group.id for group, _ in groups}
     for row in existing:
-        if row.module_id not in expected_ids:
+        if row.group_id is not None:
+            if row.group_id not in expected_group_ids:
+                await db.delete(row)
+        elif row.module_id not in expected_ids:
             await db.delete(row)
     by_module = {
-        row.module_id: row for row in existing if row.module_id in expected_ids
+        row.module_id: row
+        for row in existing
+        if row.group_id is None and row.module_id in expected_ids
     }
     for module in modules:
         if module.id in by_module:
@@ -167,6 +244,26 @@ async def _sync_pool_rows(
                 trigger="schedule",
                 message=None if due else reason,
                 details=None if due else reason,
+            )
+        )
+    by_group = {
+        row.group_id: row for row in existing if row.group_id is not None
+    }
+    for group, members in groups:
+        if group.id in by_group:
+            continue
+        due = _group_due(group, day)
+        db.add(
+            PushPool(
+                cycle_id=cycle_id,
+                module_id=members[0].id,
+                group_id=group.id,
+                module_key=f"group:{group.id}",
+                module_name=group.name,
+                status=POOL_PENDING if due else POOL_SKIPPED,
+                trigger="schedule",
+                message=None if due else "非执行日",
+                details=None if due else "非执行日",
             )
         )
 
@@ -187,7 +284,9 @@ async def ensure_batch(cycle_id: str | None = None) -> PushBatch | None:
     async with _lock(cycle_id):
         async with SessionLocal() as db:
             modules = await _load_expected(db)
-            if not modules:
+            groups = await _load_expected_groups(db)
+            expected_count = len(modules) + len(groups)
+            if not expected_count:
                 return None
             batch = await db.scalar(
                 select(PushBatch).where(PushBatch.cycle_id == cycle_id)
@@ -197,14 +296,14 @@ async def ensure_batch(cycle_id: str | None = None) -> PushBatch | None:
                     cycle_id=cycle_id,
                     idempotency_key=f"unified:{cycle_id}",
                     status=BATCH_PENDING,
-                    expected_count=len(modules),
+                    expected_count=expected_count,
                 )
                 db.add(batch)
                 await db.flush()
             elif batch.status != BATCH_PENDING:
                 return batch
-            await _sync_pool_rows(db, modules, cycle_id, day)
-            batch.expected_count = len(modules)
+            await _sync_pool_rows(db, modules, groups, cycle_id, day)
+            batch.expected_count = expected_count
             if not batch.idempotency_key:
                 batch.idempotency_key = f"unified:{cycle_id}"
             # New rows added in this transaction are visible after flush().
@@ -294,6 +393,15 @@ async def apply_or_probe(
     )
     if module is None or batch is None or not module.push_unified:
         return ApplyOrProbeResult(False, "not_unified")
+    if await db.scalar(
+        select(ModuleGroupMember.id)
+        .join(ModuleGroup, ModuleGroup.id == ModuleGroupMember.group_id)
+        .where(
+            ModuleGroup.type == GROUP_TYPE_EXECUTION,
+            ModuleGroupMember.module_id == module_id,
+        )
+    ):
+        return ApplyOrProbeResult(False, "not_unified")
     if batch.status == BATCH_NOOP:
         set_batch_status(batch, BatchStatus.PENDING)
         batch.details_cleared = False
@@ -319,9 +427,78 @@ async def apply_or_probe(
     return ApplyOrProbeResult(True)
 
 
+async def _group_deadlines(
+    db, day: date, parse_hhmm, time, timedelta
+) -> tuple[set[int], list[datetime]]:
+    from ..models import GROUP_TYPE_EXECUTION, ModuleGroup, ModuleGroupMember
+
+    member_ids = set(
+        (
+            await db.execute(
+                select(ModuleGroupMember.module_id)
+                .join(ModuleGroup, ModuleGroup.id == ModuleGroupMember.group_id)
+                .where(ModuleGroup.type == GROUP_TYPE_EXECUTION)
+            )
+        ).scalars()
+    )
+    deadlines: list[datetime] = []
+    groups = list(
+        (
+            await db.execute(
+                select(ModuleGroup).where(
+                    ModuleGroup.type == GROUP_TYPE_EXECUTION,
+                    ModuleGroup.push_unified.is_(True),
+                )
+            )
+        ).scalars()
+    )
+    for group in groups:
+        if not _group_due(group, day):
+            continue
+        ids = list(
+            (
+                await db.execute(
+                    select(ModuleGroupMember.module_id).where(
+                        ModuleGroupMember.group_id == group.id
+                    )
+                )
+            ).scalars()
+        )
+        if not ids:
+            continue
+        members = list(
+            (
+                await db.execute(
+                    select(Module).where(
+                        Module.id.in_(ids),
+                        Module.enabled.is_(True),
+                    )
+                )
+            ).scalars()
+        )
+        if not members:
+            continue
+        try:
+            hour, minute = parse_hhmm(group.end_time or group.start_time or "08:00")
+        except ScheduleError:
+            continue
+        base = datetime.combine(
+            day, time(hour, minute), tzinfo=settings.timezone_info
+        ).astimezone(timezone.utc)
+        seconds = max(
+            300 if item.execution_timeout_seconds is None
+            else max(300, int(item.execution_timeout_seconds))
+            for item in members
+        )
+        deadlines.append(base + timedelta(seconds=seconds))
+    return member_ids, deadlines
+
+
 async def get_scheduled_deadlines(cycle_id: str) -> list[datetime]:
     """Return scheduled_at + each module's execution timeout (0 if unset)."""
     from datetime import timedelta
+
+    from ..scheduling import ScheduleError, parse_hhmm
 
     day = date.fromisoformat(cycle_id)
     async with SessionLocal() as db:
@@ -329,11 +506,22 @@ async def get_scheduled_deadlines(cycle_id: str) -> list[datetime]:
         from .push_plan import configured_timeout_at
 
         fallback: datetime | None = None
+        group_member_ids, group_deadlines = await _group_deadlines(
+            db, day, parse_hhmm, time, timedelta
+        )
         modules = list(
-            (await db.execute(select(Module).where(Module.enabled.is_(True), Module.push_unified.is_(True)).order_by(Module.id.asc()))).scalars().all()
+            (
+                await db.execute(
+                    select(Module)
+                    .where(Module.enabled.is_(True), Module.push_unified.is_(True))
+                    .order_by(Module.id.asc())
+                )
+            ).scalars().all()
         )
         deadlines: list[datetime] = []
         for module in modules:
+            if module.id in group_member_ids:
+                continue
             due, _ = module_due(module, day)
             if not due:
                 continue
@@ -354,8 +542,7 @@ async def get_scheduled_deadlines(cycle_id: str) -> list[datetime]:
                 deadlines.append(max(schedule.scheduled_at, fallback))
             else:
                 deadlines.append(schedule.scheduled_at + timedelta(seconds=seconds))
-        return deadlines
-
+        return deadlines + group_deadlines
 
 
 

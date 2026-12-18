@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -116,6 +116,77 @@ class ModuleOut(BaseModel):
 
     created_at: datetime
     updated_at: datetime
+
+
+class GroupIconOut(BaseModel):
+    id: int
+    key: str
+    name: str
+    icon: str
+    icon_source: str = "url"
+    icon_data: str | None = None
+
+
+class ModuleGroupOut(BaseModel):
+    id: int
+    name: str
+    type: Literal["normal", "execution"]
+    icon_module_id: int | None = None
+    icon_module: GroupIconOut | None = None
+    execute_time: str | None = None
+    start_time: str = "08:00"
+    end_time: str = "09:00"
+    repeat_cycle: str = "daily"
+    repeat_sub_value: str = ""
+    push_unified: bool = False
+    push_independent: bool = False
+    module_count: int = 0
+    success_count: int = 0
+    failed_count: int = 0
+    last_run_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ModuleGroupDetail(ModuleGroupOut):
+    modules: list[ModuleOut] = Field(default_factory=list)
+
+
+class ModuleGroupCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    type: Literal["normal", "execution"] = "normal"
+    execute_time: str | None = Field(
+        default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$"
+    )
+    start_time: str | None = Field(default=None, max_length=5)
+    end_time: str | None = Field(default=None, max_length=5)
+    repeat_cycle: str | None = Field(default=None, max_length=20)
+    repeat_sub_value: str | None = Field(default=None, max_length=10)
+    push_unified: bool = False
+    push_independent: bool = False
+
+
+class ModuleGroupUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    icon_module_id: int | None = None
+    clear_icon: bool = False
+    execute_time: str | None = Field(
+        default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$"
+    )
+    start_time: str | None = Field(default=None, max_length=5)
+    end_time: str | None = Field(default=None, max_length=5)
+    repeat_cycle: str | None = Field(default=None, max_length=20)
+    repeat_sub_value: str | None = Field(default=None, max_length=10)
+    push_unified: bool | None = None
+    push_independent: bool | None = None
+
+
+class GroupModuleAdd(BaseModel):
+    module_id: int
+
+
+class GroupReorder(BaseModel):
+    module_ids: list[int] = Field(default_factory=list)
 
 
 class ModuleDetail(ModuleOut):
