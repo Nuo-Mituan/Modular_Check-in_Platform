@@ -91,11 +91,12 @@ my_module/          # 可选：根目录或一级子目录
 
 > `key` 由模块目录名或上传时的 `name` 决定；`config.json` 可另声明 `directory_name` / `legacy_key`。
 >
-> 图标文件放在模块物理目录内，由 `config.json` 的 `icon` 指向。支持 PNG / JPEG / WebP / ICO；
+> 图标文件放在模块物理目录内，由 `config.json` 的 `icon` 指向。支持 PNG / JPEG / WebP / ICO / SVG；
 > 本地图片单文件 ≤64KB、解码尺寸 ≤1024×1024，后端会校验文件魔数并统一转为 PNG。
 > 扩展名必须与文件头实际格式一致（.jpg 不能装 PNG、.webp 不能装 JPEG）；文件头再经 Pillow 解码校验。
-> SVG 已停止支持：`.svg` 请求返回 415，detail 为“SVG 图标已停止支持，请改用 PNG 格式”；
-> 不要新增 SVG 栅格化/净化逻辑。
+> `.svg` 必须经 `defusedxml` 净化并用 `resvg-py` 栅格化为 PNG 后返回，禁止原样输出 SVG；
+> 拒绝脚本、事件处理器、foreignObject/DOM 嵌入、DTD/实体及外部资源引用。
+> SVG Data URI 与 `/static/*.svg` 路径仍不支持；本地 `.svg` 文件大小上限 64KB。
 
 ### 新增推送驱动
 

@@ -9,6 +9,8 @@ const cases = [
   ['./favicon.ico', 'local-path'],
   ['favicon.ico', 'local-path'],
   ['icons/logo.png', 'local-path'],
+  ['./icon.svg', 'local-path'],
+  ['icons/logo.svg', 'local-path'],
   ['/static/icon.svg', 'fallback'],
   ['🚀', 'emoji'],
   ['https://example.com/a.png', 'remote-url'],
@@ -63,8 +65,10 @@ test('unsupported local extensions fall back without a network request', () => {
 })
 
 
-test('SVG extension is not supported and SVG data URI is rejected', () => {
-  assert.equal(isSupportedIconExtension('icon.svg'), false)
+test('SVG local files are supported while SVG data and static paths stay rejected', () => {
+  assert.equal(isSupportedIconExtension('icon.svg'), true)
+  assert.equal(classifyModuleIcon({ icon: './icon.svg', moduleKey: key }).type, 'local-path')
+  assert.equal(classifyModuleIcon({ icon: '/static/icon.svg', moduleKey: key }).type, 'fallback')
   assert.equal(classifyModuleIcon({ icon: 'data:image/svg+xml;base64,AAAA', moduleKey: key }).type, 'fallback')
 })
 

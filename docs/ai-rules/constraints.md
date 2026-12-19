@@ -15,7 +15,9 @@
 | python-multipart | 0.0.34 | 文件上传 |
 | httpx | 0.29.0 | 异步 HTTP（推送） |
 | itsdangerous | 2.2.0 | 会话签名 |
-| Pillow | 13.0.0 | 图标处理 |
+| Pillow | 13.0.0 | 栅格图标处理 |
+| defusedxml | 0.7.1 | SVG XML 安全解析 |
+| resvg-py | 0.5.0 | SVG 栅格化（不返回 SVG 原文） |
 | redis | 8.2.0 | 可选预留 |
 
 ### 前端
@@ -87,6 +89,7 @@ GitHub Actions CI/CD │ Nginx/Caddy 反代
 | v1.0.5 | 安全基础 + 环形日志 + 推送驱动 + 双推送 + 模块图标 |
 | v1.0.5 收尾 | PBT、状态机 Playbook v2.1、CI 性能门禁、连接池可观测性（已落地） |
 | v1.0.6 | 移除模块 SVG 图标支持；图标错误结构化 code |
+| v1.1.3 | 恢复模块本地 `.svg` 图标：defusedxml 净化 + resvg 栅格化为 PNG |
 
 ## 版本演进方向
 - PBT 驱动开发（Hypothesis + CI 双轨）

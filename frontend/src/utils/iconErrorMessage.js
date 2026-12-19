@@ -1,11 +1,11 @@
 export const ICON_STATUS_MESSAGES = Object.freeze({
-  415: '图标格式不支持，请使用 PNG / JPG / ICO / WebP',
+  415: '图标格式不支持，请使用 PNG / JPG / GIF / WebP / ICO / SVG',
   413: '图标文件过大，请压缩后重试',
   404: '图标不存在，请检查模块图标路径',
 })
 
 // Stable backend codes that mean "use the generic icon message"; concrete
-// details without these codes are shown directly (e.g. SVG deprecation).
+// details without these codes are shown directly (e.g. SVG validation detail).
 export const ICON_GENERIC_CODES = new Set([
   'icon_format_default',
   'icon_size_default',

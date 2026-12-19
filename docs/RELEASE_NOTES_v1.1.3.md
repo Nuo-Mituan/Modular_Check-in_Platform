@@ -10,6 +10,13 @@
 - 后端 `/api/dashboard` 新增可选 `recent_status` 参数（`success` / `failed`），默认行为保持不变。
 - 待执行计划与“即将执行”列表按执行分组聚合：执行分组内的模块用分组随机执行时间替代模块自身时间，组内模块不再单独展示，执行分组只显示一次。
 
+## 模块图标
+
+- 恢复模块本地 `.svg` 图标支持：`config.json` 的 `icon` 可指向模块目录内的 `.svg` 文件。
+- SVG 经 `defusedxml` 禁止 DTD/实体/外部引用，并拒绝脚本、foreignObject、事件处理器、外部 href/CSS 引用后，由 `resvg-py` 栅格化为 PNG；接口不返回 `image/svg+xml`。
+- 远程 HTTPS SVG 图标代理同样栅格化为 PNG；SVG Data URI 与 `/static/*.svg` 仍不支持。
+- 本地 SVG 输入上限 64KB（远程 SVG 遵循远程图标上限）、像素上限 1024×1024；格式非法 415、尺寸/文件超限 413。
+
 ## 模块分组
 
 - 模块目录新增普通分组与执行分组卡片，卡片展示组内模块数、成功数、失败数。

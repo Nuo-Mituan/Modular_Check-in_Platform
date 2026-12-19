@@ -103,10 +103,12 @@ async def test_local_ico_endpoint_validation_and_headers() -> None:
             svg_response = await client.get(
                 "/api/modules/icon", params={"key": key, "path": "icon.svg"}
             )
-            assert svg_response.status_code == 415
-            assert svg_response.json()["detail"] == "SVG 图标已停止支持，请改用 PNG 格式"
-            assert "code" not in svg_response.json()
+            assert svg_response.status_code == 200
+            assert svg_response.headers["content-type"].startswith("image/png")
             assert "image/svg+xml" not in svg_response.headers.get("content-type", "")
+            with Image.open(BytesIO(svg_response.content)) as svg_image:
+                assert svg_image.format == "PNG"
+                assert svg_image.size == (8, 8)
 
             ico.write_bytes(b"\x00\x00\x01\x00" + b"\x00" * (64 * 1024))
             too_large = await client.get("/api/modules/icon", params={"key": key})
@@ -2400,3 +2402,47 @@ async def test_illegal_icon_key_403_does_not_echo_directory() -> None:
     assert response.json() == {"detail": "模块标识不合法"}
     assert "directory_name" not in response.text
     assert "不合法：" not in response.text
+
+
+def test_upload_accepts_safe_svg_and_rejects_active_svg(tmp_path, monkeypatch) -> None:
+    import zipfile
+
+    from app.services.module_upload import (
+        ModuleUploadError,
+        _install_zip_sync,
+    )
+
+    monkeypatch.setattr(settings, "modules_dir", tmp_path / "modules")
+
+    def make_zip(name: str, svg: bytes):
+        archive = tmp_path / f"{name}.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr(
+                "module/config.json",
+                json.dumps(
+                    {
+                        "name": f"SVG {name}",
+                        "version": "1.0.0",
+                        "directory_name": f"svg-{name}",
+                        "icon": "./icon.svg",
+                    }
+                ),
+            )
+            zf.writestr("module/main.py", "async def run(params):\n    return 'ok'\n")
+            zf.writestr("module/icon.svg", svg)
+        return archive
+
+    safe = b'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="8"/></svg>'
+    key, config = _install_zip_sync(
+        make_zip("safe", safe), "safe.zip", "svg-safe", False, "svg-safe"
+    )
+    assert key == "svg-safe"
+    assert config.icon == "./icon.svg"
+    assert (tmp_path / "modules" / "svg-safe" / "icon.svg").read_bytes() == safe
+
+    unsafe = b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>'
+    with pytest.raises(ModuleUploadError, match="SVG"):
+        _install_zip_sync(
+            make_zip("unsafe", unsafe), "unsafe.zip", "svg-unsafe", False, "svg-unsafe"
+        )
+    assert not (tmp_path / "modules" / "svg-unsafe").exists()

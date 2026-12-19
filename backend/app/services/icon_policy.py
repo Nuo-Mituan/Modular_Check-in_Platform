@@ -1,21 +1,22 @@
 """Single backend policy for module icon formats.
 
 Frontend mirror: frontend/src/constants/moduleIcon.js.
-SVG is deliberately unsupported in every path.
+SVG files are accepted only via module-local files and are rasterized before
+being served; SVG Data URIs remain unsupported.
 """
 from __future__ import annotations
 
 import base64
 import binascii
 
-ICON_ALLOWED = frozenset({"ico", "png", "jpeg", "gif", "webp"})
+ICON_ALLOWED = frozenset({"ico", "png", "jpeg", "gif", "webp", "svg"})
 SUFFIX_TO_FORMAT = {
     "ico": "ico", "png": "png", "jpg": "jpeg", "jpeg": "jpeg",
-    "gif": "gif", "webp": "webp",
+    "gif": "gif", "webp": "webp", "svg": "svg",
 }
 FORMAT_TO_CONTENT_TYPE = {
     "ico": "image/x-icon", "png": "image/png", "jpeg": "image/jpeg",
-    "gif": "image/gif", "webp": "image/webp",
+    "gif": "image/gif", "webp": "image/webp", "svg": "image/svg+xml",
 }
 CONTENT_TYPE_TO_FORMAT = {
     "image/x-icon": "ico", "image/vnd.microsoft.icon": "ico",
@@ -23,7 +24,7 @@ CONTENT_TYPE_TO_FORMAT = {
     "image/gif": "gif", "image/webp": "webp",
 }
 ALLOWED_CONTENT_TYPES = frozenset(CONTENT_TYPE_TO_FORMAT)
-ICON_UNSUPPORTED_DETAIL = "图标仅支持 PNG/JPEG/GIF/WebP/ICO，不支持 SVG"
+ICON_UNSUPPORTED_DETAIL = "图标仅支持 PNG/JPEG/GIF/WebP/ICO/SVG"
 
 
 class IconPolicyError(ValueError):
@@ -31,7 +32,7 @@ class IconPolicyError(ValueError):
 
 
 def detect_icon_format(data: bytes) -> str | None:
-    """Return ico/png/jpeg/gif/webp from magic bytes, or None."""
+    """Return ico/png/jpeg/gif/webp/svg from file bytes, or None."""
     if len(data) >= 6 and data[:2] == b"\x00\x00":
         icon_type = int.from_bytes(data[2:4], "little")
         return "ico" if icon_type == 1 else None  # .cur (type=2) rejected
@@ -43,14 +44,18 @@ def detect_icon_format(data: bytes) -> str | None:
         return "gif"
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "webp"
+    if is_svg(data):
+        return "svg"
     return None
 
 
 def is_svg(data: bytes) -> bool:
-    # The substring check covers BOM/XML prolog variants (e.g. \xef\xbb\xbf<svg>);
-    # do not remove it as a redundant optimization.
-    head = data.lstrip()[:512].lower()
-    return b"<svg" in head and (head.startswith(b"<?xml") or head.startswith(b"<svg"))
+    # Strip UTF-8 BOM and leading whitespace, then allow an XML prolog or
+    # leading comments before the root <svg> element.
+    head = data.lstrip(b"\xef\xbb\xbf \t\r\n")[:1024].lower()
+    if b"<svg" not in head:
+        return False
+    return head.startswith((b"<?xml", b"<svg", b"<!--"))
 
 
 def validate_data_uri(value: str, *, max_bytes: int = 256 * 1024) -> str:
@@ -60,7 +65,9 @@ def validate_data_uri(value: str, *, max_bytes: int = 256 * 1024) -> str:
         if not header.startswith("data:") or ";base64" not in header:
             raise IconPolicyError(ICON_UNSUPPORTED_DETAIL)
         if mime == "image/svg+xml":
-            raise IconPolicyError(ICON_UNSUPPORTED_DETAIL)
+            raise IconPolicyError(
+                "SVG 图标仅支持模块目录内的 .svg 文件，不支持 Base64 Data URI"
+            )
         expected = CONTENT_TYPE_TO_FORMAT.get(mime)
         if expected is None:
             raise IconPolicyError(ICON_UNSUPPORTED_DETAIL)
@@ -80,6 +87,13 @@ def validate_file_extension_format(suffix: str, data: bytes) -> str:
     if declared is None:
         raise IconPolicyError(ICON_UNSUPPORTED_DETAIL)
     actual = detect_icon_format(data)
-    if actual is None or actual != declared or is_svg(data):
+    if actual is None or actual != declared or is_svg(data) != (declared == "svg"):
         raise IconPolicyError(ICON_UNSUPPORTED_DETAIL)
+    if actual == "svg":
+        from .svg_icon import SvgIconError, validate_svg_icon
+
+        try:
+            validate_svg_icon(data)
+        except SvgIconError as exc:
+            raise IconPolicyError(str(exc)) from exc
     return actual

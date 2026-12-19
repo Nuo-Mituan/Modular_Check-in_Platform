@@ -59,10 +59,12 @@
 
 - 路径型资源校验“扩展名 + 文件魔数”；只有 multipart 上传接口才校验
   `Content-Type + 魔数`；禁止对没有 Content-Type 输入的接口描述 MIME 校验。
-- 图标仅来自模块物理目录内文件，支持 ico/png/jpg/jpeg/webp；本地图片
+- 图标仅来自模块物理目录内文件，支持 ico/png/jpg/jpeg/webp/svg；本地图片
   ≤64KB、解码尺寸 ≤1024×1024，扩展名必须与真实文件头一致。
-- SVG 当前不支持：`.svg` 返回 415，禁止新增 SVG 解析/净化/栅格化代码；
-  若未来恢复，必须采用栅格化 + 成熟净化库，禁止原样返回 `image/svg+xml`。
+- SVG 文件必须经 `defusedxml`（禁用 DTD/实体/外部引用，拒绝脚本、事件处理器、
+  foreignObject 与外部引用）净化后由 `resvg-py` 栅格化为 PNG；禁止原样返回
+  `image/svg+xml`。SVG Data URI 与 `/static/*.svg` 路径仍不支持；上传 ZIP 内的
+  `.svg` 也必须通过同一净化校验。
 - 图标错误可用稳定 code：`icon_format_default` / `icon_size_default`；无 code 时前端展示具体 detail。
   新增 code 必须保持 detail 与状态码不变，且 default code 不得与具体迁移 detail 共存，
   并同步 api-contracts 测试。

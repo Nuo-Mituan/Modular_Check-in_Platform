@@ -11,7 +11,7 @@ test('icon route 415 uses code-driven fixed copy', () => {
         data: { code: 'icon_format_default', detail: '图标格式不合法' },
       },
     }),
-    '图标格式不支持，请使用 PNG / JPG / ICO / WebP',
+    '图标格式不支持，请使用 PNG / JPG / GIF / WebP / ICO / SVG',
   )
 })
 
@@ -34,10 +34,10 @@ test('icon route returns concrete detail when no generic code is present', () =>
       config: { url: '/modules/icon?key=demo&path=icon.svg' },
       response: {
         status: 415,
-        data: { detail: 'SVG 图标已停止支持，请改用 PNG 格式' },
+        data: { detail: 'SVG 图标包含不允许的元素' },
       },
     }),
-    'SVG 图标已停止支持，请改用 PNG 格式',
+    'SVG 图标包含不允许的元素',
   )
 })
 

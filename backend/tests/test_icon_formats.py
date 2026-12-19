@@ -95,13 +95,32 @@ def test_decompression_bomb_maps_to_413(monkeypatch, tmp_path: Path) -> None:
         load_icon(path)
 
 
-def test_svg_suffix_has_explicit_deprecation_detail(tmp_path: Path) -> None:
+def test_valid_svg_is_rasterized_to_rgba_png(tmp_path: Path) -> None:
     path = tmp_path / "icon.svg"
-    path.write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+    path.write_bytes(
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">'
+        b'<rect width="32" height="32" fill="#ff0000"/></svg>'
+    )
+    data, media_type, _ = load_icon(path)
+    assert media_type == "image/png"
+    assert data.startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(BytesIO(data)) as image:
+        assert image.format == "PNG"
+        assert image.mode == "RGBA"
+        assert image.size == (32, 32)
+        assert image.convert("RGBA").getpixel((0, 0))[:3] == (255, 0, 0)
+
+
+def test_svg_dtd_and_entities_are_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "icon.svg"
+    path.write_bytes(
+        b'<?xml version="1.0"?>'
+        b'<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+        b'<svg xmlns="http://www.w3.org/2000/svg">&xxe;</svg>'
+    )
     with pytest.raises(ModuleIconInvalid) as exc:
         load_icon(path)
     assert exc.value.status_code == 415
-    assert "SVG 图标已停止支持" in exc.value.detail
 
 
 def test_default_icon_errors_expose_stable_codes(tmp_path: Path) -> None:
@@ -120,10 +139,21 @@ def test_default_icon_errors_expose_stable_codes(tmp_path: Path) -> None:
     assert too_large.value.code == "icon_size_default"
 
 
-def test_svg_deprecation_has_no_structured_code(tmp_path: Path) -> None:
+def test_svg_pixel_limit_and_format_code(tmp_path: Path) -> None:
+    from app.services.module_icon import ModuleIconTooLarge
+
     path = tmp_path / "icon.svg"
-    path.write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
-    with pytest.raises(ModuleIconInvalid) as exc:
+    path.write_bytes(
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="1025" height="1025"/>'
+    )
+    with pytest.raises(ModuleIconTooLarge) as exc:
         load_icon(path)
-    assert exc.value.detail == "SVG 图标已停止支持，请改用 PNG 格式"
-    assert exc.value.code is None
+    assert exc.value.status_code == 413
+    assert exc.value.code == "icon_size_default"
+
+    bad = tmp_path / "bad.svg"
+    bad.write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'><script></script>")
+    with pytest.raises(ModuleIconInvalid) as invalid:
+        load_icon(bad)
+    assert invalid.value.status_code == 415
+    assert invalid.value.code == "icon_format_default"

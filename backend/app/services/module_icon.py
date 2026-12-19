@@ -6,14 +6,15 @@ from io import BytesIO
 from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
-from .icon_policy import detect_icon_format, is_svg, SUFFIX_TO_FORMAT
+from .icon_policy import detect_icon_format, SUFFIX_TO_FORMAT
+from .svg_icon import SvgIconError, SvgIconTooLarge, rasterize_svg_icon
 
 MAX_ICON_BYTES = 64 * 1024
 MAX_ICON_PIXELS = 1024 * 1024
 # Path-based icons: declared suffix must match the detected file signature.
-# Values are Pillow Image.format names (uppercase), used only for comparison
-# and decode dispatch. Serving always returns image/png; do not align these
-# values with FORMAT_TO_CONTENT_TYPE (which uses lowercase proxy keys).
+# Values are uppercase format tags used for comparison and decode dispatch;
+# SVG goes through svg_icon. Serving always returns image/png; do not align
+# these values with FORMAT_TO_CONTENT_TYPE (which uses lowercase proxy keys).
 ICON_FORMAT_BY_SUFFIX = {
     f".{suffix}": fmt.upper() for suffix, fmt in SUFFIX_TO_FORMAT.items()
 }
@@ -76,19 +77,18 @@ def _decode_pillow(data: bytes, fmt: str) -> bytes:
 def _detect_icon_format(data: bytes) -> str | None:
     """Identify the real format from magic bytes; never trust the suffix."""
     fmt = detect_icon_format(data)
-    if fmt is None or is_svg(data):
+    if fmt is None:
         return None
-    return {"ico": "ICO", "png": "PNG", "jpeg": "JPEG", "gif": "GIF", "webp": "WEBP"}[fmt]
+    return {
+        "ico": "ICO", "png": "PNG", "jpeg": "JPEG",
+        "gif": "GIF", "webp": "WEBP", "svg": "SVG",
+    }[fmt]
 
 
 def load_icon(candidate: Path) -> tuple[bytes, str, int]:
     """Return (bytes, media_type, mtime_ns); all filesystem work happens here."""
     declared = ICON_FORMAT_BY_SUFFIX.get(candidate.suffix.lower())
     if declared is None:
-        if candidate.suffix.lower() == ".svg":
-            raise ModuleIconInvalid(
-                "SVG 图标已停止支持，请改用 PNG 格式", code=None
-            )
         raise ModuleIconInvalid()
     try:
         stat = candidate.stat()
@@ -105,6 +105,13 @@ def load_icon(candidate: Path) -> tuple[bytes, str, int]:
     if actual is None or actual != declared:
         raise ModuleIconInvalid()
 
+    if actual == "SVG":
+        try:
+            return rasterize_svg_icon(data), "image/png", stat.st_mtime_ns
+        except SvgIconTooLarge as exc:
+            raise ModuleIconTooLarge() from exc
+        except SvgIconError as exc:
+            raise ModuleIconInvalid() from exc
     if actual == "ICO":
         if len(data) < 22:
             raise ModuleIconInvalid()

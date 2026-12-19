@@ -40,8 +40,8 @@ def test_sniff_and_alias() -> None:
     assert _sniff(b"GIF89a" + b"x" * 8) == "image/gif"
     assert _sniff(b"RIFF0000WEBP" + b"x") == "image/webp"
     assert icon.CONTENT_TYPE_ALIASES["image/jpg"] == "image/jpeg"
-    with pytest.raises(RemoteIconError):
-        _sniff(b"<svg>")
+    assert _sniff(b"<svg>") == "image/svg+xml"
+    assert _sniff(b'<svg xmlns="http://www.w3.org/2000/svg"></svg>') == "image/svg+xml"
 
 
 @pytest.mark.asyncio
@@ -172,3 +172,87 @@ async def test_redirect_limit_is_explicit_502(monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(RemoteIconError) as exc:
         await icon._fetch("https://example.com/start.png")
     assert exc.value.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_fetch_rasterizes_remote_svg_to_png(monkeypatch) -> None:
+    svg = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">'
+        b'<rect width="16" height="16" fill="red"/></svg>'
+    )
+
+    class Response:
+        status_code = 200
+        headers = {"content-type": "image/svg+xml; charset=utf-8"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_bytes(self):
+            yield svg
+
+    class Client:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return Response()
+
+    async def ok(_: str) -> None:
+        return None
+
+    monkeypatch.setattr(icon, "_validate_target", ok)
+    monkeypatch.setattr(icon.httpx, "AsyncClient", Client)
+    data, content_type, digest = await icon._fetch("https://example.com/icon.svg")
+    assert content_type == "image/png"
+    assert data.startswith(b"\x89PNG\r\n\x1a\n")
+    assert len(digest) == 64
+
+
+@pytest.mark.asyncio
+async def test_fetch_rejects_dangerous_remote_svg(monkeypatch) -> None:
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>'
+
+    class Response:
+        status_code = 200
+        headers = {"content-type": "image/svg+xml"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_bytes(self):
+            yield svg
+
+    class Client:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return Response()
+
+    async def ok(_: str) -> None:
+        return None
+
+    monkeypatch.setattr(icon, "_validate_target", ok)
+    monkeypatch.setattr(icon.httpx, "AsyncClient", Client)
+    with pytest.raises(RemoteIconError) as exc:
+        await icon._fetch("https://example.com/icon.svg")
+    assert exc.value.status_code == 415

@@ -24,7 +24,8 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from ..config import settings
-from .icon_policy import detect_icon_format, is_svg, ICON_ALLOWED, FORMAT_TO_CONTENT_TYPE
+from .icon_policy import detect_icon_format, ICON_ALLOWED, FORMAT_TO_CONTENT_TYPE
+from .svg_icon import SvgIconError, SvgIconTooLarge, rasterize_svg_icon
 from .remote_url import (
     REMOTE_HTTP_ERROR,
     RemoteUrlError,
@@ -101,8 +102,10 @@ async def _validate_target(url: str) -> None:
 
 def _sniff(data: bytes) -> str:
     fmt = detect_icon_format(data)
-    if fmt is None or is_svg(data):
+    if fmt is None:
         raise RemoteIconError(415, REMOTE_ICON_FORMAT_ERROR)
+    if fmt == "svg":
+        return "image/svg+xml"
     return {"png": "image/png", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp", "ico": "image/x-icon"}[fmt]
 
 
@@ -144,11 +147,24 @@ async def _fetch(url: str) -> tuple[bytes, str, str]:
                             raise RemoteIconError()
                         chunks.append(chunk)
                     data = b"".join(chunks)
-                    magic = _sniff(data[:16])
+                    magic = _sniff(data[:1024])
                     if source and source not in {"application/octet-stream", ""} and source != magic:
                         raise RemoteIconError(415, REMOTE_ICON_FORMAT_ERROR)
                     if not source or source == "application/octet-stream":
                         logger.warning("远程图标源站 Content-Type 缺失/泛化，按魔数处理 module_url=%s", _safe_url(current))
+                    if magic == "image/svg+xml":
+                        try:
+                            data = await asyncio.wait_for(
+                                asyncio.to_thread(
+                                    rasterize_svg_icon,
+                                    data,
+                                    max_bytes=settings.remote_icon_max_bytes,
+                                ),
+                                timeout=settings.remote_icon_timeout_seconds,
+                            )
+                        except (SvgIconError, SvgIconTooLarge, asyncio.TimeoutError) as exc:
+                            raise RemoteIconError(415, REMOTE_ICON_FORMAT_ERROR) from exc
+                        magic = "image/png"
                     return data, magic, hashlib.sha256(data).hexdigest()
             except (httpx.HTTPError, OSError, asyncio.TimeoutError) as exc:
                 logger.warning("远程图标拉取失败 module_url=%s error=%s", _safe_url(current), type(exc).__name__)

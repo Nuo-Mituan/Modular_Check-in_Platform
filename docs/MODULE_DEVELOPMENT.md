@@ -245,20 +245,22 @@ module_dir.mkdir(parents=True, exist_ok=True)
 | 类型 | 示例 | 说明 |
 | --- | --- | --- |
 | Emoji / 文本 | `"icon": "🎯"` | 原样渲染，保留 Emoji 底色。 |
-| 本地图片 | `"icon": "./favicon.png"` / `.jpg` / `.jpeg` / `.webp` / `.ico` | 读取 `modules/<physical_directory>/` 内的文件；校验魔数后转 RGBA PNG。 |
-| Base64 Data URI | `"icon": "data:image/png;base64,..."` | 仅允许 `x-icon` / `png`，≤64KB。 |
-| HTTPS URL | `"icon": "https://example.com/icon.png"` | 加载失败降级为 `⚠️`。 |
+| 本地图片 | `"icon": "./favicon.png"` / `.jpg` / `.jpeg` / `.webp` / `.ico` / `.svg` | 读取 `modules/<physical_directory>/` 内的文件；校验魔数后转 RGBA PNG；SVG 经净化与栅格化。 |
+| Base64 Data URI | `"icon": "data:image/png;base64,..."` | 仅允许栅格图片 MIME，≤64KB；SVG Data URI 不支持。 |
+| HTTPS URL | `"icon": "https://example.com/icon.png"` / `.svg` | 代理校验魔数；SVG 栅格化为 PNG 后返回；加载失败降级为 `⚠️`。 |
 
 安全约束：
 
 - 本地路径只允许模块物理目录内的相对路径，拒绝 `..`、绝对路径、反斜杠和空字节；
 - 使用 `resolve()` 后的真实路径前缀校验，阻断软链接逃逸；
-- 本地 PNG / JPEG / WebP / ICO 文件 ≤64KB、解码尺寸 ≤1024×1024；
+- 本地 PNG / JPEG / GIF / WebP / ICO / SVG 文件 ≤64KB、解码尺寸 ≤1024×1024；
 - 扩展名必须与真实魔数一致：PNG `89 50 4E 47`、JPEG `FF D8 FF`、WebP `RIFF....WEBP`、
-  ICO `00 00 01 00`，并通过 Pillow 解码校验；
+  ICO `00 00 01 00`、SVG XML 根节点，并通过 Pillow（或 SVG 净化）校验；
 - 后端使用 Pillow 以 RGBA 打开并转 PNG，保留 Alpha 透明通道；
-- SVG 已停止支持：`.svg` 请求返回 415，请改用 PNG / JPG / JPEG / WebP / ICO；
-- 格式非法返回 415，文件超限或解码尺寸超限返回 413；前端提示“图标格式不支持，请上传 PNG / JPG / WebP 格式”。
+- `.svg` 必须用 `defusedxml` 禁用 DTD/实体/外部引用，并拒绝 script、foreignObject、事件属性、
+  外部 href/CSS 引用后，由 `resvg-py` 栅格化为 PNG；禁止原样返回 `image/svg+xml`；
+- SVG Data URI 与 `/static/*.svg` 路径不支持；SVG 文件仅支持模块物理目录内的 `.svg`；
+- 格式非法返回 415，文件超限或解码尺寸超限返回 413；前端提示“图标格式不支持，请使用 PNG / JPG / GIF / WebP / ICO / SVG”。
 - 图标响应带 `nosniff`、`ETag` 与 `Cache-Control: public, max-age=86400, must-revalidate`。
 - 图片加载/解码失败统一降级为 `⚠️`，不抛出未捕获异常。
 

@@ -1,5 +1,6 @@
 // Icon type resolution is intentionally pure so it can be unit-tested without
-// mounting Vue. Priority: legacy base64 fields, data URI, HTTPS, local file,
+// mounting Vue. SVG is allowed only as a module-local file (backend rasterizes
+// it); SVG data URIs remain unsupported. Priority: legacy base64 fields, data URI, HTTPS, local file,
 // then Emoji/text. Anything path-like but unsafe is a hard fallback to ⚠️.
 import { ICON_UNSUPPORTED_DETAIL, isSupportedIconExtension } from '../constants/moduleIcon.js'
 
@@ -88,7 +89,8 @@ export function classifyModuleIcon({ icon = '', source = 'url', iconData = '', m
   // Public static paths are safe to use as-is. Other absolute paths are not
   // allowed to reach the module filesystem endpoint.
   if (value.startsWith('/')) {
-    return value.startsWith('/static/') && isSupportedIconExtension(value)
+    const staticRasterOnly = value.startsWith('/static/') && !/\.svg$/i.test(value)
+    return staticRasterOnly && isSupportedIconExtension(value)
       ? { type: 'local-path', src: value, path: value }
       : { type: 'fallback', src: '' }
   }
