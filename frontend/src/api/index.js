@@ -40,6 +40,7 @@ export const groupsApi = {
   removeModule: (id, moduleId) => http.delete(`/groups/${id}/modules/${moduleId}`),
   reorder: (id, moduleIds) => http.put(`/groups/${id}/order`, { module_ids: moduleIds }),
   run: (id) => http.post(`/groups/${id}/run`),
+  regenerateSchedule: (id) => http.post(`/groups/${id}/schedule/regenerate`),
 }
 
 export const pushApi = {

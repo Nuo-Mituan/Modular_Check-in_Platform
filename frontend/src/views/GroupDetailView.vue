@@ -21,14 +21,19 @@
           <div>
             <span class="eyebrow">{{ group.type === 'execution' ? 'EXECUTION GROUP' : 'MODULE GROUP' }}</span>
             <h1 class="page-title">{{ group.name || '分组' }}</h1>
-            <p class="page-subtitle">
-              {{ group.type === 'execution' ? `${describeSchedule(group.start_time, group.end_time, group.repeat_cycle, group.repeat_sub_value)}，按顺序执行组内模块` : '普通分组，自由整理与查看模块' }}
+            <p class="page-subtitle">{{ group.description || (group.type === 'execution' ? '按顺序执行组内模块，任一模块失败后停止后续模块。' : '普通分组，自由整理与查看模块。') }}</p>
+            <p v-if="group.type === 'execution'" class="schedule-line">
+              <el-icon><Calendar /></el-icon>
+              {{ describeSchedule(group.start_time, group.end_time, group.repeat_cycle, group.repeat_sub_value) }}
             </p>
           </div>
         </div>
       </div>
       <div class="header-actions">
         <el-button @click="openSettings"><el-icon><Setting /></el-icon>分组设置</el-button>
+        <el-button v-if="group.type === 'execution'" :loading="regenerating" @click="regenerateSchedule">
+          <el-icon><Refresh /></el-icon>重新生成
+        </el-button>
         <el-button v-if="group.type === 'execution'" type="primary" :loading="running" @click="runGroup">
           <el-icon><VideoPlay /></el-icon>立即执行
         </el-button>
@@ -46,7 +51,7 @@
       <StatCard label="最近失败" :value="group.failed_count || 0" tone="amber">
         <template #icon><el-icon><Warning /></el-icon></template>
       </StatCard>
-      <StatCard label="最近运行" :value="group.last_run_at ? timeFromNow(group.last_run_at) : '尚未运行'" tone="sky">
+      <StatCard label="下次执行" :value="group.next_scheduled_at ? formatShortDateTime(group.next_scheduled_at) : '未安排'" tone="sky">
         <template #icon><el-icon><Timer /></el-icon></template>
       </StatCard>
     </section>
@@ -119,6 +124,9 @@
     <el-dialog v-model="settingsOpen" title="分组设置" width="480px">
       <el-form label-width="86px">
         <el-form-item label="分组名称"><el-input v-model="settingsForm.name" maxlength="120" /></el-form-item>
+        <el-form-item label="分组简介">
+          <el-input v-model="settingsForm.description" type="textarea" :rows="2" maxlength="1000" show-word-limit placeholder="可自定义分组简介" />
+        </el-form-item>
         <el-form-item label="分组图标">
           <el-select v-model="settingsForm.iconId" clearable placeholder="选择组内模块图标" style="width: 100%">
             <el-option v-for="module in members" :key="module.id" :label="module.name" :value="module.id" />
@@ -151,13 +159,13 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ArrowDown, ArrowLeft, ArrowUp, CircleCheck, Clock, Close, Delete, Folder, Grid, Plus, Setting, Timer, VideoPlay, Warning } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowLeft, ArrowUp, Calendar, CircleCheck, Clock, Close, Delete, Folder, Grid, Plus, Refresh, Setting, Timer, VideoPlay, Warning } from '@element-plus/icons-vue'
 import ModuleIcon from '@/components/ModuleIcon.vue'
 import RandomScheduleField from '@/components/RandomScheduleField.vue'
 import StatCard from '@/components/StatCard.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { groupsApi, modulesApi } from '@/api'
-import { formatDateTime, timeFromNow } from '@/utils/format'
+import { formatDateTime, formatShortDateTime, timeFromNow } from '@/utils/format'
 import { describeSchedule } from '@/utils/schedule'
 
 const route = useRoute()
@@ -165,13 +173,14 @@ const router = useRouter()
 const loading = ref(false)
 const saving = ref(false)
 const running = ref(false)
+const regenerating = ref(false)
 const adding = ref(false)
 const group = ref({})
 const allModules = ref([])
 const addOpen = ref(false)
 const settingsOpen = ref(false)
 const selectedToAdd = ref([])
-const settingsForm = reactive({ name: '', iconId: null, startTime: '08:00', endTime: '09:00', repeatCycle: 'daily', repeatSubValue: '', pushUnified: false, pushIndependent: false })
+const settingsForm = reactive({ name: '', description: '', iconId: null, startTime: '08:00', endTime: '09:00', repeatCycle: 'daily', repeatSubValue: '', pushUnified: false, pushIndependent: false })
 
 const members = computed(() => group.value.modules || [])
 const availableModules = computed(() => allModules.value.filter((item) => !members.value.some((m) => m.id === item.id)))
@@ -244,6 +253,7 @@ function move(index, delta) {
 
 function openSettings() {
   settingsForm.name = group.value.name || ''
+  settingsForm.description = group.value.description || ''
   settingsForm.iconId = group.value.icon_module_id || null
   settingsForm.startTime = group.value.start_time || '08:00'
   settingsForm.endTime = group.value.end_time || '09:00'
@@ -263,6 +273,7 @@ async function saveSettings() {
   try {
     group.value = await groupsApi.update(group.value.id, {
       name: settingsForm.name.trim(),
+      description: settingsForm.description,
       icon_module_id: settingsForm.iconId || null,
       clear_icon: !settingsForm.iconId,
       start_time: group.value.type === 'execution' ? settingsForm.startTime : null,
@@ -278,6 +289,19 @@ async function saveSettings() {
     // Error already displayed.
   } finally {
     saving.value = false
+  }
+}
+
+async function regenerateSchedule() {
+  regenerating.value = true
+  try {
+    const result = await groupsApi.regenerateSchedule(group.value.id)
+    ElMessage.success(result.message || '本期执行时间已重新生成')
+    await load()
+  } catch {
+    // Error already displayed.
+  } finally {
+    regenerating.value = false
   }
 }
 
@@ -317,6 +341,7 @@ onMounted(load)
 .group-heading { display: flex; flex-direction: column; gap: 12px; }
 .back-link { display: inline-flex; align-items: center; gap: 5px; color: #6b7280; text-decoration: none; font-size: 13px; }
 .group-title-row { display: flex; align-items: center; gap: 14px; }
+.schedule-line { display: flex; align-items: center; gap: 5px; margin: 6px 0 0; color: #6b7280; font-size: 13px; }
 .group-fallback-icon { display: grid; width: 46px; height: 46px; place-items: center; color: #7c6ee6; background: linear-gradient(145deg, #f4f0ff, #e8e1ff); border-radius: 14px; font-size: 22px; }
 .group-stats { margin: 20px 0; }
 .toolbar { display: flex; align-items: center; justify-content: space-between; margin: 24px 0 14px; }

@@ -250,6 +250,7 @@ async def _migrate_group_columns(connection) -> None:
         (
             "module_groups",
             (
+                ("description", "TEXT NOT NULL DEFAULT ''"),
                 ("start_time", "VARCHAR(5) NOT NULL DEFAULT '08:00'"),
                 ("end_time", "VARCHAR(5) NOT NULL DEFAULT '09:00'"),
                 ("repeat_cycle", "VARCHAR(20) NOT NULL DEFAULT 'daily'"),

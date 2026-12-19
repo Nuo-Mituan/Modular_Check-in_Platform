@@ -249,6 +249,7 @@ class ModuleGroup(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     type: Mapped[str] = mapped_column(String(16), default=GROUP_TYPE_NORMAL)
     icon_module_id: Mapped[int | None] = mapped_column(
         ForeignKey("modules.id", ondelete="SET NULL"), nullable=True

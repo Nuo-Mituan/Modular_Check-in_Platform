@@ -106,3 +106,8 @@
 - `POST/PUT /api/groups` 支持 `start_time`、`end_time`、`repeat_cycle`、`repeat_sub_value` 及 `push_unified`、`push_independent`。
 - 执行分组按组内 `position` 严格顺序执行；任一模块失败后停止后续模块。
 - 模块加入执行分组后不参与自身调度与自身推送；组级统一推送在 `push_pool` 中以 `group_id` 单行记录，组级独立推送写入 `push_records`（`kind=group_independent`）。
+
+### 分组展示字段
+
+- 分组对象新增 `description`、`module_ids`、`next_scheduled_at`。
+- 模块目录一级列表在前端排除 `module_ids` 中已归组的模块。

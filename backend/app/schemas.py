@@ -130,6 +130,7 @@ class GroupIconOut(BaseModel):
 class ModuleGroupOut(BaseModel):
     id: int
     name: str
+    description: str = ""
     type: Literal["normal", "execution"]
     icon_module_id: int | None = None
     icon_module: GroupIconOut | None = None
@@ -145,6 +146,8 @@ class ModuleGroupOut(BaseModel):
     failed_count: int = 0
     last_run_at: datetime | None = None
     last_scheduled_run_at: datetime | None = None
+    next_scheduled_at: datetime | None = None
+    module_ids: list[int] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
@@ -155,6 +158,7 @@ class ModuleGroupDetail(ModuleGroupOut):
 
 class ModuleGroupCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=1000)
     type: Literal["normal", "execution"] = "normal"
     execute_time: str | None = Field(
         default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$"
@@ -169,6 +173,7 @@ class ModuleGroupCreate(BaseModel):
 
 class ModuleGroupUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=1000)
     icon_module_id: int | None = None
     clear_icon: bool = False
     execute_time: str | None = Field(

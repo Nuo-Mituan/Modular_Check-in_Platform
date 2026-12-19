@@ -19,7 +19,7 @@
     "pnpm-lock.yaml",
     "yarn.lock"
   ],
-  "openapi_paths_max": 49,
+  "openapi_paths_max": 50,
   "version_endpoint_required_fields": [
     "version",
     "build_time",

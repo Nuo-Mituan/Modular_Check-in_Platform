@@ -104,7 +104,7 @@
             </div>
           </div>
           <p class="card-description">
-            {{ group.type === 'execution' ? '按顺序执行组内模块，任一模块失败后停止后续模块。' : '用于整理和快速查看一组模块。' }}
+            {{ group.description || (group.type === 'execution' ? '按顺序执行组内模块，任一模块失败后停止后续模块。' : '用于整理和快速查看一组模块。') }}
           </p>
           <div class="card-meta">
             <div class="meta-row">
@@ -156,6 +156,14 @@
         </el-button>
         <el-button @click="scan" :loading="scanning">扫描目录</el-button>
         <router-link to="/guide" class="guide-link">阅读模块开发指南</router-link>
+      </div>
+    </div>
+
+    <div v-else-if="visibleModules.length === 0" class="panel empty-library compact">
+      <div class="empty-state">
+        <div class="empty-state__icon"><el-icon><Folder /></el-icon></div>
+        <div class="empty-state__title">模块都已归入分组</div>
+        <div class="empty-state__desc">请在上方分组中查看；将模块移出全部分组后会重新显示在模块目录。</div>
       </div>
     </div>
 
@@ -316,6 +324,9 @@
         <el-form-item label="分组名称">
           <el-input v-model="groupForm.name" maxlength="120" placeholder="例如：日常任务 / 顺序执行组" />
         </el-form-item>
+        <el-form-item label="分组简介">
+          <el-input v-model="groupForm.description" type="textarea" :rows="2" maxlength="1000" show-word-limit placeholder="可自定义分组简介" />
+        </el-form-item>
         <el-form-item label="分组类型">
           <el-radio-group v-model="groupForm.type">
             <el-radio value="normal">普通分组</el-radio>
@@ -464,7 +475,7 @@ const modules = ref([])
 const groups = ref([])
 const groupDialogOpen = ref(false)
 const groupSaving = ref(false)
-const groupForm = reactive({ name: '', type: 'normal', startTime: '08:00', endTime: '09:00', repeatCycle: 'daily', repeatSubValue: '', pushUnified: false, pushIndependent: false })
+const groupForm = reactive({ name: '', description: '', type: 'normal', startTime: '08:00', endTime: '09:00', repeatCycle: 'daily', repeatSubValue: '', pushUnified: false, pushIndependent: false })
 const keyword = ref('')
 const filter = ref('all')
 const loading = ref(false)
@@ -485,11 +496,19 @@ const uploadFile = ref(null)
 const uploadName = ref('')
 const uploadOverwrite = ref(false)
 
+const groupedModuleIds = computed(
+  () => new Set(groups.value.flatMap((group) => group.module_ids || [])),
+)
+
+const visibleModules = computed(() =>
+  modules.value.filter((item) => !groupedModuleIds.value.has(item.id)),
+)
+
 const counts = computed(() => ({
-  all: modules.value.length,
-  enabled: modules.value.filter((item) => item.enabled).length,
-  disabled: modules.value.filter((item) => !item.enabled).length,
-  error: modules.value.filter((item) => Boolean(item.load_error)).length,
+  all: visibleModules.value.length,
+  enabled: visibleModules.value.filter((item) => item.enabled).length,
+  disabled: visibleModules.value.filter((item) => !item.enabled).length,
+  error: visibleModules.value.filter((item) => Boolean(item.load_error)).length,
 }))
 
 const filterOptions = computed(() => [
@@ -501,7 +520,7 @@ const filterOptions = computed(() => [
 
 const filtered = computed(() => {
   const query = keyword.value.trim().toLowerCase()
-  return modules.value.filter((item) => {
+  return visibleModules.value.filter((item) => {
     if (filter.value === 'enabled' && !item.enabled) return false
     if (filter.value === 'disabled' && item.enabled) return false
     if (filter.value === 'error' && !item.load_error) return false
@@ -634,6 +653,7 @@ async function deleteModule(module) {
 
 function openGroupDialog() {
   groupForm.name = ''
+  groupForm.description = ''
   groupForm.type = 'normal'
   groupForm.startTime = '08:00'
   groupForm.endTime = '09:00'
@@ -658,6 +678,7 @@ async function submitGroup() {
   try {
     const created = await groupsApi.create({
       name,
+      description: groupForm.description,
       type: groupForm.type,
       start_time: groupForm.type === 'execution' ? groupForm.startTime : null,
       end_time: groupForm.type === 'execution' ? groupForm.endTime : null,

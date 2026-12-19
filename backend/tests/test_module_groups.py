@@ -416,3 +416,32 @@ async def test_group_execution_lock_rejects_concurrent_manual_run() -> None:
     finally:
         lock.release()
         groups._group_locks.pop(group_id, None)
+
+
+@pytest.mark.asyncio
+async def test_group_description_module_ids_and_regenerate_schedule() -> None:
+    await init_db()
+    module = _module("Describe")
+    (module_id,) = await _add(module)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db,
+            name=f"Describe-{uuid.uuid4().hex[:6]}",
+            description="初始简介",
+            type="execution",
+            start_time="00:00",
+            end_time="23:59",
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, module_id)
+        summary = await groups.group_summary(db, group)
+        assert summary["description"] == "初始简介"
+        assert summary["module_ids"] == [module_id]
+        await groups.update_group(db, group_id, description="自定义简介")
+        summary = await groups.group_summary(db, group)
+        assert summary["description"] == "自定义简介"
+        schedule = await groups.regenerate_group_schedule(group_id)
+        assert schedule.status == "pending"
+        assert schedule.scheduled_at is not None
+        summary = await groups.group_summary(db, group)
+        assert summary["next_scheduled_at"] is not None

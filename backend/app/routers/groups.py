@@ -20,6 +20,7 @@ from ..schemas import (
 from ..services import module_groups as groups
 from ..services.ownership import owner_user_id
 from ..services.scheduler import scheduler_service
+from ..scheduling import ScheduleError
 
 router = APIRouter(
     prefix="/groups",
@@ -61,6 +62,7 @@ async def create_group(
         group = await groups.create_group(
             db,
             name=payload.name,
+            description=payload.description,
             type=payload.type,
             execute_time=payload.execute_time,
             start_time=payload.start_time,
@@ -93,6 +95,7 @@ async def update_group(
             db,
             group_id,
             name=payload.name,
+            description=payload.description,
             icon_module_id=payload.icon_module_id,
             clear_icon=payload.clear_icon,
             execute_time=payload.execute_time,
@@ -166,6 +169,25 @@ async def reorder_group_modules(
     except ValueError as exc:
         raise _error(exc) from exc
     return await _detail(db, group_id)
+
+
+@router.post(
+    "/{group_id}/schedule/regenerate",
+    summary="重新生成执行分组本期随机时间",
+)
+async def regenerate_group_schedule(
+    group_id: int, db: AsyncSession = Depends(get_db)
+) -> dict[str, object]:
+    await groups.get_group(db, group_id)
+    try:
+        schedule = await groups.regenerate_group_schedule(group_id)
+    except ScheduleError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await scheduler_service.refresh_group(group_id)
+    return {
+        "message": "本期执行时间已重新生成",
+        "scheduled_at": schedule.scheduled_at,
+    }
 
 
 @router.post("/{group_id}/run", summary="立即执行执行分组")

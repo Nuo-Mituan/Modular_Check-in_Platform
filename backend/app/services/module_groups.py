@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime
 from typing import Any
 
 from fastapi import HTTPException
@@ -21,7 +22,15 @@ from ..models import (
     ModuleGroupMember,
     ModuleGroupSchedule,
 )
-from ..scheduling import ScheduleError, parse_hhmm, validate_schedule
+from ..config import settings
+from ..scheduling import (
+    ScheduleError,
+    parse_hhmm,
+    period_start_for,
+    random_scheduled_at,
+    schedule_window,
+    validate_schedule,
+)
 from ..timeutils import utcnow
 
 logger = logging.getLogger(__name__)
@@ -118,9 +127,18 @@ async def group_summary(db: AsyncSession, group: ModuleGroup) -> dict[str, Any]:
     else:
         success_count = sum(1 for module in modules if module.last_status == "success")
         failed_count = sum(1 for module in modules if module.last_status == "failed")
+    next_schedule = await db.scalar(
+        select(ModuleGroupSchedule)
+        .where(
+            ModuleGroupSchedule.group_id == group.id,
+            ModuleGroupSchedule.status == "pending",
+        )
+        .order_by(ModuleGroupSchedule.scheduled_at.asc())
+    )
     return {
         "id": group.id,
         "name": group.name,
+        "description": group.description or "",
         "type": group.type,
         "icon_module_id": group.icon_module_id,
         "icon_module": _icon_payload(icon_module),
@@ -132,6 +150,8 @@ async def group_summary(db: AsyncSession, group: ModuleGroup) -> dict[str, Any]:
         "push_unified": bool(group.push_unified),
         "push_independent": bool(group.push_independent),
         "module_count": len(members),
+        "module_ids": [module.id for _, module in members],
+        "next_scheduled_at": next_schedule.scheduled_at if next_schedule else None,
         "success_count": success_count,
         "failed_count": failed_count,
         "last_run_at": group.last_run_at,
@@ -191,6 +211,7 @@ async def create_group(
     db: AsyncSession,
     *,
     name: str,
+    description: str = "",
     type: str,
     execute_time: str | None = None,
     start_time: str | None = None,
@@ -211,6 +232,7 @@ async def create_group(
         raise ValueError("分组名称已存在")
     group = ModuleGroup(
         name=value,
+        description=(description or "").strip(),
         type=type,
         execute_time=execute_time,
         start_time=start,
@@ -231,6 +253,7 @@ async def update_group(
     group_id: int,
     *,
     name: str | None = None,
+    description: str | None = None,
     icon_module_id: int | None = None,
     clear_icon: bool = False,
     execute_time: str | None = None,
@@ -252,6 +275,8 @@ async def update_group(
         if duplicate:
             raise ValueError("分组名称已存在")
         group.name = value
+    if description is not None:
+        group.description = description.strip()
     if clear_icon:
         group.icon_module_id = None
     elif icon_module_id is not None:
@@ -485,6 +510,71 @@ async def _send_group_push(
             )
     except Exception:
         logger.exception("执行分组推送失败：%s", group_name)
+
+
+async def regenerate_group_schedule(
+    group_id: int, *, now: datetime | None = None
+) -> ModuleGroupSchedule:
+    """Replace the current execution period's persisted random time."""
+    if _group_lock(group_id).locked():
+        raise ScheduleError("执行分组正在运行，请稍后再生成")
+    current_local = now or datetime.now(settings.timezone_info)
+    async with SessionLocal() as db:
+        group = await get_group(db, group_id)
+        if group.type != GROUP_TYPE_EXECUTION:
+            raise ScheduleError("只有执行分组可以重新生成执行时间")
+        try:
+            start, end, cycle, sub_value = validate_schedule(
+                group.start_time,
+                group.end_time,
+                group.repeat_cycle,
+                group.repeat_sub_value,
+            )
+        except ScheduleError as exc:
+            raise ScheduleError(f"执行时间配置无效：{exc}") from exc
+        period = period_start_for(cycle, current_local.date(), sub_value)
+        if current_local.date() != period:
+            raise ScheduleError("当前不是本周期执行日，无法重新生成")
+        _start_dt, end_dt = schedule_window(
+            period, start, end, settings.timezone_info
+        )
+        if current_local >= end_dt:
+            raise ScheduleError("本期时间窗口已结束，无法重新生成")
+        row = await db.scalar(
+            select(ModuleGroupSchedule).where(
+                ModuleGroupSchedule.group_id == group_id,
+                ModuleGroupSchedule.period_start == period,
+            )
+        )
+        if row is not None and row.status == "executed":
+            raise ScheduleError("本期任务已执行，不能重新生成")
+        scheduled_at = random_scheduled_at(
+            period,
+            start,
+            end,
+            settings.timezone_info,
+            now=current_local,
+            min_lead_seconds=settings.schedule_min_lead_seconds,
+        )
+        if scheduled_at is None:
+            raise ScheduleError("无法在剩余时间窗内生成新的执行时间")
+        if row is None:
+            row = ModuleGroupSchedule(
+                group_id=group_id,
+                period_start=period,
+                scheduled_at=scheduled_at,
+                status="pending",
+                generated_at=utcnow(),
+            )
+            db.add(row)
+        else:
+            row.scheduled_at = scheduled_at
+            row.status = "pending"
+            row.generated_at = utcnow()
+            row.executed_at = None
+        await db.commit()
+        await db.refresh(row)
+        return row
 
 
 async def _mark_failed_tail(members, start: int, message: str) -> None:

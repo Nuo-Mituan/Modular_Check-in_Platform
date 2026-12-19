@@ -1263,6 +1263,12 @@
       },
       "ModuleGroupCreate": {
         "properties": {
+          "description": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Description",
+            "type": "string"
+          },
           "end_time": {
             "anyOf": [
               {
@@ -1362,6 +1368,11 @@
             "title": "Created At",
             "type": "string"
           },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
           "end_time": {
             "default": "09:00",
             "title": "End Time",
@@ -1437,6 +1448,13 @@
             "title": "Module Count",
             "type": "integer"
           },
+          "module_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Module Ids",
+            "type": "array"
+          },
           "modules": {
             "items": {
               "$ref": "#/components/schemas/ModuleOut"
@@ -1447,6 +1465,18 @@
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "next_scheduled_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Scheduled At"
           },
           "push_independent": {
             "default": false,
@@ -1509,6 +1539,11 @@
             "title": "Created At",
             "type": "string"
           },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
           "end_time": {
             "default": "09:00",
             "title": "End Time",
@@ -1584,9 +1619,28 @@
             "title": "Module Count",
             "type": "integer"
           },
+          "module_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Module Ids",
+            "type": "array"
+          },
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "next_scheduled_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Scheduled At"
           },
           "push_independent": {
             "default": false,
@@ -1648,6 +1702,18 @@
             "default": false,
             "title": "Clear Icon",
             "type": "boolean"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
           },
           "end_time": {
             "anyOf": [
@@ -4143,6 +4209,55 @@
           }
         ],
         "summary": "立即执行执行分组",
+        "tags": [
+          "模块分组"
+        ]
+      }
+    },
+    "/api/groups/{group_id}/schedule/regenerate": {
+      "post": {
+        "operationId": "regenerate_group_schedule_api_groups__group_id__schedule_regenerate_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "title": "Group Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Regenerate Group Schedule Api Groups  Group Id  Schedule Regenerate Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "重新生成执行分组本期随机时间",
         "tags": [
           "模块分组"
         ]
