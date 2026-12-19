@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from enum import Enum
 import logging
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,11 +25,16 @@ from ..models import (
     Module,
     ModuleGroup,
     ModuleGroupMember,
+    ModuleGroupSchedule,
     PushBatch,
     PushPool,
     PushRecord,
 )
-from .schedules import SCHEDULE_CANCELLED, current_schedule
+from .schedules import (
+    SCHEDULE_CANCELLED,
+    SCHEDULE_MISFIRE_GRACE_SECONDS,
+    current_schedule,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +153,7 @@ async def _load_expected(db: AsyncSession) -> list[Module]:
 
 
 async def _load_expected_groups(
-    db: AsyncSession,
+    db: AsyncSession, day: date, cycle_id: str | None = None
 ) -> list[tuple[ModuleGroup, list[Module]]]:
     groups = list(
         (
@@ -161,7 +166,38 @@ async def _load_expected_groups(
         ).scalars()
     )
     result: list[tuple[ModuleGroup, list[Module]]] = []
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        seconds=SCHEDULE_MISFIRE_GRACE_SECONDS
+    )
     for group in groups:
+        plan = (
+            await db.execute(
+                select(
+                    ModuleGroupSchedule.status,
+                    ModuleGroupSchedule.scheduled_at,
+                ).where(
+                    ModuleGroupSchedule.group_id == group.id,
+                    ModuleGroupSchedule.period_start == day,
+                )
+            )
+        ).one_or_none()
+        if plan is None:
+            continue
+        plan_status, plan_at = plan
+        if plan_status == "pending":
+            if plan_at < cutoff:
+                continue
+        elif plan_status == "executed" and cycle_id is not None:
+            has_result = await db.scalar(
+                select(PushPool.id).where(
+                    PushPool.cycle_id == cycle_id,
+                    PushPool.group_id == group.id,
+                )
+            )
+            if has_result is None:
+                continue
+        else:
+            continue
         module_ids = list(
             (
                 await db.execute(
@@ -176,9 +212,7 @@ async def _load_expected_groups(
         members = list(
             (
                 await db.execute(
-                    select(Module).where(
-                        Module.id.in_(module_ids), Module.enabled.is_(True)
-                    )
+                    select(Module).where(Module.id.in_(module_ids))
                 )
             ).scalars()
         )
@@ -319,7 +353,7 @@ async def ensure_batch(cycle_id: str | None = None) -> PushBatch | None:
     async with _lock(cycle_id):
         async with SessionLocal() as db:
             modules = await _load_expected(db)
-            groups = await _load_expected_groups(db)
+            groups = await _load_expected_groups(db, day, cycle_id)
             expected_count = len(modules) + len(groups)
             if not expected_count:
                 return None
@@ -335,7 +369,7 @@ async def ensure_batch(cycle_id: str | None = None) -> PushBatch | None:
                 )
                 db.add(batch)
                 await db.flush()
-            elif batch.status != BATCH_PENDING:
+            elif batch.status not in {BATCH_PENDING, BATCH_FAILED}:
                 return batch
             await _sync_pool_rows(db, modules, groups, cycle_id, day)
             batch.expected_count = expected_count
@@ -462,8 +496,54 @@ async def apply_or_probe(
     return ApplyOrProbeResult(True)
 
 
+async def _group_deadline_value(
+    db, group, members, cycle_id: str, day: date,
+    parse_hhmm, time, timedelta,
+) -> datetime | None:
+    from ..models import ModuleGroupSchedule
+    from .push import load_unified_settings
+    from .push_plan import configured_timeout_at
+
+    schedule = (
+        await db.execute(
+            select(
+                ModuleGroupSchedule.scheduled_at,
+                ModuleGroupSchedule.status,
+            ).where(
+                ModuleGroupSchedule.group_id == group.id,
+                ModuleGroupSchedule.period_start == day,
+            )
+        )
+    ).one_or_none()
+    if schedule is None or schedule[1] != "pending":
+        return None
+    schedule_at = schedule[0]
+    if schedule_at < datetime.now(timezone.utc) - timedelta(
+        seconds=SCHEDULE_MISFIRE_GRACE_SECONDS
+    ):
+        return None
+    base = schedule_at.astimezone(timezone.utc)
+    total_seconds = 0
+    has_untimed = False
+    for item in members:
+        value = item.execution_timeout_seconds
+        seconds = 300 if value is None else int(value)
+        if seconds == 0:
+            has_untimed = True
+        else:
+            total_seconds += seconds
+    deadline = base + timedelta(seconds=total_seconds)
+    if has_untimed:
+        fallback = configured_timeout_at(
+            cycle_id, await load_unified_settings(db)
+        )
+        if fallback is not None:
+            deadline = max(deadline, fallback)
+    return deadline
+
+
 async def _group_deadlines(
-    db, day: date, parse_hhmm, time, timedelta
+    db, cycle_id: str, day: date, parse_hhmm, time, timedelta
 ) -> tuple[set[int], list[datetime]]:
     from ..models import GROUP_TYPE_EXECUTION, ModuleGroup, ModuleGroupMember
 
@@ -504,28 +584,17 @@ async def _group_deadlines(
         members = list(
             (
                 await db.execute(
-                    select(Module).where(
-                        Module.id.in_(ids),
-                        Module.enabled.is_(True),
-                    )
+                    select(Module).where(Module.id.in_(ids))
                 )
             ).scalars()
         )
         if not members:
             continue
-        try:
-            hour, minute = parse_hhmm(group.end_time or group.start_time or "08:00")
-        except ScheduleError:
-            continue
-        base = datetime.combine(
-            day, time(hour, minute), tzinfo=settings.timezone_info
-        ).astimezone(timezone.utc)
-        seconds = max(
-            300 if item.execution_timeout_seconds is None
-            else max(300, int(item.execution_timeout_seconds))
-            for item in members
+        deadline = await _group_deadline_value(
+            db, group, members, cycle_id, day, parse_hhmm, time, timedelta
         )
-        deadlines.append(base + timedelta(seconds=seconds))
+        if deadline is not None:
+            deadlines.append(deadline)
     return member_ids, deadlines
 
 
@@ -542,7 +611,7 @@ async def get_scheduled_deadlines(cycle_id: str) -> list[datetime]:
 
         fallback: datetime | None = None
         group_member_ids, group_deadlines = await _group_deadlines(
-            db, day, parse_hhmm, time, timedelta
+            db, cycle_id, day, parse_hhmm, time, timedelta
         )
         modules = list(
             (

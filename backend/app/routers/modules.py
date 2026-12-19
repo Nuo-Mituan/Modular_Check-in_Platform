@@ -76,7 +76,7 @@ from ..schemas import (
     UploadResponse,
 )
 from ..security import verify_password
-from ..services import execution
+from ..services import execution, module_groups as groups
 from ..services.auth_guard import lock_for_user, sensitive_limiter
 from ..services.ownership import owner_user_id
 from ..services.chrome_sync import ChromeSyncCorruptError, ChromeSyncError, ChromeSyncValidationError, chrome_sync_lock, get_module_sync, module_supports_chrome, set_module_sync
@@ -106,6 +106,10 @@ from ..services.schedules import (
 )
 from ..services.auth_sessions import invalidate_all_sessions
 from ..services.scheduler import scheduler_service
+from ..services.push_pool import (
+    detach_group_placeholders_for_module,
+    reconcile_unified_after_module_delete,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1211,11 +1215,7 @@ async def delete_module(
     delete_files: bool = Query(default=True, description="同时删除模块目录"),
     db: AsyncSession = Depends(get_db),
 ) -> MessageResponse:
-    """Hard-delete a module, its physical directory and dependent rows.
-
-    The directory is first renamed to a hidden trash path so a DB failure can
-    restore it. Soft deletion is intentionally reserved for sync_modules().
-    """
+    """Hard-delete a module, its physical directory and dependent rows."""
     if module_id.isdigit():
         module = await db.get(Module, int(module_id))
     else:
@@ -1225,6 +1225,22 @@ async def delete_module(
     if execution.is_module_running(module.id):
         raise HTTPException(status_code=409, detail="模块正在执行，请等待结束后再删除")
 
+    group_id = await groups.execution_group_for_module(db, module.id)
+    if group_id is None:
+        return await _delete_module_impl(module, delete_files=delete_files, db=db)
+    try:
+        async with groups.group_operation_guard(group_id):
+            return await _delete_module_impl(
+                module, delete_files=delete_files, db=db
+            )
+    except groups.GroupExecutionBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+async def _delete_module_impl(
+    module: Module, *, delete_files: bool, db: AsyncSession
+) -> MessageResponse:
+    """Delete a module after the caller has acquired any needed group guard."""
     scheduler_service.unschedule_module(module.id)
     key = module.key
     name = module.name
@@ -1246,6 +1262,8 @@ async def delete_module(
                 raise HTTPException(status_code=500, detail="无法移动模块目录，删除已取消") from exc
 
     try:
+        await groups.reset_execution_stats_for_module(db, module.id)
+        await detach_group_placeholders_for_module(db, module.id)
         await db.execute(delete(ExecutionLog).where(ExecutionLog.module_id == module.id))
         await db.execute(delete(ModuleSchedule).where(ModuleSchedule.module_id == module.id))
         await db.execute(delete(PushPool).where(PushPool.module_id == module.id))
@@ -1279,6 +1297,7 @@ async def delete_module(
 
     remaining = await _load_modules(db)
     await scheduler_service.reconcile(remaining)
+    await reconcile_unified_after_module_delete()
     message = f"模块「{name}」已彻底删除"
     if cleanup_failed:
         message += "；数据库记录已删除，但临时目录需手动清理，请查看服务日志"

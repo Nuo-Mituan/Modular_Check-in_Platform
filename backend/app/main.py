@@ -100,6 +100,7 @@ async def lifespan(app: FastAPI):
     await mark_stale_running_schedules()
 
     scheduler_service.start()
+    await scheduler_service.reconcile_groups()
     try:
         sync_result = await initialize_modules()
         await ensure_batch()
@@ -123,7 +124,6 @@ async def lifespan(app: FastAPI):
 
     all_modules = await load_all_modules()
     scheduled_count = await scheduler_service.reconcile(all_modules)
-    await scheduler_service.reconcile_groups()
     logger.info(
         "%s v%s 启动完成 | 模块 %s | 已排程 %s | 时区 %s",
         settings.app_name,

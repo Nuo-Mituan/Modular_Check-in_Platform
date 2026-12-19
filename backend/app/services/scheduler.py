@@ -619,6 +619,11 @@ class SchedulerService:
 
     async def refresh_group(self, group_id: int) -> bool:
         """Register the next one-shot execution-group job."""
+        from .module_groups import is_group_executing
+
+        if is_group_executing(group_id):
+            logger.info("执行分组 %s 正在运行，跳过本轮调度刷新", group_id)
+            return False
         self.unschedule_group(group_id)
         async with SessionLocal() as db:
             group = await db.get(ModuleGroup, group_id)

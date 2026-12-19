@@ -38,6 +38,24 @@ async def _add(*modules: Module) -> list[int]:
         return [module.id for module in modules]
 
 
+async def _add_pending_schedule(group_id: int) -> None:
+    from datetime import date, datetime, timedelta, timezone
+
+    from app.services.push_plan import cycle_id_for
+
+    day = date.fromisoformat(cycle_id_for())
+    async with SessionLocal() as db:
+        db.add(
+            ModuleGroupSchedule(
+                group_id=group_id,
+                period_start=day,
+                scheduled_at=datetime.now(timezone.utc) + timedelta(minutes=30),
+                status="pending",
+            )
+        )
+        await db.commit()
+
+
 @pytest.fixture(autouse=True)
 async def _cleanup_groups_after_test():
     yield
@@ -250,6 +268,7 @@ async def test_group_unified_batch_uses_one_group_row(monkeypatch) -> None:
         group_id = group.id
         await groups.add_module(db, group_id, a_id)
         await groups.add_module(db, group_id, b_id)
+    await _add_pending_schedule(group_id)
     async with SessionLocal() as db:
         batch = await ensure_batch(cycle_id_for())
         assert batch is not None
@@ -324,6 +343,9 @@ async def test_group_schedule_is_persisted_and_manual_run_does_not_skip() -> Non
                 )
             )
             assert schedule is not None and schedule.status == "pending"
+        assert scheduler_service.scheduler.get_job(
+            f"group:{group_id}:exec"
+        ) is not None
     finally:
         scheduler_service.unschedule_group(group_id)
         scheduler_service.shutdown()
@@ -346,6 +368,7 @@ async def test_removed_group_member_placeholder_does_not_break_batch() -> None:
         group_id = group.id
         await groups.add_module(db, group_id, a_id)
         await groups.add_module(db, group_id, b_id)
+    await _add_pending_schedule(group_id)
     cycle = cycle_id_for()
     await ensure_batch(cycle)
     async with SessionLocal() as db:
@@ -383,6 +406,7 @@ async def test_delete_group_cleans_unified_pool_rows() -> None:
         )
         group_id = group.id
         await groups.add_module(db, group_id, module_id)
+    await _add_pending_schedule(group_id)
     cycle = cycle_id_for()
     await ensure_batch(cycle)
     async with SessionLocal() as db:
@@ -510,3 +534,765 @@ async def test_delete_and_regenerate_reject_while_group_lock_held() -> None:
     finally:
         lock.release()
         groups._group_locks.pop(group_id, None)
+
+
+@pytest.mark.asyncio
+async def test_scheduled_run_marks_only_captured_schedule(monkeypatch) -> None:
+    from datetime import date, datetime, timedelta, timezone
+
+    await init_db()
+    module = _module("Capture Schedule")
+    (module_id,) = await _add(module)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"Capture-{uuid.uuid4().hex[:6]}", type="execution"
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, module_id)
+        original = ModuleGroupSchedule(
+            group_id=group_id,
+            period_start=date(2099, 1, 1),
+            scheduled_at=datetime(2099, 1, 1, 8, tzinfo=timezone.utc),
+            status="pending",
+        )
+        db.add(original)
+        await db.commit()
+
+    async def fake_run(module_id: int, **kwargs) -> int:
+        async with SessionLocal() as db:
+            db.add(
+                ModuleGroupSchedule(
+                    group_id=group_id,
+                    period_start=date(2099, 1, 2),
+                    scheduled_at=datetime(2099, 1, 2, 8, tzinfo=timezone.utc),
+                    status="pending",
+                )
+            )
+            log = ExecutionLog(
+                module_id=module_id,
+                module_key=f"capture-{module_id}",
+                module_name="fake",
+                trigger="schedule",
+                status="success",
+            )
+            db.add(log)
+            await db.commit()
+            await db.refresh(log)
+            return log.id
+
+    monkeypatch.setattr(execution, "run_scheduled", fake_run)
+    await groups.execute_execution_group(group_id, scheduled=True)
+    async with SessionLocal() as db:
+        rows = list(
+            (
+                await db.execute(
+                    select(ModuleGroupSchedule)
+                    .where(ModuleGroupSchedule.group_id == group_id)
+                    .order_by(ModuleGroupSchedule.period_start)
+                )
+            ).scalars()
+        )
+        assert [row.status for row in rows] == ["executed", "pending"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_group_skips_while_execution_is_active() -> None:
+    from app.services.scheduler import scheduler_service
+
+    await init_db()
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"Executing-{uuid.uuid4().hex[:6]}", type="execution"
+        )
+        group_id = group.id
+    scheduler_service.start()
+    try:
+        groups._executing_groups.add(group_id)
+        assert await scheduler_service.refresh_group(group_id) is False
+        assert scheduler_service.scheduler.get_job(f"group:{group_id}:exec") is None
+    finally:
+        groups._executing_groups.discard(group_id)
+        scheduler_service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_group_deadline_sums_sequential_module_timeouts() -> None:
+    from datetime import date, datetime, time, timedelta, timezone
+
+    from app.config import settings
+    from app.scheduling import parse_hhmm
+    from app.services.push_state import _group_deadlines
+
+    await init_db()
+    first, second = _module("Deadline A"), _module("Deadline B")
+    first.execution_timeout_seconds = 300
+    second.execution_timeout_seconds = 600
+    first_id, second_id = await _add(first, second)
+    day = date(2099, 1, 1)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db,
+            name=f"Deadline-{uuid.uuid4().hex[:6]}",
+            type="execution",
+            start_time="08:00",
+            end_time="08:00",
+            repeat_cycle="daily",
+            push_unified=True,
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, first_id)
+        await groups.add_module(db, group_id, second_id)
+        base = datetime(2099, 1, 1, 8, tzinfo=settings.timezone_info)
+        db.add(
+            ModuleGroupSchedule(
+                group_id=group_id,
+                period_start=day,
+                scheduled_at=base,
+                status="pending",
+            )
+        )
+        await db.commit()
+        _, deadlines = await _group_deadlines(
+            db, day.isoformat(), day, parse_hhmm, time, timedelta
+        )
+        assert base.astimezone(timezone.utc) + timedelta(seconds=900) in deadlines
+
+
+@pytest.mark.asyncio
+async def test_late_group_result_uses_supplement_path(monkeypatch) -> None:
+    from app.models import PushBatch
+    from app.services import push_pool
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    module = _module("Late Group")
+    (module_id,) = await _add(module)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"Late-{uuid.uuid4().hex[:6]}", type="execution",
+            push_unified=True,
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, module_id)
+    await _add_pending_schedule(group_id)
+    cycle = cycle_id_for()
+    await push_pool.ensure_batch(cycle)
+    async with SessionLocal() as db:
+        batch = await db.scalar(
+            select(PushBatch).where(PushBatch.cycle_id == cycle)
+        )
+        assert batch is not None
+        batch.status = "sent"
+        await db.commit()
+    captured: list[tuple] = []
+
+    async def fake_supplement(*args):
+        captured.append(args)
+        return True
+
+    monkeypatch.setattr(push_pool, "_send_group_supplement", fake_supplement)
+    await push_pool.record_group_unified_result(
+        group_id,
+        status="failed",
+        message="迟到组结果",
+        details="details",
+    )
+    assert captured and captured[0][3] == "failed"
+    assert captured[0][4] == "迟到组结果"
+
+
+@pytest.mark.asyncio
+async def test_membership_change_resets_old_execution_stats() -> None:
+    await init_db()
+    a, b = _module("Stat A"), _module("Stat B")
+    a_id, b_id = await _add(a, b)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"Stats-{uuid.uuid4().hex[:6]}", type="execution"
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, a_id)
+        group = await groups.get_group(db, group_id)
+        group.last_success_count = 1
+        group.last_failed_count = 0
+        group.last_run_at = group.created_at
+        await db.commit()
+    async with SessionLocal() as db:
+        await groups.add_module(db, group_id, b_id)
+        group = await groups.get_group(db, group_id)
+        assert group.last_success_count == 0
+        assert group.last_failed_count == 0
+        assert group.last_run_at is None
+    async with SessionLocal() as db:
+        group = await groups.get_group(db, group_id)
+        group.last_success_count = 1
+        await db.commit()
+    async with SessionLocal() as db:
+        await groups.remove_module(db, group_id, b_id)
+        group = await groups.get_group(db, group_id)
+        assert group.last_success_count == 0
+
+
+@pytest.mark.asyncio
+async def test_disable_group_unified_push_cleans_current_pool(monkeypatch) -> None:
+    from app.models import PushBatch, PushPool
+    from app.services import push_pool
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    module = _module("Toggle Push")
+    (module_id,) = await _add(module)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"Toggle-{uuid.uuid4().hex[:6]}", type="execution",
+            push_unified=True,
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, module_id)
+    await _add_pending_schedule(group_id)
+    cycle = cycle_id_for()
+    await push_pool.ensure_batch(cycle)
+    async with SessionLocal() as db:
+        row = await db.scalar(select(PushPool).where(PushPool.group_id == group_id))
+        assert row is not None
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None
+        before = batch.expected_count
+    async with SessionLocal() as db:
+        await groups.update_group(db, group_id, push_unified=False)
+    async def no_plan() -> None:
+        return None
+
+    monkeypatch.setattr(push_pool, "refresh_unified_plan", no_plan)
+    await push_pool.reconcile_group_after_update(group_id)
+    async with SessionLocal() as db:
+        assert await db.scalar(select(PushPool).where(PushPool.group_id == group_id)) is None
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        if batch is not None:
+            assert batch.expected_count == before - 1
+
+
+@pytest.mark.asyncio
+async def test_group_without_pending_schedule_not_in_batch() -> None:
+    from app.models import PushPool
+    from app.services.push_pool import ensure_batch
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    module = _module("No Schedule")
+    (module_id,) = await _add(module)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"NoPlan-{uuid.uuid4().hex[:6]}", type="execution",
+            push_unified=True,
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, module_id)
+    cycle = cycle_id_for()
+    await ensure_batch(cycle)
+    async with SessionLocal() as db:
+        assert await db.scalar(
+            select(PushPool).where(PushPool.group_id == group_id)
+        ) is None
+
+
+@pytest.mark.asyncio
+async def test_scheduled_group_unified_push_keeps_pending_schedule_until_recorded(monkeypatch) -> None:
+    from app.models import PushPool
+    from app.services import push_pool
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    module = _module("Unified Scheduled")
+    (module_id,) = await _add(module)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"UniSched-{uuid.uuid4().hex[:6]}", type="execution",
+            push_unified=True,
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, module_id)
+    await _add_pending_schedule(group_id)
+    cycle = cycle_id_for()
+    await push_pool.ensure_batch(cycle)
+
+    async def fake_run(module_id: int, **kwargs) -> int:
+        async with SessionLocal() as db:
+            log = ExecutionLog(
+                module_id=module_id,
+                module_key=f"unisched-{module_id}",
+                module_name="fake",
+                trigger="schedule",
+                status="success",
+            )
+            db.add(log)
+            await db.commit()
+            await db.refresh(log)
+            return log.id
+
+    async def no_flush(_cycle_id: str) -> None:
+        return None
+
+    monkeypatch.setattr(execution, "run_scheduled", fake_run)
+    monkeypatch.setattr(push_pool, "_flush_early_if_complete", no_flush)
+    await groups.execute_execution_group(group_id, scheduled=True, notify=True)
+    async with SessionLocal() as db:
+        row = await db.scalar(select(PushPool).where(PushPool.group_id == group_id))
+        assert row is not None and row.status == "success"
+        schedule = await db.scalar(
+            select(ModuleGroupSchedule).where(
+                ModuleGroupSchedule.group_id == group_id
+            )
+        )
+        assert schedule is not None and schedule.status == "executed"
+
+
+@pytest.mark.asyncio
+async def test_stale_pending_group_schedule_not_in_batch() -> None:
+    from datetime import date, datetime, timedelta, timezone
+
+    from app.models import PushPool
+    from app.services.push_pool import ensure_batch
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    module = _module("Stale Schedule")
+    (module_id,) = await _add(module)
+    cycle = cycle_id_for()
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"Stale-{uuid.uuid4().hex[:6]}", type="execution",
+            push_unified=True,
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, module_id)
+        db.add(
+            ModuleGroupSchedule(
+                group_id=group_id,
+                period_start=date.fromisoformat(cycle),
+                scheduled_at=datetime.now(timezone.utc) - timedelta(hours=2),
+                status="pending",
+            )
+        )
+        await db.commit()
+    await ensure_batch(cycle)
+    async with SessionLocal() as db:
+        assert await db.scalar(
+            select(PushPool).where(PushPool.group_id == group_id)
+        ) is None
+
+
+@pytest.mark.asyncio
+async def test_all_disabled_group_still_has_unified_expected_row() -> None:
+    from app.models import PushPool
+    from app.services import push_pool
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    module = _module("Disabled Group")
+    module.enabled = False
+    (module_id,) = await _add(module)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"AllDisabled-{uuid.uuid4().hex[:6]}", type="execution",
+            push_unified=True,
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, module_id)
+    await _add_pending_schedule(group_id)
+    cycle = cycle_id_for()
+    await push_pool.ensure_batch(cycle)
+    async with SessionLocal() as db:
+        row = await db.scalar(select(PushPool).where(PushPool.group_id == group_id))
+        assert row is not None
+    await push_pool.record_group_unified_result(
+        group_id,
+        status="failed",
+        message="Disabled Group执行失败，成功率0%",
+        details="failed",
+    )
+    async with SessionLocal() as db:
+        row = await db.scalar(select(PushPool).where(PushPool.group_id == group_id))
+        assert row is not None and row.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_empty_group_scheduled_run_is_skipped() -> None:
+    from app.models import PushPool
+    from app.services.push_pool import ensure_batch
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db,
+            name=f"Empty-{uuid.uuid4().hex[:6]}",
+            type="execution",
+            push_unified=True,
+        )
+        group_id = group.id
+    await _add_pending_schedule(group_id)
+    async with SessionLocal() as db:
+        original = await db.scalar(
+            select(ModuleGroupSchedule).where(
+                ModuleGroupSchedule.group_id == group_id,
+                ModuleGroupSchedule.status == "pending",
+            )
+        )
+        assert original is not None
+        schedule_id = original.id
+
+    result = await groups.execute_execution_group(
+        group_id, scheduled=True, notify=True
+    )
+    assert result == {"success": 0, "failed": 0}
+
+    async with SessionLocal() as db:
+        group = await groups.get_group(db, group_id)
+        assert group.last_run_at is None
+        assert group.last_scheduled_run_at is None
+        schedule = await db.get(ModuleGroupSchedule, schedule_id)
+        assert schedule is not None and schedule.status == "missed"
+        assert await db.scalar(
+            select(ModuleGroupSchedule.id).where(
+                ModuleGroupSchedule.group_id == group_id,
+                ModuleGroupSchedule.status == "executed",
+            )
+        ) is None
+        assert await db.scalar(
+            select(PushPool).where(PushPool.group_id == group_id)
+        ) is None
+    assert await ensure_batch(cycle_id_for()) is None
+
+
+@pytest.mark.asyncio
+async def test_delete_unified_module_reconciles_expected_count() -> None:
+    from app.models import PushBatch, PushPool
+    from app.routers.modules import delete_module
+    from app.services.push_pool import ensure_batch
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    kept, removed = _module("Kept Unified", unified=True), _module("Removed Unified", unified=True)
+    kept_id, removed_id = await _add(kept, removed)
+    cycle = cycle_id_for()
+    batch = await ensure_batch(cycle)
+    assert batch is not None and batch.expected_count == 2
+    async with SessionLocal() as db:
+        await delete_module(str(removed_id), delete_files=False, db=db)
+    async with SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None and batch.expected_count == 1
+        assert await db.scalar(
+            select(PushPool.id).where(PushPool.cycle_id == cycle)
+        ) is not None
+        assert await db.scalar(
+            select(PushPool.id).where(PushPool.module_id == removed_id)
+        ) is None
+        assert await db.get(Module, kept_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_delete_group_placeholder_rehomes_group_pool_row() -> None:
+    from app.models import PushBatch, PushPool
+    from app.routers.modules import delete_module
+    from app.services.push_pool import ensure_batch
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    first, second = _module("Placeholder First"), _module("Placeholder Second")
+    first_id, second_id = await _add(first, second)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"Placeholder-{uuid.uuid4().hex[:6]}",
+            type="execution", push_unified=True,
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, first_id)
+        await groups.add_module(db, group_id, second_id)
+    await _add_pending_schedule(group_id)
+    cycle = cycle_id_for()
+    batch = await ensure_batch(cycle)
+    assert batch is not None
+    before = batch.expected_count
+    async with SessionLocal() as db:
+        await delete_module(str(first_id), delete_files=False, db=db)
+    async with SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None and batch.expected_count == before
+        row = await db.scalar(select(PushPool).where(PushPool.group_id == group_id))
+        assert row is not None and row.module_id == second_id
+        assert await db.scalar(
+            select(ModuleGroupMember.id).where(
+                ModuleGroupMember.group_id == group_id,
+                ModuleGroupMember.module_id == first_id,
+            )
+        ) is None
+
+
+@pytest.mark.asyncio
+async def test_delete_last_group_module_cancels_empty_pending_batch() -> None:
+    from app.models import PushBatch, PushPool
+    from app.routers.modules import delete_module
+    from app.services.push_pool import ensure_batch
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    module = _module("Only Group Member")
+    (module_id,) = await _add(module)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"LastMember-{uuid.uuid4().hex[:6]}",
+            type="execution", push_unified=True,
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, module_id)
+    await _add_pending_schedule(group_id)
+    cycle = cycle_id_for()
+    batch = await ensure_batch(cycle)
+    assert batch is not None and batch.expected_count == 1
+    async with SessionLocal() as db:
+        await delete_module(str(module_id), delete_files=False, db=db)
+    async with SessionLocal() as db:
+        assert await db.scalar(
+            select(PushBatch).where(PushBatch.cycle_id == cycle)
+        ) is None
+        assert await db.scalar(
+            select(PushPool).where(PushPool.cycle_id == cycle)
+        ) is None
+
+
+@pytest.mark.asyncio
+async def test_delete_unified_module_resyncs_failed_batch() -> None:
+    from app.models import PushBatch, PushPool
+    from app.routers.modules import delete_module
+    from app.services.push_pool import ensure_batch
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    kept, removed = _module("Failed Kept", unified=True), _module("Failed Removed", unified=True)
+    kept_id, removed_id = await _add(kept, removed)
+    cycle = cycle_id_for()
+    await ensure_batch(cycle)
+    async with SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None
+        batch.status = "failed"
+        await db.commit()
+    async with SessionLocal() as db:
+        await delete_module(str(removed_id), delete_files=False, db=db)
+    async with SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None
+        assert batch.status == "failed"
+        assert batch.expected_count == 1
+        assert await db.scalar(
+            select(PushPool).where(PushPool.cycle_id == cycle)
+        ) is not None
+        assert await db.scalar(
+            select(PushPool).where(PushPool.module_id == removed_id)
+        ) is None
+
+
+@pytest.mark.asyncio
+async def test_delete_last_unified_module_terminalizes_failed_batch() -> None:
+    from app.models import PushBatch, PushPool
+    from app.routers.modules import delete_module
+    from app.services.push_pool import ensure_batch
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    module = _module("Failed Only", unified=True)
+    (module_id,) = await _add(module)
+    cycle = cycle_id_for()
+    await ensure_batch(cycle)
+    async with SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None
+        batch.status = "failed"
+        await db.commit()
+    async with SessionLocal() as db:
+        await delete_module(str(module_id), delete_files=False, db=db)
+    async with SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None
+        assert batch.status == "noop"
+        assert batch.expected_count == 0
+        assert await db.scalar(
+            select(PushPool).where(PushPool.cycle_id == cycle)
+        ) is None
+
+
+@pytest.mark.asyncio
+async def test_delete_executed_group_placeholder_preserves_result_row() -> None:
+    from app.models import PushBatch, PushPool
+    from app.routers.modules import delete_module
+    from app.services import push_pool
+    from app.services.push_pool import ensure_batch
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    first, second = _module("Executed First"), _module("Executed Second")
+    other = _module("Executed Other", unified=True)
+    first_id, second_id, other_id = await _add(first, second, other)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"ExecutedPreserve-{uuid.uuid4().hex[:6]}",
+            type="execution", push_unified=True,
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, first_id)
+        await groups.add_module(db, group_id, second_id)
+    await _add_pending_schedule(group_id)
+    cycle = cycle_id_for()
+    batch = await ensure_batch(cycle)
+    assert batch is not None and batch.expected_count == 2
+    await push_pool.record_group_unified_result(
+        group_id,
+        status="success",
+        message="Executed Group执行成功",
+        details="ok",
+    )
+    async with SessionLocal() as db:
+        schedule = await db.scalar(
+            select(ModuleGroupSchedule).where(
+                ModuleGroupSchedule.group_id == group_id,
+                ModuleGroupSchedule.status == "pending",
+            )
+        )
+        assert schedule is not None
+        schedule.status = "executed"
+        await db.commit()
+    async with SessionLocal() as db:
+        await delete_module(str(first_id), delete_files=False, db=db)
+    async with SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None and batch.expected_count == 2
+        row = await db.scalar(select(PushPool).where(PushPool.group_id == group_id))
+        assert row is not None
+        assert row.status == "success"
+        assert row.module_id == second_id
+        assert await db.scalar(
+            select(PushPool.id).where(
+                PushPool.cycle_id == cycle,
+                PushPool.module_id == other_id,
+            )
+        ) is not None
+
+
+@pytest.mark.asyncio
+async def test_delete_last_executed_group_member_records_dropped_result() -> None:
+    from app.models import PushBatch, PushOutbox, PushPool
+    from app.routers.modules import delete_module
+    from app.services import push_pool
+    from app.services.push_pool import ensure_batch
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    only = _module("Executed Last")
+    other = _module("Executed Last Other", unified=True)
+    only_id, other_id = await _add(only, other)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"ExecutedLast-{uuid.uuid4().hex[:6]}",
+            type="execution", push_unified=True,
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, only_id)
+    await _add_pending_schedule(group_id)
+    cycle = cycle_id_for()
+    batch = await ensure_batch(cycle)
+    assert batch is not None and batch.expected_count == 2
+    await push_pool.record_group_unified_result(
+        group_id,
+        status="success",
+        message="Executed Last执行成功",
+        details="ok",
+    )
+    async with SessionLocal() as db:
+        schedule = await db.scalar(
+            select(ModuleGroupSchedule).where(
+                ModuleGroupSchedule.group_id == group_id,
+                ModuleGroupSchedule.status == "pending",
+            )
+        )
+        assert schedule is not None
+        schedule.status = "executed"
+        await db.commit()
+    async with SessionLocal() as db:
+        await delete_module(str(only_id), delete_files=False, db=db)
+    async with SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None and batch.expected_count == 1
+        assert await db.scalar(
+            select(PushPool).where(PushPool.group_id == group_id)
+        ) is None
+        outbox = await db.scalar(
+            select(PushOutbox).where(PushOutbox.kind == "group_result_removed")
+        )
+        assert outbox is not None and cycle in outbox.message
+
+
+@pytest.mark.asyncio
+async def test_delete_module_rejected_while_group_is_running() -> None:
+    from fastapi import HTTPException
+    from app.routers.modules import delete_module
+
+    await init_db()
+    module = _module("Locked Group Delete")
+    (module_id,) = await _add(module)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"LockedDelete-{uuid.uuid4().hex[:6]}",
+            type="execution",
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, module_id)
+    lock = groups._group_lock(group_id)
+    await lock.acquire()
+    try:
+        async with SessionLocal() as db:
+            with pytest.raises(HTTPException) as exc:
+                await delete_module(
+                    str(module_id), delete_files=False, db=db
+                )
+            assert exc.value.status_code == 409
+    finally:
+        lock.release()
+        groups._group_locks.pop(group_id, None)
+    async with SessionLocal() as db:
+        assert await db.get(Module, module_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_delete_group_module_resets_execution_stats() -> None:
+    from datetime import datetime, timezone
+    from app.routers.modules import delete_module
+
+    await init_db()
+    module = _module("Stats Group Delete")
+    (module_id,) = await _add(module)
+    now = datetime.now(timezone.utc)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"StatsDelete-{uuid.uuid4().hex[:6]}",
+            type="execution",
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, module_id)
+        group = await groups.get_group(db, group_id)
+        group.last_run_at = now
+        group.last_scheduled_run_at = now
+        group.last_success_count = 1
+        group.last_failed_count = 0
+        group.icon_module_id = module_id
+        await db.commit()
+    async with SessionLocal() as db:
+        await delete_module(str(module_id), delete_files=False, db=db)
+    async with SessionLocal() as db:
+        group = await groups.get_group(db, group_id)
+        assert group.last_run_at is None
+        assert group.last_scheduled_run_at is None
+        assert group.last_success_count == 0
+        assert group.last_failed_count == 0
+        assert group.icon_module_id is None

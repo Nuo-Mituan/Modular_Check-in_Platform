@@ -18,6 +18,7 @@ from ..schemas import (
     ModuleGroupUpdate,
 )
 from ..services import module_groups as groups
+from ..services.push_pool import reconcile_group_after_update
 from ..services.ownership import owner_user_id
 from ..services.scheduler import scheduler_service
 from ..scheduling import ScheduleError
@@ -99,21 +100,28 @@ async def update_group(
     db: AsyncSession = Depends(get_db),
 ) -> ModuleGroupDetail:
     try:
-        await groups.update_group(
-            db,
-            group_id,
-            name=payload.name,
-            description=payload.description,
-            icon_module_id=payload.icon_module_id,
-            clear_icon=payload.clear_icon,
-            execute_time=payload.execute_time,
-            start_time=payload.start_time,
-            end_time=payload.end_time,
-            repeat_cycle=payload.repeat_cycle,
-            repeat_sub_value=payload.repeat_sub_value,
-            push_unified=payload.push_unified,
-            push_independent=payload.push_independent,
-        )
+        async with groups.group_operation_guard(group_id):
+            await groups.update_group(
+                db,
+                group_id,
+                name=payload.name,
+                description=payload.description,
+                icon_module_id=payload.icon_module_id,
+                clear_icon=payload.clear_icon,
+                execute_time=payload.execute_time,
+                start_time=payload.start_time,
+                end_time=payload.end_time,
+                repeat_cycle=payload.repeat_cycle,
+                repeat_sub_value=payload.repeat_sub_value,
+                push_unified=payload.push_unified,
+                push_independent=payload.push_independent,
+            )
+            group = await groups.get_group(db, group_id)
+            if group.type == GROUP_TYPE_EXECUTION:
+                await scheduler_service.refresh_group(group_id)
+            await reconcile_group_after_update(group_id)
+    except groups.GroupExecutionBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise _error(exc) from exc
     return await _detail(db, group_id)
@@ -132,6 +140,7 @@ async def delete_group(group_id: int, db: AsyncSession = Depends(get_db)) -> dic
     if is_execution:
         for module_id in module_ids:
             await scheduler_service.refresh_module(module_id)
+    await reconcile_group_after_update(group_id)
     return {"ok": True}
 
 
@@ -142,12 +151,17 @@ async def add_group_module(
     db: AsyncSession = Depends(get_db),
 ) -> ModuleGroupDetail:
     try:
-        group = await groups.add_module(db, group_id, payload.module_id)
+        async with groups.group_operation_guard(group_id):
+            group = await groups.add_module(db, group_id, payload.module_id)
+            if group.type == GROUP_TYPE_EXECUTION:
+                scheduler_service.unschedule_module(payload.module_id)
+                await scheduler_service.refresh_group(group_id)
+    except groups.GroupExecutionBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise _error(exc) from exc
     if group.type == GROUP_TYPE_EXECUTION:
-        scheduler_service.unschedule_module(payload.module_id)
-        await scheduler_service.refresh_group(group_id)
+        await reconcile_group_after_update(group_id)
     return await _detail(db, group_id)
 
 
@@ -157,12 +171,18 @@ async def remove_group_module(
     module_id: int,
     db: AsyncSession = Depends(get_db),
 ) -> ModuleGroupDetail:
-    group = await groups.get_group(db, group_id)
-    is_execution = group.type == GROUP_TYPE_EXECUTION
-    await groups.remove_module(db, group_id, module_id)
+    try:
+        async with groups.group_operation_guard(group_id):
+            group = await groups.get_group(db, group_id)
+            is_execution = group.type == GROUP_TYPE_EXECUTION
+            await groups.remove_module(db, group_id, module_id)
+            if is_execution:
+                await scheduler_service.refresh_module(module_id)
+                await scheduler_service.refresh_group(group_id)
+    except groups.GroupExecutionBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if is_execution:
-        await scheduler_service.refresh_module(module_id)
-        await scheduler_service.refresh_group(group_id)
+        await reconcile_group_after_update(group_id)
     return await _detail(db, group_id)
 
 
@@ -173,7 +193,10 @@ async def reorder_group_modules(
     db: AsyncSession = Depends(get_db),
 ) -> ModuleGroupDetail:
     try:
-        await groups.reorder_modules(db, group_id, payload.module_ids)
+        async with groups.group_operation_guard(group_id):
+            await groups.reorder_modules(db, group_id, payload.module_ids)
+    except groups.GroupExecutionBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise _error(exc) from exc
     return await _detail(db, group_id)
@@ -188,10 +211,9 @@ async def regenerate_group_schedule(
 ) -> dict[str, object]:
     await groups.get_group(db, group_id)
     try:
-        schedule = await groups.regenerate_group_schedule(group_id)
+        schedule = await groups.regenerate_and_refresh_group_schedule(group_id)
     except ScheduleError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await scheduler_service.refresh_group(group_id)
     return {
         "message": "本期执行时间已重新生成",
         "scheduled_at": schedule.scheduled_at,
