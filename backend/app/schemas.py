@@ -144,6 +144,7 @@ class ModuleGroupOut(BaseModel):
     success_count: int = 0
     failed_count: int = 0
     last_run_at: datetime | None = None
+    last_scheduled_run_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 

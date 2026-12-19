@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from app.database import SessionLocal, init_db
-from app.models import ExecutionLog, Module, ModuleGroup, ModuleGroupMember
+from app.models import ExecutionLog, Module, ModuleGroup, ModuleGroupMember, ModuleGroupSchedule
 from app.services import execution, module_groups as groups
 
 
@@ -43,12 +43,15 @@ async def _cleanup_groups_after_test():
     yield
     from sqlalchemy import delete
 
-    from app.models import PushPool
+    from app.models import Module, PushBatch, PushPool
 
     async with SessionLocal() as db:
-        await db.execute(delete(PushPool).where(PushPool.group_id.is_not(None)))
+        await db.execute(delete(PushPool))
+        await db.execute(delete(PushBatch))
+        await db.execute(delete(ModuleGroupSchedule))
         await db.execute(delete(ModuleGroupMember))
         await db.execute(delete(ModuleGroup))
+        await db.execute(delete(Module).where(Module.key.like("group-%")))
         await db.commit()
 
 
@@ -286,3 +289,130 @@ async def test_group_unified_batch_uses_one_group_row(monkeypatch) -> None:
             )
         )
         assert pool is not None and pool.status == "success"
+
+
+@pytest.mark.asyncio
+async def test_group_schedule_is_persisted_and_manual_run_does_not_skip() -> None:
+    from app.services.scheduler import scheduler_service
+
+    await init_db()
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db,
+            name=f"Persist-{uuid.uuid4().hex[:6]}",
+            type="execution",
+            start_time="23:00",
+            end_time="23:59",
+        )
+        group_id = group.id
+    scheduler_service.start()
+    try:
+        assert await scheduler_service.refresh_group(group_id) is True
+        job = scheduler_service.scheduler.get_job(f"group:{group_id}:exec")
+        assert job is not None
+        first_run = job.trigger.run_date
+        assert await scheduler_service.refresh_group(group_id) is True
+        job = scheduler_service.scheduler.get_job(f"group:{group_id}:exec")
+        assert job is not None and job.trigger.run_date == first_run
+        await groups.execute_execution_group(group_id, notify=False, scheduled=False)
+        async with SessionLocal() as db:
+            group = await groups.get_group(db, group_id)
+            assert group.last_scheduled_run_at is None
+            schedule = await db.scalar(
+                select(ModuleGroupSchedule).where(
+                    ModuleGroupSchedule.group_id == group_id
+                )
+            )
+            assert schedule is not None and schedule.status == "pending"
+    finally:
+        scheduler_service.unschedule_group(group_id)
+        scheduler_service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_removed_group_member_placeholder_does_not_break_batch() -> None:
+    from app.models import PushBatch, PushPool
+    from app.services.push_pool import ensure_batch
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    a, b = _module("Collision A", unified=True), _module("Collision B")
+    a_id, b_id = await _add(a, b)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"Collision-{uuid.uuid4().hex[:6]}", type="execution",
+            push_unified=True,
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, a_id)
+        await groups.add_module(db, group_id, b_id)
+    cycle = cycle_id_for()
+    await ensure_batch(cycle)
+    async with SessionLocal() as db:
+        row = await db.scalar(select(PushPool).where(PushPool.group_id == group_id))
+        assert row is not None and row.module_id == a_id
+    async with SessionLocal() as db:
+        await groups.remove_module(db, group_id, a_id)
+    await ensure_batch(cycle)
+    async with SessionLocal() as db:
+        group_row = await db.scalar(select(PushPool).where(PushPool.group_id == group_id))
+        module_row = await db.scalar(
+            select(PushPool).where(
+                PushPool.cycle_id == cycle,
+                PushPool.module_id == a_id,
+                PushPool.group_id.is_(None),
+            )
+        )
+        assert group_row is not None and group_row.module_id == b_id
+        assert module_row is not None
+
+
+@pytest.mark.asyncio
+async def test_delete_group_cleans_unified_pool_rows() -> None:
+    from app.models import PushBatch, PushPool
+    from app.services.push_pool import ensure_batch
+    from app.services.push_plan import cycle_id_for
+
+    await init_db()
+    module = _module("Delete Group Pool")
+    (module_id,) = await _add(module)
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"DeletePool-{uuid.uuid4().hex[:6]}", type="execution",
+            push_unified=True,
+        )
+        group_id = group.id
+        await groups.add_module(db, group_id, module_id)
+    cycle = cycle_id_for()
+    await ensure_batch(cycle)
+    async with SessionLocal() as db:
+        before = await db.scalar(select(PushPool).where(PushPool.group_id == group_id))
+        assert before is not None
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None
+        before_expected = batch.expected_count
+    async with SessionLocal() as db:
+        await groups.delete_group(db, group_id)
+    async with SessionLocal() as db:
+        assert await db.scalar(select(PushPool).where(PushPool.group_id == group_id)) is None
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle))
+        assert batch is not None
+        assert batch.expected_count == before_expected - 1
+
+
+@pytest.mark.asyncio
+async def test_group_execution_lock_rejects_concurrent_manual_run() -> None:
+    await init_db()
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db, name=f"Lock-{uuid.uuid4().hex[:6]}", type="execution"
+        )
+        group_id = group.id
+    lock = groups._group_lock(group_id)
+    await lock.acquire()
+    try:
+        with pytest.raises(groups.GroupExecutionBusyError):
+            await groups.execute_execution_group(group_id, notify=False, scheduled=False)
+    finally:
+        lock.release()
+        groups._group_locks.pop(group_id, None)

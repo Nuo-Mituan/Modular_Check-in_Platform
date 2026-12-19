@@ -261,6 +261,9 @@ class ModuleGroup(Base):
     push_unified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     push_independent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     last_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    last_scheduled_run_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime, nullable=True
+    )
     last_success_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_failed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
@@ -274,6 +277,30 @@ class ModuleGroup(Base):
         passive_deletes=True,
         order_by="ModuleGroupMember.position",
     )
+
+
+class ModuleGroupSchedule(Base):
+    """Persisted random/fixed execution time for one group recurrence period."""
+
+    __tablename__ = "module_group_schedules"
+    __table_args__ = (
+        UniqueConstraint(
+            "group_id", "period_start", name="uq_module_group_schedule_period"
+        ),
+        Index(
+            "ix_module_group_schedules_group_period", "group_id", "period_start"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    group_id: Mapped[int] = mapped_column(
+        ForeignKey("module_groups.id", ondelete="CASCADE"), index=True
+    )
+    period_start: Mapped[date] = mapped_column(Date, index=True)
+    scheduled_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    generated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    executed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
 
 class ModuleGroupMember(Base):

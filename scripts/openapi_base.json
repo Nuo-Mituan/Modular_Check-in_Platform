@@ -1420,6 +1420,18 @@
             ],
             "title": "Last Run At"
           },
+          "last_scheduled_run_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Scheduled Run At"
+          },
           "module_count": {
             "default": 0,
             "title": "Module Count",
@@ -1554,6 +1566,18 @@
               }
             ],
             "title": "Last Run At"
+          },
+          "last_scheduled_run_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Scheduled Run At"
           },
           "module_count": {
             "default": 0,

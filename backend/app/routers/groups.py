@@ -173,5 +173,10 @@ async def run_group(group_id: int, db: AsyncSession = Depends(get_db)) -> dict[s
     group = await groups.get_group(db, group_id)
     if group.type != GROUP_TYPE_EXECUTION:
         raise HTTPException(status_code=400, detail="只有执行分组可以立即执行")
-    result = await groups.execute_execution_group(group_id, notify=False)
+    try:
+        result = await groups.execute_execution_group(
+            group_id, notify=False, scheduled=False
+        )
+    except groups.GroupExecutionBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True, **result}

@@ -256,6 +256,7 @@ async def _migrate_group_columns(connection) -> None:
                 ("repeat_sub_value", "VARCHAR(10) NOT NULL DEFAULT ''"),
                 ("push_unified", "BOOLEAN NOT NULL DEFAULT 0"),
                 ("push_independent", "BOOLEAN NOT NULL DEFAULT 0"),
+                ("last_scheduled_run_at", "DATETIME"),
             ),
         ),
         (

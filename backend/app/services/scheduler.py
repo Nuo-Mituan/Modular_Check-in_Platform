@@ -24,7 +24,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from ..config import settings
 from ..database import SessionLocal
-from ..models import GROUP_TYPE_EXECUTION, Module, ModuleGroup
+from ..models import GROUP_TYPE_EXECUTION, Module, ModuleGroup, ModuleGroupSchedule
 from ..scheduling import (
     ScheduleError,
     midpoint_scheduled_at,
@@ -550,34 +550,71 @@ class SchedulerService:
                 logger.debug("移除分组调度任务失败：%s", job_id, exc_info=True)
 
     async def _next_group_run_at(self, group: ModuleGroup) -> datetime | None:
+        """Reuse the persisted group period; only generate a new random time once."""
         now = datetime.now(timezone.utc)
-        local_now = now.astimezone(settings.timezone_info)
-        today = local_now.date()
-        cycle = group.repeat_cycle or "daily"
-        sub_value = group.repeat_sub_value or ""
-        if (
-            group.last_run_at is not None
-            and group.last_run_at.astimezone(settings.timezone_info).date() == today
-        ):
-            today = today + timedelta(days=1)
-        for _ in range(4):
-            try:
-                period = period_start_for(cycle, today, sub_value)
-                if period < today:
-                    period = next_period_start(cycle, period, sub_value)
-                at = random_scheduled_at(
-                    period,
-                    group.start_time or "08:00",
-                    group.end_time or "09:00",
-                    settings.timezone_info,
-                    now=now,
+        async with SessionLocal() as db:
+            rows = list(
+                (
+                    await db.execute(
+                        select(ModuleGroupSchedule).where(
+                            ModuleGroupSchedule.group_id == group.id
+                        )
+                    )
+                ).scalars()
+            )
+            pending = next(
+                (
+                    row
+                    for row in sorted(rows, key=lambda item: item.scheduled_at)
+                    if row.status == "pending"
+                ),
+                None,
+            )
+            if pending is not None:
+                if pending.scheduled_at >= now - timedelta(seconds=300):
+                    run_at = max(pending.scheduled_at, now + timedelta(seconds=1))
+                    if run_at != pending.scheduled_at:
+                        pending.scheduled_at = run_at
+                        await db.commit()
+                    return run_at
+                pending.status = "missed"
+                await db.commit()
+            existing = {row.period_start for row in rows}
+            local_today = now.astimezone(settings.timezone_info).date()
+            day = local_today
+            cycle = group.repeat_cycle or "daily"
+            sub_value = group.repeat_sub_value or ""
+            for _ in range(8):
+                try:
+                    period = period_start_for(cycle, day, sub_value)
+                    if period < day:
+                        period = next_period_start(cycle, period, sub_value)
+                    if period in existing:
+                        day = period + timedelta(days=1)
+                        continue
+                    at = random_scheduled_at(
+                        period,
+                        group.start_time or "08:00",
+                        group.end_time or "09:00",
+                        settings.timezone_info,
+                        now=now,
+                    )
+                except ScheduleError as exc:
+                    logger.warning("执行分组 %s 时间无效：%s", group.name, exc)
+                    return None
+                if at is None:
+                    day = period + timedelta(days=1)
+                    continue
+                db.add(
+                    ModuleGroupSchedule(
+                        group_id=group.id,
+                        period_start=period,
+                        scheduled_at=at,
+                        status="pending",
+                    )
                 )
-            except ScheduleError as exc:
-                logger.warning("执行分组 %s 时间无效：%s", group.name, exc)
-                return None
-            if at is not None:
+                await db.commit()
                 return at
-            today = period + timedelta(days=1)
         return None
 
     async def refresh_group(self, group_id: int) -> bool:
@@ -621,9 +658,11 @@ class SchedulerService:
 
     async def _run_group(self, group_id: int) -> None:
         try:
-            from .module_groups import execute_execution_group
+            from .module_groups import GroupExecutionBusyError, execute_execution_group
 
-            await execute_execution_group(group_id)
+            await execute_execution_group(group_id, scheduled=True)
+        except GroupExecutionBusyError:
+            logger.info("执行分组 %s 正在运行，本轮定时触发跳过", group_id)
         except Exception:
             logger.exception("执行分组运行失败：%s", group_id)
         finally:

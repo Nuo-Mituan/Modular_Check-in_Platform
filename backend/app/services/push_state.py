@@ -200,6 +200,33 @@ def _group_due(group: ModuleGroup, day: date) -> bool:
         return True
 
 
+async def _rehome_group_placeholders(
+    db: AsyncSession,
+    rows: list[PushPool],
+    expected_ids: set[int],
+    group_members: dict[int, set[int]],
+) -> None:
+    """Move group FK placeholders when their borrowed member becomes standalone."""
+    for row in rows:
+        if row.group_id is None or row.group_id not in group_members:
+            continue
+        if row.module_id not in expected_ids:
+            continue
+        replacement = next(
+            (
+                member_id
+                for member_id in group_members[row.group_id]
+                if member_id not in expected_ids
+            ),
+            None,
+        )
+        if replacement is None:
+            await db.delete(row)
+        else:
+            row.module_id = replacement
+    await db.flush()
+
+
 async def _sync_pool_rows(
     db: AsyncSession,
     modules: list[Module],
@@ -219,12 +246,20 @@ async def _sync_pool_rows(
     )
     expected_ids = {module.id for module in modules}
     expected_group_ids = {group.id for group, _ in groups}
+    group_members = {
+        group.id: {member.id for member in members}
+        for group, members in groups
+    }
     for row in existing:
         if row.group_id is not None:
             if row.group_id not in expected_group_ids:
                 await db.delete(row)
         elif row.module_id not in expected_ids:
             await db.delete(row)
+    # A group row borrows a member module_id only as an FK placeholder. If
+    # that member leaves the group and becomes a standalone unified module,
+    # move the placeholder before adding the module's own row (unique key!).
+    await _rehome_group_placeholders(db, existing, expected_ids, group_members)
     by_module = {
         row.module_id: row
         for row in existing
