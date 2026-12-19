@@ -43,7 +43,17 @@
               <span class="next-cron mono">{{ nextModule.start_time }}–{{ nextModule.end_time }}</span>
             </div>
             <div class="next-main">
-              <ModuleIcon :icon="nextModule.icon" :source="nextModule.icon_source" :icon-data="nextModule.icon_data" :module-key="nextModule.key || nextModule.directory_name" :module-id="nextModule.id" :size="46" :tone="nextModule.id" />
+              <ModuleIcon
+                v-if="nextModule.iconModule"
+                :icon="nextModule.iconModule.icon"
+                :source="nextModule.iconModule.icon_source"
+                :icon-data="nextModule.iconModule.icon_data"
+                :module-key="nextModule.iconModule.key"
+                :module-id="nextModule.iconModule.id"
+                :size="46"
+                :tone="nextModule.id"
+              />
+              <div v-else class="next-group-icon"><el-icon><Folder /></el-icon></div>
               <div class="next-info">
                 <strong>{{ nextModule.name }}</strong>
                 <span>{{ describeSchedule(nextModule.start_time, nextModule.end_time, nextModule.repeat_cycle, nextModule.repeat_sub_value) }}</span>
@@ -213,12 +223,22 @@
             <div v-if="upcoming.length" class="upcoming-list">
               <button
                 v-for="(item, index) in upcoming"
-                :key="item.id"
+                :key="item.entry_key"
                 type="button"
                 class="upcoming-item"
-                @click="router.push(`/modules/${item.id}`)"
+                @click="openUpcoming(item)"
               >
-                <ModuleIcon :icon="item.icon" :source="item.icon_source" :icon-data="item.icon_data" :module-key="item.key || item.directory_name" :module-id="item.id" :size="36" :tone="index + item.id" />
+                <ModuleIcon
+                  v-if="item.iconModule"
+                  :icon="item.iconModule.icon"
+                  :source="item.iconModule.icon_source"
+                  :icon-data="item.iconModule.icon_data"
+                  :module-key="item.iconModule.key"
+                  :module-id="item.iconModule.id"
+                  :size="36"
+                  :tone="index + item.id"
+                />
+                <div v-else class="upcoming-group-icon"><el-icon><Folder /></el-icon></div>
                 <div class="upcoming-copy">
                   <strong>{{ item.name }}</strong>
                   <span>{{ describeSchedule(item.start_time, item.end_time, item.repeat_cycle, item.repeat_sub_value) }}</span>
@@ -301,6 +321,7 @@ import {
   CircleCheck,
   Connection,
   Document,
+  Folder,
   Grid,
   Loading,
   Refresh,
@@ -311,10 +332,11 @@ import StatCard from '@/components/StatCard.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import ModuleIcon from '@/components/ModuleIcon.vue'
 import RunLogDrawer from '@/components/RunLogDrawer.vue'
-import { dashboardApi, modulesApi } from '@/api'
+import { dashboardApi, groupsApi, modulesApi } from '@/api'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
 import { describeSchedule, scheduleStatusMeta } from '@/utils/schedule'
+import { buildDashboardUpcoming } from '@/utils/dashboardUpcoming'
 import {
   formatDuration,
   formatShortDateTime,
@@ -331,6 +353,7 @@ const appStore = useAppStore()
 const loading = ref(false)
 const isMobile = ref(typeof window !== 'undefined' && window.innerWidth < 760)
 const modules = ref([])
+const groups = ref([])
 const recent = ref([])
 const stats = ref({
   total_modules: 0,
@@ -346,23 +369,9 @@ const stats = ref({
 const logDrawerOpen = ref(false)
 const selectedLogId = ref(null)
 
-const upcoming = computed(() => {
-  const now = Date.now()
-  return modules.value
-    .filter(
-      (item) =>
-        item.enabled &&
-        item.current_schedule_at &&
-        ['pending', 'fallback'].includes(item.schedule_status) &&
-        new Date(item.current_schedule_at).getTime() > now,
-    )
-    .sort(
-      (a, b) =>
-        new Date(a.current_schedule_at).getTime() -
-        new Date(b.current_schedule_at).getTime(),
-    )
-    .slice(0, 4)
-})
+const upcoming = computed(() =>
+  buildDashboardUpcoming(modules.value, groups.value, Date.now()).slice(0, 4),
+)
 
 const nextModule = computed(() => upcoming.value[0] || null)
 const nextDateLabel = computed(() => {
@@ -392,18 +401,24 @@ const healthLabel = computed(() => {
 async function refresh() {
   loading.value = true
   try {
-    const [dashboard, moduleList] = await Promise.all([
+    const [dashboard, moduleList, groupList] = await Promise.all([
       dashboardApi.get({ recent_limit: 7, recent_status: 'failed' }),
       modulesApi.list(),
+      groupsApi.list(),
     ])
     stats.value = dashboard.stats
     recent.value = dashboard.recent
     modules.value = moduleList
+    groups.value = groupList
   } catch {
     // Errors are surfaced by the HTTP interceptor.
   } finally {
     loading.value = false
   }
+}
+
+function openUpcoming(item) {
+  router.push(item.route)
 }
 
 function openLog(row) {
@@ -1206,4 +1221,29 @@ onBeforeUnmount(() => {
     margin-top: 14px;
   }
 }
+
+.next-group-icon,
+.upcoming-group-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  color: #818cf8;
+  background: rgba(129, 140, 248, 0.14);
+  border: 1px solid rgba(129, 140, 248, 0.24);
+  border-radius: 12px;
+}
+
+.next-group-icon {
+  width: 46px;
+  height: 46px;
+  font-size: 22px;
+}
+
+.upcoming-group-icon {
+  width: 36px;
+  height: 36px;
+  font-size: 17px;
+}
+
 </style>
