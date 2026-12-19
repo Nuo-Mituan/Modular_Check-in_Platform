@@ -25,15 +25,14 @@
             <p v-if="group.type === 'execution'" class="schedule-line">
               <el-icon><Calendar /></el-icon>
               {{ describeSchedule(group.start_time, group.end_time, group.repeat_cycle, group.repeat_sub_value) }}
+              <strong v-if="group.next_scheduled_at">· 本期执行时间 {{ formatDateTime(group.next_scheduled_at) }}</strong>
+              <span v-else>· 本期执行时间尚未生成</span>
             </p>
           </div>
         </div>
       </div>
       <div class="header-actions">
         <el-button @click="openSettings"><el-icon><Setting /></el-icon>分组设置</el-button>
-        <el-button v-if="group.type === 'execution'" :loading="regenerating" @click="regenerateSchedule">
-          <el-icon><Refresh /></el-icon>重新生成
-        </el-button>
         <el-button v-if="group.type === 'execution'" type="primary" :loading="running" @click="runGroup">
           <el-icon><VideoPlay /></el-icon>立即执行
         </el-button>
@@ -140,6 +139,14 @@
               v-model:repeat-cycle="settingsForm.repeatCycle"
               v-model:repeat-sub-value="settingsForm.repeatSubValue"
             />
+          </el-form-item>
+          <el-form-item label="本期执行时间">
+            <div class="current-schedule-row">
+              <strong>{{ group.next_scheduled_at ? formatDateTime(group.next_scheduled_at) : '尚未生成' }}</strong>
+              <el-button size="small" :loading="regenerating" @click="regenerateSchedule">
+                <el-icon><Refresh /></el-icon>重新生成
+              </el-button>
+            </div>
           </el-form-item>
           <el-form-item label="组级推送">
             <el-checkbox v-model="settingsForm.pushUnified">统一推送</el-checkbox>
@@ -341,7 +348,9 @@ onMounted(load)
 .group-heading { display: flex; flex-direction: column; gap: 12px; }
 .back-link { display: inline-flex; align-items: center; gap: 5px; color: #6b7280; text-decoration: none; font-size: 13px; }
 .group-title-row { display: flex; align-items: center; gap: 14px; }
-.schedule-line { display: flex; align-items: center; gap: 5px; margin: 6px 0 0; color: #6b7280; font-size: 13px; }
+.schedule-line { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin: 6px 0 0; color: #6b7280; font-size: 13px; }
+.schedule-line strong { color: #374151; font-weight: 600; }
+.current-schedule-row { display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 10px; color: #374151; }
 .group-fallback-icon { display: grid; width: 46px; height: 46px; place-items: center; color: #7c6ee6; background: linear-gradient(145deg, #f4f0ff, #e8e1ff); border-radius: 14px; font-size: 22px; }
 .group-stats { margin: 20px 0; }
 .toolbar { display: flex; align-items: center; justify-content: space-between; margin: 24px 0 14px; }

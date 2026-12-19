@@ -1015,6 +1015,28 @@
             "title": "End Time",
             "type": "string"
           },
+          "execution_group_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Group Id"
+          },
+          "execution_group_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Group Name"
+          },
           "execution_timeout_seconds": {
             "default": 300,
             "title": "Execution Timeout Seconds",
@@ -1892,6 +1914,28 @@
           "end_time": {
             "title": "End Time",
             "type": "string"
+          },
+          "execution_group_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Group Id"
+          },
+          "execution_group_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Group Name"
           },
           "execution_timeout_seconds": {
             "default": 300,

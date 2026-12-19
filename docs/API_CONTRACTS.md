@@ -111,3 +111,7 @@
 
 - 分组对象新增 `description`、`module_ids`、`next_scheduled_at`。
 - 模块目录一级列表在前端排除 `module_ids` 中已归组的模块。
+
+### 模块分组归属字段
+
+- `ModuleOut` / `ModuleDetail` 新增 `execution_group_id`、`execution_group_name`；仅执行分组归属有值，用于模块详情页禁用自身调度/推送控件。

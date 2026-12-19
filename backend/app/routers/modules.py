@@ -228,6 +228,37 @@ def _stored_accounts(
     return []
 
 
+async def _execution_group_info(
+    db: AsyncSession, module_ids: list[int] | None = None
+) -> dict[int, tuple[int, str]]:
+    stmt = (
+        select(
+            ModuleGroupMember.module_id,
+            ModuleGroup.id,
+            ModuleGroup.name,
+        )
+        .join(ModuleGroup, ModuleGroup.id == ModuleGroupMember.group_id)
+        .where(ModuleGroup.type == "execution")
+    )
+    if module_ids is not None:
+        stmt = stmt.where(ModuleGroupMember.module_id.in_(module_ids))
+    rows = (await db.execute(stmt)).all()
+    return {int(row[0]): (int(row[1]), str(row[2])) for row in rows}
+
+
+def _with_execution_group(
+    out: ModuleOut, info: tuple[int, str] | None
+) -> ModuleOut:
+    if info is None:
+        return out
+    return out.model_copy(
+        update={
+            "execution_group_id": info[0],
+            "execution_group_name": info[1],
+        }
+    )
+
+
 async def _get_schedule(db: AsyncSession, module: Module) -> ModuleSchedule | None:
     try:
         return await current_schedule(db, module)
@@ -241,6 +272,8 @@ async def _module_detail(
 ) -> ModuleDetail:
     schedule = await _get_schedule(db, module)
     base = _module_out(module, schedule, encryption_context)
+    info = await _execution_group_info(db, [module.id])
+    base = _with_execution_group(base, info.get(module.id))
     schema = list(module.param_schema or [])
     try:
         params = parameter_cipher.decrypt(
@@ -370,11 +403,13 @@ async def list_modules(db: AsyncSession = Depends(get_db)) -> list[ModuleOut]:
     )
     result: list[ModuleOut] = []
     owner_id = await owner_user_id(db)
+    group_info = await _execution_group_info(db)
     for module in modules:
         context = EncryptionContext(
             user_id=owner_id, module_key=module.key, account_index=-1
         )
-        result.append(_module_out(module, await _get_schedule(db, module), context))
+        out = _module_out(module, await _get_schedule(db, module), context)
+        result.append(_with_execution_group(out, group_info.get(module.id)))
     return result
 
 
@@ -514,7 +549,10 @@ async def _finish_upload(
             f"模块「{module.name}」安装成功，已加入模块列表"
             "（默认禁用，请配置账号与随机时间后启用）"
         ),
-        module=_module_out(module, await _get_schedule(db, module), encryption_context),
+        module=_with_execution_group(
+            _module_out(module, await _get_schedule(db, module), encryption_context),
+            (await _execution_group_info(db, [module.id])).get(module.id),
+        ),
     )
 
 
@@ -1094,8 +1132,9 @@ async def toggle_module(
     else:
         scheduler_service.unschedule_module(module.id)
     await db.refresh(module)
-    return _module_out(
-        module, await _get_schedule(db, module), context
+    return _with_execution_group(
+        _module_out(module, await _get_schedule(db, module), context),
+        (await _execution_group_info(db, [module.id])).get(module.id),
     )
 
 
@@ -1123,7 +1162,10 @@ async def regenerate_schedule(
     return RegenerateScheduleResponse(
         message="本期随机执行时间已重新生成",
         schedule=ScheduleOut.model_validate(schedule_to_dict(schedule)),
-        module=_module_out(module, schedule, context),
+        module=_with_execution_group(
+            _module_out(module, schedule, context),
+            (await _execution_group_info(db, [module.id])).get(module.id),
+        ),
     )
 
 

@@ -113,6 +113,8 @@ class ModuleOut(BaseModel):
     has_params: bool = False
     param_count: int = 0
     account_count: int = 0
+    execution_group_id: int | None = None
+    execution_group_name: str | None = None
 
     created_at: datetime
     updated_at: datetime

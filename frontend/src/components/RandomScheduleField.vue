@@ -4,6 +4,7 @@
       <div class="time-control">
         <label class="field-label">开始时间</label>
         <el-input
+          :disabled="disabled"
           :model-value="startTime"
           maxlength="5"
           placeholder="HH:mm"
@@ -20,6 +21,7 @@
       <div class="time-control">
         <label class="field-label">结束时间</label>
         <el-input
+          :disabled="disabled"
           :model-value="endTime"
           maxlength="5"
           placeholder="HH:mm"
@@ -39,6 +41,7 @@
     <div class="cycle-control">
       <label class="field-label">重复周期</label>
       <el-select
+          :disabled="disabled"
         :model-value="repeatCycle"
         class="full-width"
         @update:model-value="handleCycleChange"
@@ -55,6 +58,7 @@
     <div v-if="repeatCycle === 'weekly'" class="cycle-control sub-control">
       <label class="field-label">星期几</label>
       <el-select
+          :disabled="disabled"
         :model-value="normalizedSub"
         class="full-width"
         @update:model-value="updateSubValue"
@@ -71,6 +75,7 @@
     <div v-else-if="repeatCycle === 'monthly'" class="cycle-control sub-control">
       <label class="field-label">日期（上限 28）</label>
       <el-select
+          :disabled="disabled"
         :model-value="normalizedSub"
         class="full-width"
         @update:model-value="updateSubValue"
@@ -88,6 +93,7 @@
       <label class="field-label">月-日</label>
       <div class="year-row">
         <el-select
+          :disabled="disabled"
           :model-value="yearParts.month"
           class="year-part"
           @update:model-value="handleYearMonthChange"
@@ -100,6 +106,7 @@
           />
         </el-select>
         <el-select
+          :disabled="disabled"
           :model-value="yearParts.day"
           class="year-part"
           @update:model-value="handleYearDayChange"
@@ -144,6 +151,7 @@ import {
 } from '@/utils/schedule'
 
 const props = defineProps({
+  disabled: { type: Boolean, default: false },
   startTime: { type: String, default: '08:00' },
   endTime: { type: String, default: '10:00' },
   repeatCycle: { type: String, default: 'daily' },

@@ -437,6 +437,12 @@ async def test_group_description_module_ids_and_regenerate_schedule() -> None:
         summary = await groups.group_summary(db, group)
         assert summary["description"] == "初始简介"
         assert summary["module_ids"] == [module_id]
+        from app.routers.modules import _execution_group_info
+
+        assert (await _execution_group_info(db)).get(module_id) == (
+            group_id,
+            group.name,
+        )
         await groups.update_group(db, group_id, description="自定义简介")
         summary = await groups.group_summary(db, group)
         assert summary["description"] == "自定义简介"

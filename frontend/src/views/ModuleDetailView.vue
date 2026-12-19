@@ -205,7 +205,12 @@
                   <span class="cron-icon"><el-icon><Timer /></el-icon></span>
                 </div>
                 <div class="panel-body">
+                  <div v-if="inExecutionGroup" class="group-managed-hint">
+                    <el-icon><InfoFilled /></el-icon>
+                    <span>该模块位于执行分组「{{ module.execution_group_name }}」，执行时间与推送由执行分组统一调度，模块自身设置已禁用。</span>
+                  </div>
                   <RandomScheduleField
+                    :disabled="inExecutionGroup"
                     :start-time="startTime"
                     :end-time="endTime"
                     :repeat-cycle="repeatCycle"
@@ -223,6 +228,7 @@
                     </div>
                     <el-input-number
                       v-model="executionTimeoutSeconds"
+                      :disabled="inExecutionGroup"
                       :min="0"
                       :max="86400"
                       :step="10"
@@ -255,7 +261,7 @@
                     <button
                       type="button"
                       class="reset-cron"
-                      :disabled="Boolean(module.load_error)"
+                      :disabled="inExecutionGroup || Boolean(module.load_error)"
                       @click="resetDefaultSchedule"
                     >
                       <el-icon><RefreshLeft /></el-icon>
@@ -264,8 +270,8 @@
                     <button
                       type="button"
                       class="regenerate-btn"
-                      :disabled="!module.enabled || regenerating || Boolean(module.load_error)"
-                      :title="module.enabled ? '重新生成本期随机时间' : '请先启用模块'"
+                      :disabled="inExecutionGroup || !module.enabled || regenerating || Boolean(module.load_error)"
+                      :title="inExecutionGroup ? '由执行分组统一调度' : (module.enabled ? '重新生成本期随机时间' : '请先启用模块')"
                       @click="regenerateSchedule"
                     >
                       <el-icon :class="{ 'is-loading': regenerating }"><Refresh /></el-icon>
@@ -278,14 +284,14 @@
                       <strong><el-icon><Bell /></el-icon>独立推送</strong>
                       <p>本模块每次执行结束后立即单独发送一条通知。</p>
                     </div>
-                    <el-switch v-model="pushIndependent" />
+                    <el-switch v-model="pushIndependent" :disabled="inExecutionGroup" />
                   </div>
                   <div class="push-toggle-row">
                     <div>
                       <strong><el-icon><Bell /></el-icon>统一推送</strong>
                       <p>加入每日统一批次，所有模块终态后汇总为一条日报；统一优先级高于独立推送。</p>
                     </div>
-                    <el-switch v-model="pushUnified" />
+                    <el-switch v-model="pushUnified" :disabled="inExecutionGroup" />
                   </div>
                   <p v-if="pushIndependent && pushUnified" class="push-priority-hint">
                     两种推送同时开启时，统一推送优先，本次执行不会再发送独立消息。
@@ -509,6 +515,7 @@ const appStore = useAppStore()
 const loading = ref(true)
 const notFound = ref(false)
 const module = ref(null)
+const inExecutionGroup = computed(() => Boolean(module.value?.execution_group_id))
 const params = reactive({})
 const accounts = ref([])
 const paramsFormRef = ref(null)
@@ -807,6 +814,10 @@ async function revealSensitive() {
 }
 
 async function regenerateSchedule() {
+  if (inExecutionGroup.value) {
+    ElMessage.warning('该模块由执行分组统一调度')
+    return
+  }
   if (!module.value?.enabled) {
     ElMessage.warning('请先启用模块后再重新生成')
     return
@@ -824,6 +835,7 @@ async function regenerateSchedule() {
 }
 
 function resetDefaultSchedule() {
+  if (inExecutionGroup.value) return
   startTime.value = module.value.default_start_time
   endTime.value = module.value.default_end_time
   repeatCycle.value = module.value.default_repeat_cycle
@@ -1884,5 +1896,18 @@ onMounted(async () => {
     flex-direction: column;
     align-items: flex-start;
   }
+}
+.group-managed-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  color: #6b7280;
+  background: #f5f7fb;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.6;
 }
 </style>

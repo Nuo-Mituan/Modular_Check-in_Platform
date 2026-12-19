@@ -45,7 +45,15 @@ async def _detail(db: AsyncSession, group_id: int) -> ModuleGroupDetail:
         context = EncryptionContext(
             user_id=owner_id, module_key=module.key, account_index=-1
         )
-        output.append(_module_out(module, await _get_schedule(db, module), context))
+        out = _module_out(module, await _get_schedule(db, module), context)
+        if group.type == "execution":
+            out = out.model_copy(
+                update={
+                    "execution_group_id": group.id,
+                    "execution_group_name": group.name,
+                }
+            )
+        output.append(out)
     return ModuleGroupDetail(**summary, modules=output)
 
 
@@ -81,6 +89,9 @@ async def create_group(
 
 @router.get("/{group_id}", response_model=ModuleGroupDetail, summary="分组详情")
 async def get_group(group_id: int, db: AsyncSession = Depends(get_db)) -> ModuleGroupDetail:
+    group = await groups.get_group(db, group_id)
+    if group.type == GROUP_TYPE_EXECUTION:
+        await scheduler_service.refresh_group(group_id)
     return await _detail(db, group_id)
 
 

@@ -620,14 +620,12 @@ class SchedulerService:
     async def refresh_group(self, group_id: int) -> bool:
         """Register the next one-shot execution-group job."""
         self.unschedule_group(group_id)
-        if self._scheduler is None:
-            return False
         async with SessionLocal() as db:
             group = await db.get(ModuleGroup, group_id)
         if group is None or group.type != GROUP_TYPE_EXECUTION:
             return False
         run_at = await self._next_group_run_at(group)
-        if run_at is None:
+        if run_at is None or self._scheduler is None:
             return False
         self._scheduler.add_job(
             self._run_group,
