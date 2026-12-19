@@ -303,17 +303,24 @@ async def update_group(
             else group.repeat_sub_value,
             execute_time,
         )
+        schedule_changed = (start, end, cycle, sub_value) != (
+            group.start_time,
+            group.end_time,
+            group.repeat_cycle,
+            group.repeat_sub_value,
+        )
         group.start_time = start
         group.end_time = end
         group.repeat_cycle = cycle
         group.repeat_sub_value = sub_value
         group.execute_time = start if start == end else None
-        await db.execute(
-            delete(ModuleGroupSchedule).where(
-                ModuleGroupSchedule.group_id == group_id,
-                ModuleGroupSchedule.status == "pending",
+        if schedule_changed:
+            await db.execute(
+                delete(ModuleGroupSchedule).where(
+                    ModuleGroupSchedule.group_id == group_id,
+                    ModuleGroupSchedule.status == "pending",
+                )
             )
-        )
     if push_unified is not None:
         group.push_unified = push_unified
     if push_independent is not None:
@@ -323,6 +330,18 @@ async def update_group(
 
 
 async def delete_group(db: AsyncSession, group_id: int) -> None:
+    """Delete a group, rejecting deletion while its execution is active."""
+    lock = _group_lock(group_id)
+    if lock.locked():
+        raise GroupExecutionBusyError("执行分组正在运行，请等待本次执行结束后再删除")
+    await lock.acquire()
+    try:
+        await _delete_group_locked(db, group_id)
+    finally:
+        lock.release()
+
+
+async def _delete_group_locked(db: AsyncSession, group_id: int) -> None:
     from ..models import PushBatch, PushPool
     from .push_state import _refresh_batch_counts
 
@@ -512,12 +531,10 @@ async def _send_group_push(
         logger.exception("执行分组推送失败：%s", group_name)
 
 
-async def regenerate_group_schedule(
+async def _regenerate_group_schedule_locked(
     group_id: int, *, now: datetime | None = None
 ) -> ModuleGroupSchedule:
     """Replace the current execution period's persisted random time."""
-    if _group_lock(group_id).locked():
-        raise ScheduleError("执行分组正在运行，请稍后再生成")
     current_local = now or datetime.now(settings.timezone_info)
     async with SessionLocal() as db:
         group = await get_group(db, group_id)
@@ -577,6 +594,20 @@ async def regenerate_group_schedule(
         return row
 
 
+async def regenerate_group_schedule(
+    group_id: int, *, now: datetime | None = None
+) -> ModuleGroupSchedule:
+    """Serialize schedule regeneration with an active group run."""
+    lock = _group_lock(group_id)
+    if lock.locked():
+        raise ScheduleError("执行分组正在运行，请稍后再生成")
+    await lock.acquire()
+    try:
+        return await _regenerate_group_schedule_locked(group_id, now=now)
+    finally:
+        lock.release()
+
+
 async def _mark_failed_tail(members, start: int, message: str) -> None:
     for _, tail in members[start:]:
         await _mark_unified_failed(tail, message)
@@ -631,6 +662,8 @@ async def _execute_group_locked(
     details = (
         f"{group_name}：成功 {success}/{total}，失败 {total - success}/{total}"
     )
+    push_unified = False
+    push_independent = False
     async with SessionLocal() as db:
         group = await _load_group(db, group_id)
         if group is not None:

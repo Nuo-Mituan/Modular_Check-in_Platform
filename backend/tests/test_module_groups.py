@@ -451,3 +451,62 @@ async def test_group_description_module_ids_and_regenerate_schedule() -> None:
         assert schedule.scheduled_at is not None
         summary = await groups.group_summary(db, group)
         assert summary["next_scheduled_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_update_group_same_schedule_preserves_pending_time() -> None:
+    await init_db()
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db,
+            name=f"Same-{uuid.uuid4().hex[:6]}",
+            type="execution",
+            start_time="00:00",
+            end_time="23:59",
+        )
+        group_id = group.id
+    schedule = await groups.regenerate_group_schedule(group_id)
+    original = schedule.scheduled_at
+    async with SessionLocal() as db:
+        await groups.update_group(
+            db,
+            group_id,
+            description="仅修改简介",
+            start_time="00:00",
+            end_time="23:59",
+            repeat_cycle="daily",
+            repeat_sub_value="",
+        )
+    async with SessionLocal() as db:
+        row = await db.scalar(
+            select(ModuleGroupSchedule).where(
+                ModuleGroupSchedule.group_id == group_id,
+                ModuleGroupSchedule.status == "pending",
+            )
+        )
+        assert row is not None and row.scheduled_at == original
+
+
+@pytest.mark.asyncio
+async def test_delete_and_regenerate_reject_while_group_lock_held() -> None:
+    await init_db()
+    async with SessionLocal() as db:
+        group = await groups.create_group(
+            db,
+            name=f"Busy-{uuid.uuid4().hex[:6]}",
+            type="execution",
+            start_time="00:00",
+            end_time="23:59",
+        )
+        group_id = group.id
+    lock = groups._group_lock(group_id)
+    await lock.acquire()
+    try:
+        with pytest.raises(groups.GroupExecutionBusyError):
+            async with SessionLocal() as db:
+                await groups.delete_group(db, group_id)
+        with pytest.raises(groups.ScheduleError):
+            await groups.regenerate_group_schedule(group_id)
+    finally:
+        lock.release()
+        groups._group_locks.pop(group_id, None)

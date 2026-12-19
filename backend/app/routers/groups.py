@@ -89,9 +89,6 @@ async def create_group(
 
 @router.get("/{group_id}", response_model=ModuleGroupDetail, summary="分组详情")
 async def get_group(group_id: int, db: AsyncSession = Depends(get_db)) -> ModuleGroupDetail:
-    group = await groups.get_group(db, group_id)
-    if group.type == GROUP_TYPE_EXECUTION:
-        await scheduler_service.refresh_group(group_id)
     return await _detail(db, group_id)
 
 
@@ -119,9 +116,6 @@ async def update_group(
         )
     except ValueError as exc:
         raise _error(exc) from exc
-    group = await groups.get_group(db, group_id)
-    if group.type == GROUP_TYPE_EXECUTION:
-        await scheduler_service.refresh_group(group_id)
     return await _detail(db, group_id)
 
 
@@ -130,7 +124,10 @@ async def delete_group(group_id: int, db: AsyncSession = Depends(get_db)) -> dic
     group = await groups.get_group(db, group_id)
     module_ids = [member.module_id for member in group.members]
     is_execution = group.type == GROUP_TYPE_EXECUTION
-    await groups.delete_group(db, group_id)
+    try:
+        await groups.delete_group(db, group_id)
+    except groups.GroupExecutionBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     scheduler_service.unschedule_group(group_id)
     if is_execution:
         for module_id in module_ids:
