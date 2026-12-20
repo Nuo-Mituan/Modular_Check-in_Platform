@@ -494,7 +494,7 @@ class SchedulerService:
             )
 
     async def _hourly_retry(self) -> None:
-        """At each hour, repair missing current-period schedules."""
+        """At each hour, repair missing module and execution-group schedules."""
         if self._scheduler is None:
             return
         async with SessionLocal() as db:
@@ -511,12 +511,32 @@ class SchedulerService:
             )
         for module in modules:
             try:
-                # Only refresh modules that could still need a current schedule or
-                # whose jobs are missing. Calling refresh for all modules is cheap
-                # and also repairs a scheduler that lost in-memory jobs.
+                # Calling refresh for all modules is cheap and repairs missing
+                # current-period schedules or in-memory jobs.
                 await self.refresh_module(module.id)
             except Exception:
                 logger.exception("整点调度补偿失败（模块 %s）", module.key)
+        await self._retry_groups()
+
+    async def _retry_groups(self) -> None:
+        """Repair missing group plans only after the 00:05 plan boundary."""
+        if self._scheduler is None:
+            return
+        local_now = datetime.now(timezone.utc).astimezone(settings.timezone_info)
+        if (local_now.hour, local_now.minute) < (0, 5):
+            return
+        async with SessionLocal() as db:
+            groups = list(
+                (
+                    await db.execute(
+                        select(ModuleGroup).where(
+                            ModuleGroup.type == GROUP_TYPE_EXECUTION
+                        )
+                    )
+                ).scalars()
+            )
+        for group in groups:
+            await self._plan_group(group.id)
 
     async def reconcile(self, modules: list[Module]) -> int:
         if self._scheduler is None:
@@ -646,7 +666,7 @@ class SchedulerService:
             return False
         try:
             self._scheduler.add_job(
-                self.refresh_group,
+                self._plan_group,
                 trigger=DateTrigger(run_date=plan_at),
                 args=[group.id],
                 id=self._group_plan_id(group.id),
@@ -717,6 +737,34 @@ class SchedulerService:
             logger.exception("执行分组运行失败：%s", group_id)
         finally:
             await self.refresh_group(group_id)
+
+    async def _plan_group(self, group_id: int) -> None:
+        try:
+            await self.refresh_group(group_id)
+        except Exception:
+            logger.exception("执行分组 %s 下期计划失败", group_id)
+            self._schedule_group_plan_retry(group_id)
+
+    def _schedule_group_plan_retry(self, group_id: int) -> bool:
+        if self._scheduler is None:
+            return False
+        run_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+        try:
+            self._scheduler.add_job(
+                self._plan_group,
+                trigger=DateTrigger(run_date=run_at),
+                args=[group_id],
+                id=self._group_plan_id(group_id),
+                name=f"执行分组 {group_id} 下期计划重试",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=300,
+            )
+            return True
+        except Exception:
+            logger.exception("执行分组 %s 计划重试注册失败", group_id)
+            return False
 
     def remove_unified_main_job(self, cycle_id: str) -> None:
         if self._scheduler is None:

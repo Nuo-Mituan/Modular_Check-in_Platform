@@ -1394,3 +1394,127 @@ async def test_group_next_schedule_waits_for_daily_005_plan(monkeypatch) -> None
             scheduler_service.shutdown()
         finally:
             scheduler_service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_hourly_retry_repairs_group_missing_after_0005() -> None:
+    from freezegun import freeze_time
+
+    from app.config import settings
+    from app.services.scheduler import scheduler_service
+
+    await init_db()
+    with freeze_time("2026-12-21 01:00:00+08:00"):
+        module = _module("Group Hourly Repair")
+        (module_id,) = await _add(module)
+        async with SessionLocal() as db:
+            group = await groups.create_group(
+                db,
+                name=f"HourlyRepair-{uuid.uuid4().hex[:6]}",
+                type="execution",
+                start_time="00:00",
+                end_time="23:59",
+            )
+            group_id = group.id
+            await groups.add_module(db, group_id, module_id)
+        scheduler_service.start()
+        try:
+            await scheduler_service._hourly_retry()
+            scheduler = scheduler_service.scheduler
+            assert scheduler is not None
+            plan_job = scheduler.get_job(f"group:{group_id}:plan")
+            assert plan_job is not None
+            plan_local = plan_job.trigger.run_date.astimezone(settings.timezone_info)
+            assert (plan_local.hour, plan_local.minute) == (0, 5)
+            assert plan_local.date().isoformat() == "2026-12-22"
+            assert scheduler.get_job(f"group:{group_id}:exec") is not None
+        finally:
+            scheduler_service.shutdown()
+    async with SessionLocal() as db:
+        rows = list(
+            (
+                await db.execute(
+                    select(ModuleGroupSchedule).where(
+                        ModuleGroupSchedule.group_id == group_id
+                    )
+                )
+            ).scalars()
+        )
+        assert len(rows) == 1
+        assert rows[0].period_start.isoformat() == "2026-12-21"
+        assert rows[0].status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_hourly_retry_does_not_create_group_plan_before_0005() -> None:
+    from freezegun import freeze_time
+
+    from app.services.scheduler import scheduler_service
+
+    await init_db()
+    with freeze_time("2026-12-21 00:00:00+08:00"):
+        module = _module("Group Before Plan")
+        (module_id,) = await _add(module)
+        async with SessionLocal() as db:
+            group = await groups.create_group(
+                db,
+                name=f"BeforePlan-{uuid.uuid4().hex[:6]}",
+                type="execution",
+                start_time="00:00",
+                end_time="23:59",
+            )
+            group_id = group.id
+            await groups.add_module(db, group_id, module_id)
+        scheduler_service.start()
+        try:
+            await scheduler_service._hourly_retry()
+            scheduler = scheduler_service.scheduler
+            assert scheduler is not None
+            assert scheduler.get_job(f"group:{group_id}:plan") is None
+            assert scheduler.get_job(f"group:{group_id}:exec") is None
+        finally:
+            scheduler_service.shutdown()
+    async with SessionLocal() as db:
+        assert await db.scalar(
+            select(ModuleGroupSchedule.id).where(
+                ModuleGroupSchedule.group_id == group_id
+            )
+        ) is None
+
+
+@pytest.mark.asyncio
+async def test_group_plan_callback_failure_schedules_retry(monkeypatch) -> None:
+    from freezegun import freeze_time
+
+    from app.config import settings
+    from app.services.scheduler import scheduler_service
+
+    await init_db()
+    with freeze_time("2026-12-20 10:00:00+08:00"):
+        async with SessionLocal() as db:
+            group = await groups.create_group(
+                db,
+                name=f"PlanRetry-{uuid.uuid4().hex[:6]}",
+                type="execution",
+                start_time="00:00",
+                end_time="23:59",
+            )
+            group_id = group.id
+        scheduler_service.start()
+        try:
+            async def fail(_group_id: int) -> bool:
+                raise RuntimeError("simulated plan failure")
+
+            monkeypatch.setattr(scheduler_service, "refresh_group", fail)
+            await scheduler_service._plan_group(group_id)
+            job = scheduler_service.scheduler.get_job(
+                f"group:{group_id}:plan"
+            )
+            assert job is not None
+            assert job.func == scheduler_service._plan_group
+            retry_local = job.trigger.run_date.astimezone(
+                settings.timezone_info
+            )
+            assert retry_local.strftime("%H:%M") == "10:05"
+        finally:
+            scheduler_service.shutdown()
