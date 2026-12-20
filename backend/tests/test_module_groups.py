@@ -178,7 +178,11 @@ async def test_execution_group_scheduler_skips_module_own_jobs() -> None:
     (module_id,) = await _add(module)
     async with SessionLocal() as db:
         group = await groups.create_group(
-            db, name=f"E-{uuid.uuid4().hex[:6]}", type="execution", execute_time="09:15"
+            db,
+            name=f"E-{uuid.uuid4().hex[:6]}",
+            type="execution",
+            start_time="00:00",
+            end_time="23:59",
         )
         group_id = group.id
         await groups.add_module(db, group_id, module_id)
@@ -320,7 +324,7 @@ async def test_group_schedule_is_persisted_and_manual_run_does_not_skip() -> Non
             db,
             name=f"Persist-{uuid.uuid4().hex[:6]}",
             type="execution",
-            start_time="23:00",
+            start_time="00:00",
             end_time="23:59",
         )
         group_id = group.id
@@ -1296,3 +1300,97 @@ async def test_delete_group_module_resets_execution_stats() -> None:
         assert group.last_success_count == 0
         assert group.last_failed_count == 0
         assert group.icon_module_id is None
+
+
+@pytest.mark.asyncio
+async def test_group_next_schedule_waits_for_daily_005_plan(monkeypatch) -> None:
+    from freezegun import freeze_time
+
+    from app.config import settings
+    from app.services.scheduler import scheduler_service
+
+    await init_db()
+    with freeze_time("2026-12-20 10:00:00+08:00"):
+        module = _module("Group Plan Refresh")
+        (module_id,) = await _add(module)
+        async with SessionLocal() as db:
+            group = await groups.create_group(
+                db,
+                name=f"PlanRefresh-{uuid.uuid4().hex[:6]}",
+                type="execution",
+                start_time="00:00",
+                end_time="23:59",
+            )
+            group_id = group.id
+            await groups.add_module(db, group_id, module_id)
+
+        async def fake_run(module_id: int, **kwargs) -> int:
+            async with SessionLocal() as db:
+                log = ExecutionLog(
+                    module_id=module_id,
+                    module_key=f"plan-{module_id}",
+                    module_name="fake",
+                    trigger="schedule",
+                    status="success",
+                )
+                db.add(log)
+                await db.commit()
+                await db.refresh(log)
+                return log.id
+
+        monkeypatch.setattr(execution, "run_scheduled", fake_run)
+        scheduler_service.start()
+        try:
+            assert await scheduler_service.refresh_group(group_id) is True
+            scheduler = scheduler_service.scheduler
+            assert scheduler is not None
+            exec_job = scheduler.get_job(f"group:{group_id}:exec")
+            plan_job = scheduler.get_job(f"group:{group_id}:plan")
+            assert exec_job is not None and plan_job is not None
+            plan_local = plan_job.trigger.run_date.astimezone(settings.timezone_info)
+            assert (plan_local.hour, plan_local.minute) == (0, 5)
+            assert plan_local.date().isoformat() == "2026-12-21"
+
+            await groups.execute_execution_group(
+                group_id, scheduled=True, notify=False
+            )
+            async with SessionLocal() as db:
+                rows = list(
+                    (
+                        await db.execute(
+                            select(ModuleGroupSchedule).where(
+                                ModuleGroupSchedule.group_id == group_id
+                            )
+                        )
+                    ).scalars()
+                )
+                assert [row.status for row in rows] == ["executed"]
+                assert rows[0].period_start.isoformat() == "2026-12-20"
+            assert scheduler.get_job(f"group:{group_id}:exec") is None
+            assert scheduler.get_job(f"group:{group_id}:plan") is not None
+
+        finally:
+            scheduler_service.shutdown()
+
+    with freeze_time("2026-12-21 00:05:00+08:00"):
+        scheduler_service.start()
+        try:
+            assert await scheduler_service.refresh_group(group_id) is True
+            async with SessionLocal() as db:
+                rows = list(
+                    (
+                        await db.execute(
+                            select(ModuleGroupSchedule)
+                            .where(ModuleGroupSchedule.group_id == group_id)
+                            .order_by(ModuleGroupSchedule.period_start)
+                        )
+                    ).scalars()
+                )
+                assert [row.period_start.isoformat() for row in rows] == [
+                    "2026-12-20",
+                    "2026-12-21",
+                ]
+                assert rows[-1].status == "pending"
+            scheduler_service.shutdown()
+        finally:
+            scheduler_service.shutdown()

@@ -6,6 +6,10 @@ Each enabled module has up to three one-shot DateTrigger jobs:
 * ``module:<id>:exec``     -> the generated random execution moment
 * ``module:<id>:fallback`` -> window midpoint, only acts if no schedule exists
 
+Execution groups follow the same pattern, with a group plan job at local 00:05
+on the next execution day (``group:<id>:plan``) and one execution job
+(``group:<id>:exec``).
+
 A global hourly safety job retries missing current-period generation, and a
 daily maintenance job prunes old logs.  There are no per-module CronTriggers.
 """
@@ -29,6 +33,7 @@ from ..scheduling import (
     ScheduleError,
     midpoint_scheduled_at,
     next_plan_at,
+    next_occurrence,
     period_start_for,
     repeat_sub_label,
     next_period_start,
@@ -63,6 +68,7 @@ MAINTENANCE_JOB_ID = "system:log-retention"
 RETRY_JOB_ID = "system:schedule-retry"
 UNIFIED_SWEEP_JOB_ID = "system:unified-batch-sweep"
 UNIFIED_SWEEP_MAX_IDLE = timedelta(minutes=5)
+GROUP_PLAN_TIME = time(0, 5)
 
 
 class SchedulerService:
@@ -539,18 +545,22 @@ class SchedulerService:
     def _group_id(self, group_id: int) -> str:
         return f"{GROUP_JOB_PREFIX}{group_id}:exec"
 
+    def _group_plan_id(self, group_id: int) -> str:
+        return f"{GROUP_JOB_PREFIX}{group_id}:plan"
+
     def unschedule_group(self, group_id: int) -> None:
         if self._scheduler is None:
             return
-        job_id = self._group_id(group_id)
-        if self._scheduler.get_job(job_id) is not None:
+        for job_id in (self._group_id(group_id), self._group_plan_id(group_id)):
+            if self._scheduler.get_job(job_id) is None:
+                continue
             try:
                 self._scheduler.remove_job(job_id)
             except Exception:
                 logger.debug("移除分组调度任务失败：%s", job_id, exc_info=True)
 
     async def _next_group_run_at(self, group: ModuleGroup) -> datetime | None:
-        """Reuse the persisted group period; only generate a new random time once."""
+        """Return the current occurrence schedule; future days wait for plan."""
         now = datetime.now(timezone.utc)
         async with SessionLocal() as db:
             rows = list(
@@ -571,7 +581,9 @@ class SchedulerService:
                 None,
             )
             if pending is not None:
-                if pending.scheduled_at >= now - timedelta(seconds=300):
+                if pending.scheduled_at >= now - timedelta(
+                    seconds=SCHEDULE_MISFIRE_GRACE_SECONDS
+                ):
                     run_at = max(pending.scheduled_at, now + timedelta(seconds=1))
                     if run_at != pending.scheduled_at:
                         pending.scheduled_at = run_at
@@ -579,46 +591,78 @@ class SchedulerService:
                     return run_at
                 pending.status = "missed"
                 await db.commit()
-            existing = {row.period_start for row in rows}
             local_today = now.astimezone(settings.timezone_info).date()
-            day = local_today
             cycle = group.repeat_cycle or "daily"
             sub_value = group.repeat_sub_value or ""
-            for _ in range(8):
-                try:
-                    period = period_start_for(cycle, day, sub_value)
-                    if period < day:
-                        period = next_period_start(cycle, period, sub_value)
-                    if period in existing:
-                        day = period + timedelta(days=1)
-                        continue
-                    at = random_scheduled_at(
-                        period,
-                        group.start_time or "08:00",
-                        group.end_time or "09:00",
-                        settings.timezone_info,
-                        now=now,
-                    )
-                except ScheduleError as exc:
-                    logger.warning("执行分组 %s 时间无效：%s", group.name, exc)
+            try:
+                period = period_start_for(cycle, local_today, sub_value)
+                if period != local_today:
                     return None
-                if at is None:
-                    day = period + timedelta(days=1)
-                    continue
-                db.add(
-                    ModuleGroupSchedule(
-                        group_id=group.id,
-                        period_start=period,
-                        scheduled_at=at,
-                        status="pending",
-                    )
+                if any(row.period_start == local_today for row in rows):
+                    return None
+                at = random_scheduled_at(
+                    period,
+                    group.start_time or "08:00",
+                    group.end_time or "09:00",
+                    settings.timezone_info,
+                    now=now,
                 )
-                await db.commit()
-                return at
-        return None
+            except ScheduleError as exc:
+                logger.warning("执行分组 %s 时间无效：%s", group.name, exc)
+                return None
+            if at is None:
+                return None
+            db.add(
+                ModuleGroupSchedule(
+                    group_id=group.id,
+                    period_start=period,
+                    scheduled_at=at,
+                    status="pending",
+                )
+            )
+            await db.commit()
+            return at
+
+    def _next_group_plan_at(self, group: ModuleGroup) -> datetime | None:
+        local_now = datetime.now(timezone.utc).astimezone(settings.timezone_info)
+        try:
+            occurrence = next_occurrence(
+                group.repeat_cycle or "daily",
+                local_now.date() + timedelta(days=1),
+                group.repeat_sub_value or "",
+            )
+        except ScheduleError as exc:
+            logger.warning("执行分组 %s 周期配置无效：%s", group.name, exc)
+            return None
+        return datetime.combine(
+            occurrence, GROUP_PLAN_TIME, tzinfo=settings.timezone_info
+        )
+
+    def _schedule_group_plan_job(self, group: ModuleGroup) -> bool:
+        if self._scheduler is None:
+            return False
+        plan_at = self._next_group_plan_at(group)
+        if plan_at is None:
+            return False
+        try:
+            self._scheduler.add_job(
+                self.refresh_group,
+                trigger=DateTrigger(run_date=plan_at),
+                args=[group.id],
+                id=self._group_plan_id(group.id),
+                name=f"执行分组 {group.name} 下期计划",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=300,
+            )
+            return True
+        except Exception:
+            logger.exception("注册执行分组 %s 下期计划任务失败", group.id)
+            return False
 
     async def refresh_group(self, group_id: int) -> bool:
-        """Register the next one-shot execution-group job."""
+        """Refresh current execution and the next-day 00:05 plan job."""
         from .module_groups import is_group_executing
 
         if is_group_executing(group_id):
@@ -630,8 +674,11 @@ class SchedulerService:
         if group is None or group.type != GROUP_TYPE_EXECUTION:
             return False
         run_at = await self._next_group_run_at(group)
-        if run_at is None or self._scheduler is None:
+        plan_scheduled = self._schedule_group_plan_job(group)
+        if self._scheduler is None:
             return False
+        if run_at is None:
+            return plan_scheduled
         self._scheduler.add_job(
             self._run_group,
             trigger=DateTrigger(run_date=run_at),
