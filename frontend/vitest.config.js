@@ -14,6 +14,7 @@ export default defineConfig({
     exclude: ['tests/**/module-icon.test.mjs', 'tests/**/module-icon-error-wiring.test.mjs',
       'tests/**/unified-timeout-settings.test.mjs', 'tests/**/http-error-message.test.mjs',
       'tests/**/icon-error-message.test.mjs', 'tests/**/version-check.test.mjs',
-      'tests/**/dashboard-upcoming.test.mjs'],
+      'tests/**/dashboard-upcoming.test.mjs',
+      'tests/**/group-schedule.test.mjs'],
   },
 })

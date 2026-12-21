@@ -149,6 +149,7 @@ class ModuleGroupOut(BaseModel):
     last_run_at: datetime | None = None
     last_scheduled_run_at: datetime | None = None
     next_scheduled_at: datetime | None = None
+    executed_today: bool = False
     module_ids: list[int] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime

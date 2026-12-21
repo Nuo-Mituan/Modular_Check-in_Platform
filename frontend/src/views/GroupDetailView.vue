@@ -26,6 +26,7 @@
               <el-icon><Calendar /></el-icon>
               {{ describeSchedule(group.start_time, group.end_time, group.repeat_cycle, group.repeat_sub_value) }}
               <strong v-if="group.next_scheduled_at">· 本期执行时间 {{ formatDateTime(group.next_scheduled_at) }}</strong>
+              <span v-else-if="group.executed_today">· 本期已执行</span>
               <span v-else>· 本期执行时间尚未生成</span>
             </p>
           </div>
@@ -50,7 +51,7 @@
       <StatCard label="最近失败" :value="group.failed_count || 0" tone="amber">
         <template #icon><el-icon><Warning /></el-icon></template>
       </StatCard>
-      <StatCard label="下次执行" :value="group.next_scheduled_at ? formatShortDateTime(group.next_scheduled_at) : '未安排'" tone="sky">
+      <StatCard label="下次执行" :value="nextExecutionValue" tone="sky">
         <template #icon><el-icon><Timer /></el-icon></template>
       </StatCard>
     </section>
@@ -142,7 +143,7 @@
           </el-form-item>
           <el-form-item label="本期执行时间">
             <div class="current-schedule-row">
-              <strong>{{ group.next_scheduled_at ? formatDateTime(group.next_scheduled_at) : '尚未生成' }}</strong>
+              <strong>{{ group.next_scheduled_at ? formatDateTime(group.next_scheduled_at) : group.executed_today ? '已执行' : '尚未生成' }}</strong>
               <el-button size="small" :loading="regenerating" @click="regenerateSchedule">
                 <el-icon><Refresh /></el-icon>重新生成
               </el-button>
@@ -174,6 +175,7 @@ import StatusTag from '@/components/StatusTag.vue'
 import { groupsApi, modulesApi } from '@/api'
 import { formatDateTime, formatShortDateTime, timeFromNow } from '@/utils/format'
 import { describeSchedule } from '@/utils/schedule'
+import { groupNextExecutionValue } from '@/utils/groupSchedule'
 
 const route = useRoute()
 const router = useRouter()
@@ -190,6 +192,9 @@ const selectedToAdd = ref([])
 const settingsForm = reactive({ name: '', description: '', iconId: null, startTime: '08:00', endTime: '09:00', repeatCycle: 'daily', repeatSubValue: '', pushUnified: false, pushIndependent: false })
 
 const members = computed(() => group.value.modules || [])
+const nextExecutionValue = computed(() =>
+  groupNextExecutionValue(group.value, formatShortDateTime),
+)
 const availableModules = computed(() => allModules.value.filter((item) => !members.value.some((m) => m.id === item.id)))
 
 async function load() {

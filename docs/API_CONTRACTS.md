@@ -110,6 +110,7 @@
 ### 分组展示字段
 
 - 分组对象新增 `description`、`module_ids`、`next_scheduled_at`。
+- 分组对象新增 `executed_today`：执行分组当天已执行过时为 true，前端“下次执行”在暂无下一期计划时显示“已执行”。
 - 模块目录一级列表在前端排除 `module_ids` 中已归组的模块。
 
 ### 模块分组归属字段

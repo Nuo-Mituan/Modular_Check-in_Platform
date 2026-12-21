@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import HTTPException
@@ -129,6 +129,20 @@ def _icon_payload(module: Module | None) -> dict[str, Any] | None:
     }
 
 
+def _executed_today(group: ModuleGroup) -> bool:
+    if group.type != GROUP_TYPE_EXECUTION:
+        return False
+    now = datetime.now(settings.timezone_info)
+    for value in (group.last_run_at, group.last_scheduled_run_at):
+        if value is None:
+            continue
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        if value.astimezone(settings.timezone_info).date() == now.date():
+            return True
+    return False
+
+
 async def group_summary(db: AsyncSession, group: ModuleGroup) -> dict[str, Any]:
     members = await _member_modules(db, group)
     modules = [module for _, module in members]
@@ -175,6 +189,7 @@ async def group_summary(db: AsyncSession, group: ModuleGroup) -> dict[str, Any]:
         "failed_count": failed_count,
         "last_run_at": group.last_run_at,
         "last_scheduled_run_at": group.last_scheduled_run_at,
+        "executed_today": _executed_today(group),
         "created_at": group.created_at,
         "updated_at": group.updated_at,
     }

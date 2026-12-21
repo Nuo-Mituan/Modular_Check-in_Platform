@@ -1006,8 +1006,8 @@ async def test_timeout_failure_on_failed_batch_is_idempotent() -> None:
     await init_db()
     async with SessionLocal() as db:
         batch = PushBatch(
-            cycle_id="2026-12-20",
-            idempotency_key="unified:2026-12-20",
+            cycle_id="2099-12-20",
+            idempotency_key="unified:2099-12-20",
             status="failed",
             expected_count=1,
         )
@@ -1036,7 +1036,7 @@ async def test_flush_releases_cycle_lock_during_http(monkeypatch) -> None:
 
     await init_db()
     await _disable_pool_modules()
-    cycle = "2026-12-21"
+    cycle = "2099-12-21"
     module = _module(cycle="daily")
     await _add_modules(module)
     await push_pool.ensure_batch(cycle)
