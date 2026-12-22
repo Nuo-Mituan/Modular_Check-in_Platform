@@ -1,11 +1,10 @@
-# 签到云台 · Daily Check-in Platform
+# 签到云台 · Modular Check-in Platform
 
-> ## v1.0.6 Release
+> ## v1.1.3
 >
-> 本次 v1.0.6 版本包含统一环形日志、AES-256-GCM v2 安全基础、推送驱动与独立/统一推送、
-> 开发者模式，以及模块图标系统。v1.0.6 移除模块 SVG 图标支持（`.svg` 返回 415），
-> 图标支持集统一为 PNG/JPG/JPEG/WebP/ICO；图标错误新增稳定 `code` 字段。
+> v1.1.3 将运行概览的最近记录调整为最近失败。
 >
+> - 变更说明：[docs/RELEASE_NOTES_v1.1.3.md](docs/RELEASE_NOTES_v1.1.3.md)
 > - 发布与变更管制：[docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md)
 > - Docker 验证 SOP：[docs/DOCKER_GATE_SOP.md](docs/DOCKER_GATE_SOP.md)
 > - 统一推送：[docs/UNIFIED_PUSH.md](docs/UNIFIED_PUSH.md)
@@ -25,7 +24,9 @@
 > v1.0.4（周期子选项、未认证页面隐私）见
 > [docs/ITERATION4_CHANGES.md](docs/ITERATION4_CHANGES.md)；
 > v1.0.5（安全基础、环形日志、推送重构、开发者模式、模块图标）见
-> [docs/ITERATION6_CHANGES.md](docs/ITERATION6_CHANGES.md)。
+> [docs/ITERATION6_CHANGES.md](docs/ITERATION6_CHANGES.md)；
+> v1.0.7（发布清单、版本接口、模块图标与质量门禁）见
+> [docs/RELEASE_NOTES_v1.0.7.md](docs/RELEASE_NOTES_v1.0.7.md)。
 
 <p align="center">
   <img src="docs/screenshots/dashboard.png" width="49%" alt="运行概览" />
@@ -60,9 +61,14 @@
 
 ## 核心特性
 
+- **Chrome 版本同步**：用户设置页维护全局 Chrome 主版本号（默认 156，范围 1-999）；
+  `e-hentai` / `ikuuu_vpn` 等声明 `chrome_version` 的模块可开启同步 Switch，
+  全局更新时自动覆盖并保存模块参数；关闭 Switch 保留当前模块值。无该参数的模块显示 disabled。
 - **多源模块图标**：支持 Emoji、本地 PNG/JPG/WebP/ICO、Base64 Data URI、HTTPS URL；本地栅格图标自动转 RGBA PNG 保留透明通道，非法或加载失败统一降级为 ⚠️。
 - **模块热插拔**：上传 ZIP 或把模块目录放进 `modules/` 后点击扫描，无需重启服务；
   支持 `directory_name` 物理目录名与 `legacy_key` 目录迁移，API key 与磁盘目录解耦。
+- **下载模块共享目录**：平台提供 `/app/down`（本地 `down/`），按 `PUID` 权限读写并挂载持久化 volume；
+  模块使用 `DOWN_DIR/<module_key>/` 保存下载文件。
 - **自动渲染参数表单**：模块通过 `config.json` 声明 `text / textarea / password / select / switch / number` 参数。
 - **参数加密存储**：AES-256-GCM v2（HKDF-SHA256 派生密钥、AAD 绑定模块/账号），旧 Fernet 密文透明升级。
 - **随机时间调度**：为每个模块设置 `HH:mm` 时间窗与每日 / 每周 / 每月15日 / 每月 / 每年周期；
@@ -85,7 +91,7 @@
 - **系统运维**：系统日志、日志保留设置、推送历史/批次、诊断指标 `/api/system/metrics` 与
   Prometheus `/metrics`；支持运行中查看调度器状态。
 - **Docker 一键部署**：多阶段构建，前端与后端打包进同一个轻量镜像；入口脚本按 `PUID`/`PGID`
-  修复挂载目录权限后降权运行，`data/`、`logs/` 使用 700 权限，数据通过 volume 持久化。
+  修复挂载目录权限后降权运行，`data/`、`logs/`、`down/` 使用 700 权限，数据通过 volume 持久化。
 - **内置示例模块**：两个不访问真实接口的演示模块，覆盖所有参数类型与相对导入。
 - **进阶模块模板**：多账号标准入口，演示 Cookie 过期检测、自动刷新、退避重试与平台推送接入。
 - **部署验证脚本**：一条命令在隔离环境中验证 Docker 构建、启动、随机调度、多账号、推送配置与核心 API。
@@ -104,11 +110,12 @@
 ### 1. 准备目录
 
 ```bash
-cd daily-checkin-platform
+cd modular-check-in-platform
 
-mkdir -p data logs modules
+mkdir -p data logs modules down
 cp .env.example .env        # 可选：修改端口；ADMIN_PASS 留空则自动生成随机密码
-# PUID/PGID 默认 10001；入口脚本会 chown data/logs/modules 后降权
+# PUID/PGID 默认 10001；构建时映射为 APP_UID/APP_GID，
+# 镜像内创建 app 用户；入口脚本会 chown data/logs/modules/down 后降权
 ```
 
 ### 2. 构建并启动
@@ -128,7 +135,7 @@ docker compose logs -f checkin-platform
 ```text
 调度器已启动，时区=Asia/Shanghai
 模块同步完成：新增 2，更新 0，异常 0
-签到云台 v1.0.6 启动完成 | 模块 2 | 已排程 0 | 时区 Asia/Shanghai
+签到云台 v1.0.7 启动完成 | 模块 2 | 已排程 0 | 时区 Asia/Shanghai
 ```
 
 ### 3. 访问
@@ -174,7 +181,7 @@ chmod +x verify_docker.sh
 脚本会：
 
 1. 使用独立的 Compose 项目名、容器名、镜像名和随机端口；
-2. 在临时目录中复制示例模块，不修改你的 `data/`、`logs/`、`modules/`；
+2. 在临时目录中复制示例模块，不修改你的 `data/`、`logs/`、`modules/`、`down/`；
 3. 执行 `docker compose build` 并启动容器；
 4. 调用 `/api/health`；
 5. 使用随机管理员密码登录，验证未认证隔离、用户名/密码、随机时间与五种周期、
@@ -215,7 +222,7 @@ python3 scripts/verify_api.py --password <首次生成的随机密码>
 ## 目录结构
 
 ```text
-daily-checkin-platform/
+modular-check-in-platform/
 ├── backend/
 │   ├── app/
 │   │   ├── main.py                 # FastAPI 入口、lifespan、静态文件托管
@@ -243,7 +250,6 @@ daily-checkin-platform/
 │   │   └── services/
 │   │       ├── scheduler.py        # plan / exec / fallback 一次性任务
 │   │       ├── schedules.py        # 本期计划生成、兜底、状态机
-│   │       ├── module_retries.py   # 模块网络超时重试与截止时间
 │   │       ├── execution.py        # 多账号串行、间隔、汇总、推送
 │   │       ├── push.py             # 内置推送渠道
 │   │       ├── push_pool.py        # 统一批次、flush、补发
@@ -284,6 +290,8 @@ daily-checkin-platform/
 │       ├── config.json
 │       ├── main.py
 │       └── utils.py
+├── down/                            # 下载模块共享目录（运行时内容不入库）
+│                                   # 注意：release payload 不包含 modules/ 与 down/
 ├── templates/
 │   └── advanced_checkin/           # 进阶模板：多账号入口、Cookie 刷新、重试
 │       ├── config.json
@@ -298,6 +306,8 @@ daily-checkin-platform/
 │   ├── PRODUCTION_SECURITY.md      # 内网部署安全指南
 │   ├── BACKUP_AND_MIGRATION.md     # 备份、恢复与迁移
 │   ├── UNIFIED_PUSH.md             # 统一推送说明
+│   ├── V1.0.8_CHROME_SYNC.md       # Chrome 版本全局同步与模块 Switch 说明
+│   ├── RELEASE_NOTES_v1.0.8.md     # v1.0.8 变更说明
 │   ├── playbooks/                  # 状态机重构 Playbook 与团队赋能材料
 │   ├── runbooks/                   # 金丝雀发布与回滚检查清单
 │   └── screenshots/
@@ -318,6 +328,7 @@ data/checkin.db          # SQLite 数据库
 data/.secret_key         # 自动生成的密钥（未配置 SECRET_KEY 时）
 modules/<directory_name>/ # 模块物理目录；未设置时回退为 API key
 logs/executions/<key>/    # 执行日志文件镜像，按 API key 分组
+down/<module_key>/        # 下载模块共享目录（带下载功能的模块使用）
 ```
 
 ---
@@ -332,6 +343,7 @@ logs/executions/<key>/    # 执行日志文件镜像，按 API key 分组
 - 连续输错当前密码会触发临时限流；登录失败统一提示「用户名或密码错误」。
 - 修改密码后强制退出，需要使用新密码重新登录。
 - 同一页面可配置全局推送渠道与消息模板。
+- 「Chrome 版本」可设置全局主版本号（1-999）；开启模块同步后，保存全局值会覆盖并保存对应模块的 `chrome_version`，模块 UA 始终读取自身参数。
 
 ### 签到模块列表
 
@@ -354,6 +366,7 @@ logs/executions/<key>/    # 执行日志文件镜像，按 API key 分组
 - 周期子选项：每周选择周一至周日；每月选择 1–28 日；每年选择月-日（2 月 29 日仅闰年执行）。
 - 页面展示「本次执行时间」与状态；可手动「重新生成」。
 - 模块页提供「启用推送」开关，推送内容由全局模板渲染。
+- 模块页统一显示「同步全局 Chrome 版本」Switch：仅当 `params` 声明 `chrome_version` 时可用；开启后输入框只读，关闭后恢复独立编辑并保留当前值。
 - 保存后若时间窗 / 周期变化，会取消旧计划并立即生成本期新时间。
 - 「使用模块默认时间窗」可恢复 `config.json` 的 `default_*` 值。
 
@@ -427,13 +440,6 @@ python3 scripts/check_icon_alpha.py --base64 'data:image/x-icon;base64,AAABAAEAE
 - 执行结束后自动刷新模块状态与执行记录。
 - 同一模块同一时间只允许一个执行实例；重复触发会提示正在执行。
 - 多账号执行会按顺序输出 `[账号 1/N]` … `[账号 N/N]`，账号之间显示随机等待，自动隐藏完整凭据。
-
-### 网络超时自动重试
-
-- 已启用模块的定时或手动执行因「连接超时」「请求超时」失败时，从本次结束起等待 1 小时再试。持续超时就继续重试，成功或变为其他错误时停止。多账号只重试超时的账号。
-- 未开启统一推送的模块可以跨天重试。开启统一推送后，只在当天「推送中心 → 超时推送兜底」的时间前启动重试（默认 23:30）。例如 21:45 超时会在 22:45 重试，若仍超时，23:45 已超过截止时间，便不再重试。
-- 执行日志会显示下次重试时间，执行记录可按「超时重试」筛选。等待期间可以手动执行，新的正式执行会取代旧重试。禁用或删除模块会取消重试；开发者测试不参与。
-- 自动重试后模块整体成功时，系统会删除本轮之前仅因网络超时失败的执行记录和日志正文。仪表盘同步更新统计。若重试仍失败或已到截止时间，失败记录会保留。
 
 ### 执行记录
 
@@ -667,10 +673,12 @@ async def run(params: dict[str, Any]) -> dict[str, Any]:
 | `PUSH_REQUEST_RETRY_SECONDS` | `0.8` | 单次请求重试间隔（秒）。 |
 | `PUSH_RESPONSE_MAX_CHARS` | `4000` | 推送响应记录截断长度。 |
 | `PUSH_DRIVER_MAX_VERSIONS` | `5` | 每个自定义驱动保留的最大版本数。 |
-| `PUID` / `PGID` | `10001` | 容器入口修复挂载目录权限后降权使用的 UID/GID。 |
+| `PUID` / `PGID` | `10001` | 容器入口修复挂载目录权限后降权使用的 UID/GID；Compose 构建参数 `APP_UID`/`APP_GID` 默认同步此值。 |
 | `DATA_DIR` | `./data` | 数据库与密钥目录；容器内为 `/app/data`。 |
 | `MODULES_DIR` | `./modules` | 模块目录；容器内为 `/app/modules`。 |
 | `LOGS_DIR` | `./logs` | 文件日志/旧日志目录；容器内为 `/app/logs`。 |
+| `DOWN_DIR` | `./down` | 下载模块共享目录；容器内为 `/app/down`。 |
+| `DOWN_DIR_HOST` | `./down` | Compose 挂载到 `/app/down` 的宿主机路径。 |
 | `FRONTEND_DIR` | `./frontend/dist` | 前端构建产物目录；容器内为 `/app/static`。 |
 | `DATABASE_URL` | SQLite | 可选的自定义数据库 URL（需安装对应异步驱动）。 |
 | `CORS_ORIGINS` | 空 | 逗号分隔的额外允许来源，同源部署不需要配置。 |
@@ -692,7 +700,7 @@ async def run(params: dict[str, Any]) -> dict[str, Any]:
 
 ## 本地开发
 
-### 后端（Python 3.11+）
+### 后端（Python 3.13+）
 
 ```bash
 python3 -m venv .venv
@@ -702,7 +710,7 @@ pip install -r backend/requirements-dev.txt
 uvicorn app.main:app --app-dir backend --reload --port 5000
 ```
 
-默认使用项目根目录下的 `data/`、`modules/`、`logs/`，并托管 `frontend/dist/`。
+默认使用项目根目录下的 `data/`、`modules/`、`logs/`、`down/`，并托管 `frontend/dist/`。
 未构建前端时访问 `/` 会返回提示 JSON，但 API 与 `/docs` 仍可用。
 
 ### 前端（Node.js 20+）
@@ -793,7 +801,7 @@ cd frontend && npm run build            # 生产构建验证
 - [ ] SSE 路径关闭代理缓冲（否则实时日志会被延迟）
 - [ ] 合理设置 `LOG_RETENTION_DAYS` 并监控磁盘
 - [ ] 只安装可信模块与自定义推送驱动（代码以服务进程权限执行，非沙箱）
-- [ ] 确认 `PUID` / `PGID` 与宿主机挂载目录权限匹配，`data/`、`logs/` 为 700
+- [ ] 确认 `PUID` / `PGID` 与宿主机挂载目录权限匹配，`data/`、`logs/`、`down/` 为 700
 - [ ] 若公网部署，限制 `/metrics` 抓取来源并关闭不必要的诊断权限
 - [ ] 为环形日志设置合理保留天数与条数/字节上限
 - [ ] 实际演练一次备份恢复
@@ -819,12 +827,14 @@ docker compose stop
 mkdir -p backups
 umask 077
 FILES=(data modules logs)
+# 如需保留下载文件，取消下一行注释：
+# FILES+=(down)
 [[ -f .env ]] && FILES+=(.env)
 tar -czf "backups/checkin-$(date +%Y%m%d-%H%M%S).tar.gz" "${FILES[@]}"
 docker compose start
 ```
 
-`data/`（包含数据库与 `.secret_key`）、`modules/` 与 `.env` 是最关键的内容。
+`data/`（包含数据库与 `.secret_key`）、`modules/`、`down/`（如需要保留下载文件）与 `.env` 是最关键的内容。
 升级前请务必先备份，并保留一份升级前的代码 / commit。
 
 ### 升级
@@ -963,7 +973,7 @@ docker compose up -d
 - 推送重构：内置 + 自定义驱动、驱动热加载/回滚/版本管理、独立推送与统一批次、推送记录/批次摘要、超时兜底。
 - 开发者模式：服务端强制校验，支持隔离的测试执行。
 - 系统日志、日志设置、运行时指标 `/api/system/metrics` 与 Prometheus `/metrics`。
-- Docker 非 root 入口：`PUID`/`PGID` 降权，`data/`/`logs/` 700，SQLite 600。
+- Docker 非 root 入口：`PUID`/`PGID` 降权，`data/`/`logs/`/`down/` 700，SQLite 600。
 - 模块图标系统：Emoji、本地 PNG/JPG/WebP/ICO、Base64、HTTPS URL；栅格图标转 RGBA PNG，路径沙箱/尺寸/Magic Bytes 限制。
 - 模块物理目录名 `directory_name` 与 `legacy_key` 迁移；图标、执行与删除均按物理目录读取。
 - 当前测试矩阵：221 个默认测试、5 个 PBT 契约测试、3 个基准测试；前端生产构建通过。
@@ -1040,8 +1050,8 @@ Cookie 会话登录；写请求还需携带 `X-CSRF-Token`。不再使用 JWT/Be
 
 ## 技术栈
 
-- **后端**：Python 3.11、FastAPI、SQLAlchemy 2（async）、SQLite、APScheduler 3、itsdangerous、cryptography、Pillow、pathlib
-- **前端**：Vue 3、Vite 6、Element Plus、Pinia、Vue Router、Axios、Day.js
+- **后端**：Python 3.13、FastAPI、SQLAlchemy 2（async）、SQLite、APScheduler 3、itsdangerous、cryptography、Pillow、pathlib
+- **前端**：Vue 3、Vite 8、Element Plus、Pinia、Vue Router、Axios、Day.js
 - **部署**：多阶段 Dockerfile、Docker Compose、持久化 volumes、容器健康检查
 
 ---
