@@ -10,9 +10,13 @@ import random
 import time
 import traceback
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
+
+import httpx
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
+from ..contracts import RetryAccount
 from ..crypto import EncryptionContext, ParameterDecryptionError, parameter_cipher
 from ..database import SessionLocal
 from ..models import (
@@ -20,6 +24,7 @@ from ..models import (
     STATUS_RUNNING,
     STATUS_SUCCESS,
     TRIGGER_MANUAL,
+    TRIGGER_RETRY,
     TRIGGER_SCHEDULE,
     TRIGGER_TEST,
     ExecutionLog,
@@ -44,6 +49,16 @@ from .redaction import collect_sensitive_values, redact_text, sensitive_values
 from .capture import OutputCapture, capture_output
 from .hub import hub
 from .lock_registry import KeyLockRegistry
+from .module_retries import (
+    RETRY_TIMEOUT,
+    RetryContext,
+    cancel_retry,
+    claim_retry,
+    clear_resolved_timeouts,
+    is_network_timeout,
+    plan_retry,
+    retry_accounts,
+)
 from .push import send_independent_module
 from .push_pool import record_unified_result
 
@@ -137,7 +152,9 @@ def _track_task(task: asyncio.Task) -> None:
     task.add_done_callback(on_done)
 
 
-async def _create_log(module: Module, trigger: str) -> ExecutionLog:
+async def _create_log(db: AsyncSession, module: Module, trigger: str) -> ExecutionLog:
+    if trigger in {TRIGGER_MANUAL, TRIGGER_SCHEDULE}:
+        await cancel_retry(db, module.id)
     now = utcnow()
     log = ExecutionLog(
         module_id=module.id,
@@ -180,7 +197,7 @@ async def _launch_execution(module_id: int, trigger: str) -> int:
                 raise ExecutionRejectedError(
                     f"模块当前不可执行：{module.load_error}。请修复模块文件后重新扫描。"
                 )
-            log = await _create_log(module, trigger)
+            log = await _create_log(db, module, trigger)
             db.add(log)
             await db.commit()
             await db.refresh(log)
@@ -199,7 +216,7 @@ async def _launch_execution(module_id: int, trigger: str) -> int:
             lock.release()
 
 
-async def run_scheduled(module_id: int, *, suppress_push: bool = False) -> int | None:
+async def run_scheduled(module_id: int, *, timeout_retry: bool = False) -> int | None:
     """Scheduled entry point. Skips when the module is disabled or already running."""
     lock = _lock_for(module_id)
     if lock.locked():
@@ -207,12 +224,22 @@ async def run_scheduled(module_id: int, *, suppress_push: bool = False) -> int |
         return None
     await lock.acquire()
     handed_off = False
+    trigger = TRIGGER_RETRY if timeout_retry else TRIGGER_SCHEDULE
+    retry = None
     try:
         async with SessionLocal() as db:
             module = await db.get(Module, module_id)
             if module is None or not module.enabled or module.load_error:
+                if timeout_retry:
+                    await cancel_retry(db, module_id)
+                    await db.commit()
                 return None
-            log = await _create_log(module, TRIGGER_SCHEDULE)
+            if timeout_retry:
+                retry = await claim_retry(db, module, utcnow())
+                if retry is None:
+                    await db.commit()
+                    return None
+            log = await _create_log(db, module, trigger)
             db.add(log)
             await db.commit()
             await db.refresh(log)
@@ -221,14 +248,7 @@ async def run_scheduled(module_id: int, *, suppress_push: bool = False) -> int |
 
         hub.begin(log_id)
         handed_off = True
-        await _execute(
-            module_id,
-            log_id,
-            started_at,
-            TRIGGER_SCHEDULE,
-            module.key,
-            suppress_push=suppress_push,
-        )
+        await _execute(module_id, log_id, started_at, trigger, module.key, retry)
         return log_id
     finally:
         if not handed_off and lock.locked():
@@ -393,6 +413,7 @@ def _write_execution_header(
     trigger_label = {
         TRIGGER_MANUAL: "手动执行",
         TRIGGER_SCHEDULE: "定时执行",
+        TRIGGER_RETRY: "超时重试",
         TRIGGER_TEST: "手动测试",
     }.get(trigger, "执行")
     capture.writeline("=" * 68)
@@ -411,7 +432,7 @@ async def _run_one_account(
     total: int,
     account: dict[str, object],
     capture: OutputCapture,
-    timeout: int | None,
+    deadline: datetime | None = None,
 ) -> tuple[AccountResult, bool]:
     display = str(account.get("display") or "未提供账号标识")
     capture.writeline("-" * 68)
@@ -427,15 +448,32 @@ async def _run_one_account(
     cancelled = False
     try:
         runner = load_runner(module_key, module_directory)
+        timeout = float(settings.module_timeout)
+        if deadline is not None:
+            timeout = min(timeout, (deadline - utcnow()).total_seconds())
         raw_result = await asyncio.wait_for(
             _invoke_run(runner.run, account["params"]),  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-            timeout=None if timeout == 0 else timeout,
+            timeout=timeout,
         )
         success, message, extra = _normalize_result(raw_result)
+        if not success and isinstance(raw_result, dict):
+            error = raw_result.get("error")
+            if isinstance(error, str):
+                error_text = error[:4000]
         if extra:
             capture.writeline(f"[返回数据] {extra}")
-    except asyncio.TimeoutError:
-        message = f"账号执行超时（超过 {timeout} 秒）"
+    except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout) as exc:
+        reason = "连接超时" if isinstance(exc, httpx.ConnectTimeout) else "请求超时"
+        message = f"{reason}（{type(exc).__name__}）"
+        error_text = message
+        capture.writeline(f"[错误] {message}")
+    except asyncio.TimeoutError as exc:
+        if deadline is not None and utcnow() >= deadline:
+            message = "已到统一推送兜底时间，停止重试"
+        elif is_network_timeout(str(exc)):
+            message = str(exc)
+        else:
+            message = f"账号执行超时（超过 {settings.module_timeout} 秒）"
         error_text = message
         capture.writeline(f"[错误] {message}")
     except asyncio.CancelledError:
@@ -461,10 +499,6 @@ async def _run_one_account(
     duration_ms = int((time.perf_counter() - account_started) * 1000)
     if cancelled:
         message = "执行被取消"
-    # Still inside the outer sensitive_values context: persist/SSE/push later
-    # only see this already-redacted text.
-    message = redact_text(message)
-    error_text = redact_text(error_text)
     capture.writeline(
         f"[账号 {index}/{total}] {'成功' if success else '失败'} · "
         f"{message}（{duration_ms} ms）"
@@ -475,12 +509,40 @@ async def _run_one_account(
             account_id=str(account.get("id") or ""),
             display=display,
             success=success,
-            message=message,
+            message=redact_text(message),
             duration_ms=duration_ms,
-            error=error_text,
+            error=redact_text(error_text),
         ),
         cancelled,
     )
+
+
+def _prepare_accounts(
+    accounts: list[dict[str, object]], retry: RetryContext | None
+) -> tuple[dict[int, AccountResult], list[tuple[int, dict[str, object]]]]:
+    """Keep the last result until the account is retried, even if the cutoff intervenes."""
+    if retry is None:
+        return {}, list(enumerate(accounts, start=1))
+    results: dict[int, AccountResult] = {}
+    pending = []
+    for index, account in enumerate(accounts, start=1):
+        account_id = str(account["id"])
+        previous = retry.accounts.get(account_id)
+        if previous is None:  # Added since the original run.
+            continue
+        results[index] = AccountResult(
+            index=index,
+            account_id=account_id,
+            display=str(account["display"]),
+            success=previous["status"] == STATUS_SUCCESS,
+            message=previous["message"],
+            duration_ms=0,
+        )
+        if previous["status"] == RETRY_TIMEOUT:
+            pending.append((index, account))
+    if not pending:
+        raise ExecutionRejectedError("待重试账号已移除，取消本次重试")
+    return results, pending
 
 
 async def _run_accounts(
@@ -488,32 +550,47 @@ async def _run_accounts(
     module_directory: str | None,
     accounts: list[dict[str, object]],
     capture: OutputCapture,
-    timeout: int | None,
+    retry: RetryContext | None = None,
 ) -> tuple[list[AccountResult], bool]:
-    results: list[AccountResult] = []
-    total = len(accounts)
-    for index, account in enumerate(accounts, start=1):
+    results, pending = _prepare_accounts(accounts, retry)
+    deadline = retry.deadline if retry else None
+    if retry:
+        capture.writeline(f"本次重试 {len(pending)} 个账号")
+        for previous in results.values():
+            if previous.success:
+                capture.writeline(
+                    f"[账号 {previous.index}/{len(accounts)}] {previous.display} · "
+                    f"沿用成功结果：{previous.message}"
+                )
+    cancelled = False
+    for position, (index, account) in enumerate(pending):
+        if deadline is not None and utcnow() >= deadline:
+            capture.writeline("已到统一推送兜底时间，停止重试剩余账号")
+            break
         result, cancelled = await _run_one_account(
             module_key=module_key,
             module_directory=module_directory,
             index=index,
-            total=total,
+            total=len(accounts),
             account=account,
             capture=capture,
-            timeout=timeout,
+            deadline=deadline,
         )
-        results.append(result)
+        results[index] = result
         if cancelled:
-            return results, True
-        if index < total:
+            break
+        if position + 1 < len(pending):
             delay = random.SystemRandom().uniform(
                 settings.account_interval_min_seconds,
                 settings.account_interval_max_seconds,
             )
+            if deadline is not None and utcnow() + timedelta(seconds=delay) >= deadline:
+                capture.writeline("下一个账号将超过统一推送兜底时间，停止重试")
+                break
             if delay > 0:
                 capture.writeline(f"等待 {delay:.0f} 秒后执行下一个账号 …")
                 await asyncio.sleep(delay)
-    return results, False
+    return list(results.values()), cancelled
 
 
 def _cancelled_outcome(results: list[AccountResult], total: int) -> ExecutionOutcome:
@@ -529,7 +606,7 @@ def _cancelled_outcome(results: list[AccountResult], total: int) -> ExecutionOut
 
 
 async def _perform(
-    module_id: int, trigger: str, capture: OutputCapture
+    module_id: int, trigger: str, capture: OutputCapture, retry: RetryContext | None = None
 ) -> ExecutionOutcome:
     module, context = await _load_execution_module(module_id)
     module_key, module_name = module.key, module.name
@@ -559,8 +636,7 @@ async def _perform(
                 capture.writeline(f"模式：单账号 · {accounts[0]['display']}")
             capture.writeline("")
             results, cancelled = await _run_accounts(
-                module_key, module_directory, accounts, capture,
-                module.execution_timeout_seconds if module.execution_timeout_seconds is not None else 300,
+                module_key, module_directory, accounts, capture, retry
             )
             if cancelled:
                 return _cancelled_outcome(results, total)
@@ -572,7 +648,7 @@ async def _perform(
             return ExecutionOutcome(
                 status=status,
                 message=message,
-                total_accounts=total,
+                total_accounts=len(results),
                 success_accounts=ok_count,
                 failed_accounts=failed_count,
                 account_results=results,
@@ -633,44 +709,14 @@ def _push_payload(outcome: ExecutionOutcome) -> dict[str, object]:
     }
 
 
-async def _record_unified_completion(
-    module_id: int, outcome: ExecutionOutcome, trigger: str
-) -> None:
-    """Submit a scheduled module completion to the unified pool immediately.
-
-    This is deliberately separate from notification rendering so a push
-    template/config failure cannot prevent the pool row from being written.
-    """
-    if trigger != TRIGGER_SCHEDULE:
-        return
-    try:
-        async with SessionLocal() as db:
-            module = await db.get(Module, module_id)
-            if module is None or not bool(module.push_unified):
-                return
-            from .module_groups import execution_group_for_module
-
-            if await execution_group_for_module(db, module_id) is not None:
-                return
-        details = _push_payload(outcome).get("details", "")
-        await record_unified_result(
-            module_id,
-            status=outcome.status,
-            message=outcome.message,
-            details=details,
-            trigger=trigger,
-        )
-    except Exception:
-        logger.exception("写入统一推送池失败（模块 %s）", module_id)
-
-
 async def _send_execution_notification(
-    module_id: int, outcome: ExecutionOutcome, duration_ms: int, trigger: str
+    module_id: int,
+    outcome: ExecutionOutcome,
+    duration_ms: int,
+    trigger: str,
+    *,
+    cycle_id: str | None = None,
 ) -> None:
-    # Manual "run now" is intentionally silent: only scheduled executions
-    # may contribute to unified batches or send independent notifications.
-    if trigger == TRIGGER_MANUAL:
-        return
     payload = {
         key: redact_text(value) for key, value in _push_payload(outcome).items()
     }
@@ -680,10 +726,6 @@ async def _send_execution_notification(
         async with SessionLocal() as db:
             module = await db.get(Module, module_id)
             if module is None:
-                return
-            from .module_groups import execution_group_for_module
-
-            if await execution_group_for_module(db, module_id) is not None:
                 return
             push_unified = bool(module.push_unified)
             push_independent = bool(module.push_independent)
@@ -697,6 +739,14 @@ async def _send_execution_notification(
         if push_unified:
             if push_independent:
                 logger.info("模块 %s 同时开启两种推送，统一推送优先", module_id)
+            await record_unified_result(
+                module_id,
+                status=outcome.status,
+                message=outcome.message,
+                details=payload.get("details", ""),
+                trigger=trigger,
+                cycle_id=cycle_id,
+            )
             return
         if push_independent or legacy_enabled:
             result = await send_independent_module(
@@ -716,15 +766,14 @@ async def _execute(
     started_at: datetime,
     trigger: str,
     module_key: str = "unknown",
-    *,
-    suppress_push: bool = False,
+    retry: RetryContext | None = None,
 ) -> None:
     capture = OutputCapture(hub, log_id, settings.log_max_chars, module_key)
     started_perf = time.perf_counter()
     outcome = ExecutionOutcome(STATUS_FAILED, "执行异常终止")
     cancelled = False
     try:
-        outcome = await _perform(module_id, trigger, capture)
+        outcome = await _perform(module_id, trigger, capture, retry)
         cancelled = outcome.cancelled
     except asyncio.CancelledError:
         outcome = ExecutionOutcome(STATUS_FAILED, "执行被取消（服务正在关闭）", True)
@@ -741,6 +790,12 @@ async def _execute(
             f"结束时间：{datetime.now(settings.timezone_info):%Y-%m-%d %H:%M:%S}  ·  用时 {duration_ms} ms"
         )
         finished_at = utcnow()
+        # Keep the original business date throughout the retry chain, even across restarts.
+        cycle_id = (
+            retry.cycle_id
+            if retry
+            else started_at.astimezone(settings.timezone_info).date().isoformat()
+        )
         # A ring write can fail while SQLite is under extreme lock pressure.
         # Preserve the in-memory capture as an emergency legacy fallback rather
         # than silently losing the only copy of the execution body.
@@ -748,7 +803,7 @@ async def _execute(
             redact_text(capture.getvalue()) if capture.ring_failed else ""
         )
         try:
-            await _finalize(
+            retry_at = await _finalize(
                 log_id=log_id,
                 module_id=module_id,
                 status=outcome.status,
@@ -756,7 +811,13 @@ async def _execute(
                 output=fallback_output,
                 finished_at=finished_at,
                 duration_ms=duration_ms,
+                accounts=retry_accounts(outcome, trigger),
+                cycle_id=cycle_id,
+                retry_group_id=retry.retry_group_id if retry else None,
             )
+            if retry_at is not None:
+                local_time = retry_at.astimezone(settings.timezone_info)
+                capture.writeline(f"[超时重试] 下次执行时间：{local_time:%Y-%m-%d %H:%M:%S}")
         except asyncio.CancelledError:
             cancelled = True
             logger.warning("保存执行结果时任务被取消（log_id=%s）", log_id)
@@ -766,10 +827,9 @@ async def _execute(
             hub.finish(
                 log_id, outcome.status, redact_text(outcome.message), duration_ms
             )
-            if not cancelled and not suppress_push:
-                await _record_unified_completion(module_id, outcome, trigger)
+            if not cancelled:
                 await _send_execution_notification(
-                    module_id, outcome, duration_ms, trigger
+                    module_id, outcome, duration_ms, trigger, cycle_id=cycle_id if retry else None
                 )
         finally:
             lock = _module_locks.get(module_id)
@@ -787,27 +847,28 @@ async def _finalize(
     output: str,
     finished_at: datetime,
     duration_ms: int,
-) -> str:
+    accounts: dict[str, RetryAccount] | None = None,
+    cycle_id: str | None = None,
+    retry_group_id: str | None = None,
+) -> datetime | None:
     async with SessionLocal() as db:
         log = await db.get(ExecutionLog, log_id)
-        module_key = "unknown"
+        retry_at = None
         if log is not None:
-            module_key = log.module_key
             log.status = status
             log.message = redact_text(message)
-            # TD-19b: execution_logs.output has been removed; output lives
-            # only in ring_logs. A non-empty output means ring persistence
-            # failed; keep a visible warning instead of silently losing it.
-            if output:
-                log.message = redact_text(
-                    f"{message or ''}\n[警告] 日志存储失败，完整输出可能缺失"
-                ).strip()
-                logger.error("执行日志 ring 写入失败，输出未落库 log_id=%s", log_id)
+            # Full execution output lives in ring_logs keyed by ref_id.  Only
+            # the emergency fallback path above ever writes execution_logs.
+            log.output = redact_text(output) if output else None
             log.finished_at = finished_at
             log.duration_ms = duration_ms
+            if retry_group_id:
+                await clear_resolved_timeouts(db, log, retry_group_id)
         module = await db.get(Module, module_id)
         if module is not None:
             module.last_status = status
             module.last_message = redact_text((message or "")[:2000])
+            if accounts and cycle_id and log is not None:
+                retry_at = await plan_retry(db, module, log, accounts, cycle_id, retry_group_id)
         await db.commit()
-        return module_key
+        return retry_at

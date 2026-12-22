@@ -63,6 +63,7 @@
         >
           <el-option label="全部方式" value="" />
           <el-option label="定时执行" value="schedule" />
+          <el-option label="超时重试" value="retry" />
           <el-option label="手动执行" value="manual" />
           <el-option label="测试执行" value="test" />
         </el-select>

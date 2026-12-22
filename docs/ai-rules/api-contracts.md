@@ -58,16 +58,13 @@
 - `POST /api/modules/upload` 仅接收 ZIP，没有独立的 multipart `icon` 字段；图标是模块目录内的文件，
   由 `config.json` 的 `icon` 相对路径引用。
 - `GET /api/modules/icon?key=<key>&path=icon.jpg` 公开读取模块物理目录内的图标；`key` 1–80 字符，`path` 默认 `icon.ico`、最长 255 字符。
-- 允许扩展名：`.ico` / `.png` / `.jpg` / `.jpeg` / `.gif` / `.webp` / `.svg`；SVG Data URI 仍不支持。
+- 允许扩展名：`.ico` / `.png` / `.jpg` / `.jpeg` / `.webp`；`.svg` 已停止支持。
 - 路径型资源没有 Content-Type 输入；校验方式是“扩展名 + 文件魔数”一致性：
-  PNG `89 50 4E 47`、JPEG `FF D8 FF`、GIF `GIF87a/89a`、WebP `RIFF....WEBP`、ICO `00 00 01 00`；
-  `.svg` 校验 XML 根节点为 `<svg>`。扩展名与真实格式不一致、或魔数不识别的返回 415。
-- SVG 文件必须先用 `defusedxml` 解析（禁止 DTD/实体/外部引用），并拒绝 script、foreignObject、
-  事件处理后缀 `on*`、外部 `href/src`、外部 CSS `url()`/`@import` 等；通过 `resvg-py` 栅格化为 PNG。
-  上传 ZIP 内的 `.svg` 同样要经过净化校验。
+  PNG `89 50 4E 47`、JPEG `FF D8 FF`、WebP `RIFF....WEBP`、ICO `00 00 01 00`。
+  扩展名与真实格式不一致、或魔数不识别的返回 415；`.svg` 返回 415 并提示改用 PNG。
 - 后端再通过 Pillow 解码/尺寸校验；不宣称 MIME 白名单，因为该接口不接收 MIME 头。
-- 本地文件与上传 SVG 输入上限 64KB（远程图标遵循 `remote_icon_max_bytes`，默认 256KB）、解码像素上限 1024×1024；超限返回 413。
-- PNG/JPEG/GIF/WebP/ICO/SVG 输出统一为 `image/png`；不存在 `image/svg+xml` 响应。
+- 单文件上限 64KB、解码像素上限 1024×1024；超限返回 413。
+- PNG/JPEG/WebP/ICO 输出统一为 `image/png`；不存在 `image/svg+xml` 响应。
 - 响应统一带 `X-Content-Type-Options: nosniff`、`ETag` 与
   `Cache-Control: public, max-age=86400, must-revalidate`，支持 `If-None-Match` 304。
 - 该接口免鉴权（`<img>` 直接加载），仅暴露模块目录内图标；仍建议在网络层限制
@@ -79,7 +76,7 @@
 |---|---|---|---|
 | key 语法非法（不满足首字符字母/数字等） | 403 | `{"detail":"模块标识不合法"}`，不含 directory_name/内部正则细节 | 无 |
 | 合法 key 但模块或图标文件不存在 | 404 | `{"detail":"图标不存在"}` | 无 |
-| 后缀不支持或非法 SVG | 415 | 默认 detail，或 SVG 净化/渲染失败 detail | `icon_format_default` |
+| 后缀不支持（含 `.svg`） | 415 | `.svg` 返回 `SVG 图标已停止支持，请改用 PNG 格式` | 无 |
 | 默认格式/大小错误 | 415/413 | 原 detail | `icon_format_default` / `icon_size_default` |
 
 ### 图标错误 code 契约
@@ -92,9 +89,9 @@
 
 | code | 状态码 | 出现条件 | 前端行为 |
 |---|---|---|---|
-| `icon_format_default` | 415 | 默认格式错误（后缀/魔数不匹配、解码失败、SVG 净化或栅格化失败） | 回退固定 PNG/JPG/GIF/WebP/ICO/SVG 文案 |
-| `icon_size_default` | 413 | 文件超限、SVG 尺寸/像素超限、DecompressionBomb | 回退固定“文件过大”文案 |
-| 无 `code` | 415 | 其他带有具体 detail 的迁移/校验错误 | 直接展示后端 `detail` |
+| `icon_format_default` | 415 | 默认格式错误（后缀/魔数不匹配、解码失败） | 回退固定 PNG/JPG/ICO/WebP 文案。`.svg` 是后缀不支持的特例：返回 415 但**不携带 code**，走具体迁移 detail「SVG 图标已停止支持，请改用 PNG 格式」。 |
+| `icon_size_default` | 413 | 文件超限、像素超限、DecompressionBomb | 回退固定“文件过大”文案 |
+| 无 `code` | 415 | 例如 SVG 已停止支持的具体迁移提示 | 直接展示后端 `detail` |
 
 - 该字段为向后兼容的新增字段；`code` 为 None 时不输出 `null`，旧响应形态不变。
 - 路径型资源没有 Content-Type 输入；这里不涉及 MIME 校验。
@@ -120,7 +117,7 @@
 
 | 方法 | 路径 | 认证 | 参数 | 响应模型 | 用途 |
 |---|---|---|---|---|---|
-| GET | /api/logs | 是 | Query: module_id, status, trigger, page, page_size | LogPage | 执行日志列表 |
+| GET | /api/logs | 是 | Query: module_id, status, trigger（manual/schedule/test/retry）, page, page_size | LogPage | 执行日志列表，retry 表示网络超时重试 |
 | DELETE | /api/logs | 是 | Query: module_id | MessageResponse | 清除已完成记录（运行中保留） |
 | GET | /api/logs/{log_id} | 是 | Path: log_id (int) | LogDetail | 执行详情与输出 |
 | GET | /api/logs/{log_id}/stream | 是 | Query: last_seq；Header: Last-Event-ID | SSE | 实时日志流 |
@@ -132,6 +129,8 @@
 | PUT | /api/settings/developer | 是 | Body: DeveloperModeUpdate | DeveloperModeOut | 切换开发者模式 |
 | GET | /api/system/logs | 是 | Query: scope_type, level, page, page_size | SystemLogPage | 系统环形日志 |
 | GET | /api/system/metrics | 是 | - | RuntimeMetricsOut | 运行时诊断指标 |
+
+自动重试成功后，系统清除本轮仅因网络超时失败的执行记录及其正文。列表和仪表盘按保留的记录统计，已清理记录的详情和 SSE 接口返回 404。
 
 ## SSE 实时日志协议
 

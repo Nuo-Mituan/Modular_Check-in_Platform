@@ -2,29 +2,31 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from ..config import settings
 from ..scheduling import ScheduleError, parse_hhmm
 from .push_time import business_date as business_date, cycle_id_for as cycle_id_for
 
 __all__ = [
-    "business_date", "cycle_id_for", "latest_trigger", "timeout_at",
-    "configured_timeout_at", "configure_daily_batch",
+    "business_date",
+    "cycle_id_for",
+    "latest_trigger",
+    "timeout_at",
+    "configure_daily_batch",
+    "configured_timeout_at",
 ]
 
 
 def latest_trigger(times: list[datetime]) -> datetime | None:
-    """Return the latest per-module deadline (already includes its timeout)."""
+    """Return max(times) + 1 minute in UTC; None for empty input."""
     if not times:
         return None
-    return max(times).astimezone(timezone.utc)
+    return (max(times) + timedelta(minutes=1)).astimezone(timezone.utc)
 
 
-def configured_timeout_at(
-    cycle_id: str, data: dict[str, object]
-) -> datetime:
-    """Return the configured fallback wall-clock time for a cycle."""
+def configured_timeout_at(cycle_id: str, data: dict[str, object]) -> datetime:
+    """The configured local cutoff, independent of whether a fallback is sent."""
     try:
         hour, minute = parse_hhmm(str(data.get("timeout_time", "23:30")))
     except ScheduleError:

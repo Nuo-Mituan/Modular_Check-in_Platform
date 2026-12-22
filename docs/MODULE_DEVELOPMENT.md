@@ -1,6 +1,6 @@
 # 模块开发指南
 
-本指南适用于签到云台 **1.0.7+**。模块仍然是可热插拔目录，但调度方式已从固定 Cron
+本指南适用于签到云台 **1.0.6+**。模块仍然是可热插拔目录，但调度方式已从固定 Cron
 升级为「按周期随机生成执行时间」，并支持多账号串行、统一推送、模块物理目录映射与
 多源模块图标。当前模块契约以本文档和「模块开发指南」页面为准。
 
@@ -21,7 +21,6 @@
 | Bark / Server酱 / PushPlus / 钉钉 / 飞书 | 平台推送服务 | 无；不要自己实现推送 |
 | 成功 / 失败 / 部分失败 / 随机失败通知 | 平台推送服务 | 返回准确的 `success` 与 `message` |
 | 账号标识脱敏、参数加密、执行日志 | 平台 | 不要在日志打印敏感明文 |
-| 下载文件存储 | 平台提供 `DOWN_DIR` 共享目录 | 写入 `DOWN_DIR/<module_key>/`，自行清理 |
 
 模块开发者只需要保证：
 
@@ -102,36 +101,6 @@ modules/
 只有当旧记录仍使用 `legacy_key`、且旧目录已不存在时，平台才会复用旧记录；否则会作为
 新模块处理并参与目录唯一性冲突检查。
 
-### 2.2 下载目录（DOWN_DIR）
-
-带下载功能的模块不要写入模块源码目录，也不要自行假设当前工作目录。平台统一提供下载目录：
-
-| 环境 | 路径 |
-|---|---|
-| Docker 容器 | `/app/down`（镜像固定 `DOWN_DIR=/app/down`，`docker-compose.yml` 默认挂载宿主机 `./down`） |
-| 本地运行 | 项目根目录 `down/`；可用 `DOWN_DIR` 环境变量覆盖 |
-
-平台在启动时创建该目录、`chmod 700`，并 chown 到 `PUID:PGID`；模块与主进程同 UID，
-因此可直接读取和写入。平台还会把解析后的绝对路径写入 `DOWN_DIR` 环境变量：
-
-```python
-import os
-from pathlib import Path
-
-download_root = Path(os.environ.get("DOWN_DIR", "/app/down"))
-module_dir = download_root / "my_checkin"  # 建议每个模块使用独立子目录
-module_dir.mkdir(parents=True, exist_ok=True)
-```
-
-约定：
-
-- 每个模块使用 `DOWN_DIR/<module_key>/` 子目录，避免多个模块文件名冲突；
-- 下载文件先写同目录临时文件，再 `os.replace()` 原子替换；
-- 不要写入 `modules/`、`data/` 中的数据库/密钥目录，也不要把同步状态、日志、Token 放进下载目录；
-- 平台不自动清理 `down/`，模块应自行处理过期文件或提示磁盘占用；
-- `down/` 不通过 Web 静态服务暴露，模块需要自行决定是否提供下载入口；
-- 备份策略按需把 `down/` 加入备份，下载文件通常不参与数据库恢复。
-
 ---
 
 ## 3. `config.json`
@@ -197,7 +166,7 @@ module_dir.mkdir(parents=True, exist_ok=True)
 | `icon_source` | string | 否 | `"url"` | **旧兼容字段**：`url` / `base64` / `local`。 |
 | `icon_data` | string | 否 | — | **旧兼容字段**：旧版 base64 图标数据。 |
 | `default_start_time` | string | 否 | 旧 Cron 推导或 `08:00` | 默认开始时间，24 小时制 `HH:mm`。 |
-| `default_end_time` | string | 否 | 旧 Cron 推导或 `10:00` | 默认结束时间，不能早于开始时间；相同表示固定时间。 |
+| `default_end_time` | string | 否 | 旧 Cron 推导或 `10:00` | 默认结束时间，必须晚于开始时间。 |
 | `default_repeat_cycle` | string | 否 | `"daily"` | `daily` / `weekly` / `monthly_15` / `monthly` / `yearly`。 |
 | `default_repeat_sub_value` | string | 否 | 见下 | 子选项默认值：每周 `1`-`7`；每月 `1`-`28`；每年 `M-D`。 |
 | `multi_account` | boolean | 否 | `false` | 是否启用多账号模式。 |
@@ -245,22 +214,20 @@ module_dir.mkdir(parents=True, exist_ok=True)
 | 类型 | 示例 | 说明 |
 | --- | --- | --- |
 | Emoji / 文本 | `"icon": "🎯"` | 原样渲染，保留 Emoji 底色。 |
-| 本地图片 | `"icon": "./favicon.png"` / `.jpg` / `.jpeg` / `.webp` / `.ico` / `.svg` | 读取 `modules/<physical_directory>/` 内的文件；校验魔数后转 RGBA PNG；SVG 经净化与栅格化。 |
-| Base64 Data URI | `"icon": "data:image/png;base64,..."` | 仅允许栅格图片 MIME，≤64KB；SVG Data URI 不支持。 |
-| HTTPS URL | `"icon": "https://example.com/icon.png"` / `.svg` | 代理校验魔数；SVG 栅格化为 PNG 后返回；加载失败降级为 `⚠️`。 |
+| 本地图片 | `"icon": "./favicon.png"` / `.jpg` / `.jpeg` / `.webp` / `.ico` | 读取 `modules/<physical_directory>/` 内的文件；校验魔数后转 RGBA PNG。 |
+| Base64 Data URI | `"icon": "data:image/png;base64,..."` | 仅允许 `x-icon` / `png`，≤64KB。 |
+| HTTPS URL | `"icon": "https://example.com/icon.png"` | 加载失败降级为 `⚠️`。 |
 
 安全约束：
 
 - 本地路径只允许模块物理目录内的相对路径，拒绝 `..`、绝对路径、反斜杠和空字节；
 - 使用 `resolve()` 后的真实路径前缀校验，阻断软链接逃逸；
-- 本地 PNG / JPEG / GIF / WebP / ICO / SVG 文件 ≤64KB、解码尺寸 ≤1024×1024；
+- 本地 PNG / JPEG / WebP / ICO 文件 ≤64KB、解码尺寸 ≤1024×1024；
 - 扩展名必须与真实魔数一致：PNG `89 50 4E 47`、JPEG `FF D8 FF`、WebP `RIFF....WEBP`、
-  ICO `00 00 01 00`、SVG XML 根节点，并通过 Pillow（或 SVG 净化）校验；
+  ICO `00 00 01 00`，并通过 Pillow 解码校验；
 - 后端使用 Pillow 以 RGBA 打开并转 PNG，保留 Alpha 透明通道；
-- `.svg` 必须用 `defusedxml` 禁用 DTD/实体/外部引用，并拒绝 script、foreignObject、事件属性、
-  外部 href/CSS 引用后，由 `resvg-py` 栅格化为 PNG；禁止原样返回 `image/svg+xml`；
-- SVG Data URI 与 `/static/*.svg` 路径不支持；SVG 文件仅支持模块物理目录内的 `.svg`；
-- 格式非法返回 415，文件超限或解码尺寸超限返回 413；前端提示“图标格式不支持，请使用 PNG / JPG / GIF / WebP / ICO / SVG”。
+- SVG 已停止支持：`.svg` 请求返回 415，请改用 PNG / JPG / JPEG / WebP / ICO；
+- 格式非法返回 415，文件超限或解码尺寸超限返回 413；前端提示“图标格式不支持，请上传 PNG / JPG / WebP 格式”。
 - 图标响应带 `nosniff`、`ETag` 与 `Cache-Control: public, max-age=86400, must-revalidate`。
 - 图片加载/解码失败统一降级为 `⚠️`，不抛出未捕获异常。
 
@@ -444,6 +411,14 @@ return {
 
 手动执行与定时执行使用同一套账号串行、日志和推送流程。
 
+### 5.6 网络超时重试
+
+已启用模块的正式执行返回 `success: false` 且 `message`（兼容 `msg`）或 `error` 含「连接超时」「请求超时」时，平台会在执行结束 1 小时后重试。直接抛出的 `httpx.ConnectTimeout`、`ReadTimeout`、`WriteTimeout` 也会按网络超时处理。请在最终结果中准确说明失败原因，阶段性超时写入过程日志即可。平台的 `MODULE_TIMEOUT`、推送发送失败、开发者测试和取消执行都不会安排重试。
+
+重试按账号 ID 读取当前参数，只运行上次超时的账号，保留其他账号的结果一起汇总。持续超时会继续重试，直至成功或出现其他错误；新的正式执行会取代待重试任务。未开启统一推送时，网络重试可以超出原随机时间窗、跨执行日。开启统一推送时，重试截止时间见[统一推送说明](UNIFIED_PUSH.md)。
+
+自动重试后模块整体成功，系统会清理本轮仅因网络超时失败的执行记录和环形日志正文，最终成功日志保留各账号的成功结果。若有账号因其他原因失败，或重试到达截止时间仍未成功，失败记录会保留。其他轮次、开发者测试和已发送的推送记录不受影响。
+
 ---
 
 ## 6. 随机时间调度
@@ -460,15 +435,14 @@ return {
 约束：
 
 - 24 小时制，必须补零，例如 `09:00`、`18:30`；
-- 开始时间不能晚于结束时间；
-- 开始时间与结束时间相同表示固定时间执行，不生成随机时间；
+- 开始时间必须严格早于结束时间；
 - 时间窗不能跨天；
 - 所有时间按服务器 `TIMEZONE`（默认 `Asia/Shanghai`）解释；
 - 数据库存储 UTC，界面按业务时区展示。
 
 ### 6.2 执行日与子选项
 
-执行只发生在选定的**执行日**，不会在其他日期补跑：
+常规随机计划只在选定的**执行日**触发。已执行但遇到网络超时的模块按第 5.6 节单独重试。
 
 | `repeat_cycle` | 子选项 | 执行日 |
 | --- | --- | --- |
@@ -478,7 +452,7 @@ return {
 | `monthly` | 日期（1-28） | 每月选定的日期 |
 | `yearly` | 月-日（M-D） | 每年选定的月-日；2-29 仅闰年 |
 
-例如：每周五模块在周五 00:00 生成本周执行时间，在周五的时间窗内执行；周六不会补跑。
+例如：每周五模块在周五 00:00 生成本周执行时间，在周五的时间窗内执行；周六不会补跑错过的随机计划。
 如果周五服务停机且错过执行时间，本期会被标记为「已错过」，等待下周五。
 
 每年 `2-29` 在非闰年没有执行日，平台会直接安排到下一个闰年；例如 2025 年启用时，
@@ -501,10 +475,11 @@ return {
   并发送「随机时间生成失败」推送（前提是模块推送开关开启）；
 - **服务重启恢复**：启动时把遗留的 `running` 执行记录/计划标记为失败或错过，
   然后为当前周期重新安排；
-- **APScheduler 动态任务**：每个模块最多三个一次性任务：
+- **APScheduler 动态任务**：每个模块最多四个一次性任务：
   - `module:<id>:plan`：下个执行日 00:00；
   - `module:<id>:exec`：本期随机执行时间；
-  - `module:<id>:fallback`：时间窗中点兜底检查。
+  - `module:<id>:fallback`：时间窗中点兜底检查；
+  - `module:<id>:retry`：网络超时重试，等待记录保存在 `module_retries` 中，启动时和每分钟自动恢复。
   没有每个模块固定 Cron 的任务。
 
 ### 6.5 手动重新生成
@@ -864,20 +839,3 @@ logging.getLogger("modules.my_module").info("结构化输出")
 2. 读取按 `seq`，不要依赖文件行序；
 3. 敏感值必须脱敏；平台会做正则和上下文值替换，但模块仍应避免输出明文；
 4. 历史执行正文从环形日志读取，`execution_logs.output` 对新执行不再写入。
-
-
-## Chrome 版本同步接入（v1.0.8）
-
-模块如需支持全局 Chrome 版本同步：
-
-1. 在 `config.json` 的 `params` 中声明：
-   ```json
-   {"key": "chrome_version", "label": "Chrome 主版本号", "type": "number", "default": 156}
-   ```
-2. UA 生成函数必须接收显式整数 `chrome_version`，不得读取全局设置或硬编码完整版本号：
-   ```text
-   Chrome/<chrome_version>.0.0.0
-   ```
-3. 模块详情页会自动显示「同步全局 Chrome 版本」Switch；无此参数的模块显示 disabled。
-4. 开启同步后，后端会在全局版本保存时覆盖模块参数并持久化；关闭后保留当前值。
-5. 不支持 Chrome UA 的模块不要声明该参数。

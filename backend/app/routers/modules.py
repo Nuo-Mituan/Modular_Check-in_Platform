@@ -23,16 +23,14 @@ from typing import Any, cast
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..crypto import EncryptionContext, ParameterDecryptionError, parameter_cipher
 from ..database import SessionLocal, get_db
 from ..deps import AuthContext, get_auth_context, get_current_user
-from ..models import ExecutionLog, Module, ModuleGroup, ModuleGroupMember, ModuleSchedule, PushPool, User
-from ..services.remote_url import RemoteUrlError, normalize_remote_url
-from ..services.module_remote_icon import RemoteIconError, get_remote_icon
+from ..models import ExecutionLog, Module, ModuleSchedule, PushPool, User
 from ..services.module_icon import (
     ModuleIconError,
     load_icon,
@@ -55,8 +53,6 @@ from ..scheduling import (
     validate_schedule,
 )
 from ..schemas import (
-    ChromeSyncOut,
-    ChromeSyncUpdate,
     DatabaseUnavailableResponse,
     AccountOut,
     MessageResponse,
@@ -76,11 +72,10 @@ from ..schemas import (
     UploadResponse,
 )
 from ..security import verify_password
-from ..services import execution, module_groups as groups
+from ..services import execution
+from ..services.module_retries import cancel_retry
 from ..services.auth_guard import lock_for_user, sensitive_limiter
 from ..services.ownership import owner_user_id
-from ..services.chrome_sync import ChromeSyncCorruptError, ChromeSyncError, ChromeSyncValidationError, chrome_sync_lock, get_module_sync, module_supports_chrome, set_module_sync
-from ..services.module_params import ModuleConfigReadError, load_module_config
 from ..services.module_update import (
     ModuleUpdateError,
     ModuleUpdateHooks,
@@ -106,10 +101,6 @@ from ..services.schedules import (
 )
 from ..services.auth_sessions import invalidate_all_sessions
 from ..services.scheduler import scheduler_service
-from ..services.push_pool import (
-    detach_group_placeholders_for_module,
-    reconcile_unified_after_module_delete,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -183,7 +174,6 @@ def _module_out(
         push_independent=bool(module.push_independent),
         push_unified=bool(module.push_unified),
         multi_account=bool(module.multi_account),
-        execution_timeout_seconds=(module.execution_timeout_seconds if module.execution_timeout_seconds is not None else 300),
         load_error=module.load_error,
         last_run_at=module.last_run_at,
         last_status=module.last_status,
@@ -232,37 +222,6 @@ def _stored_accounts(
     return []
 
 
-async def _execution_group_info(
-    db: AsyncSession, module_ids: list[int] | None = None
-) -> dict[int, tuple[int, str]]:
-    stmt = (
-        select(
-            ModuleGroupMember.module_id,
-            ModuleGroup.id,
-            ModuleGroup.name,
-        )
-        .join(ModuleGroup, ModuleGroup.id == ModuleGroupMember.group_id)
-        .where(ModuleGroup.type == "execution")
-    )
-    if module_ids is not None:
-        stmt = stmt.where(ModuleGroupMember.module_id.in_(module_ids))
-    rows = (await db.execute(stmt)).all()
-    return {int(row[0]): (int(row[1]), str(row[2])) for row in rows}
-
-
-def _with_execution_group(
-    out: ModuleOut, info: tuple[int, str] | None
-) -> ModuleOut:
-    if info is None:
-        return out
-    return out.model_copy(
-        update={
-            "execution_group_id": info[0],
-            "execution_group_name": info[1],
-        }
-    )
-
-
 async def _get_schedule(db: AsyncSession, module: Module) -> ModuleSchedule | None:
     try:
         return await current_schedule(db, module)
@@ -276,8 +235,6 @@ async def _module_detail(
 ) -> ModuleDetail:
     schedule = await _get_schedule(db, module)
     base = _module_out(module, schedule, encryption_context)
-    info = await _execution_group_info(db, [module.id])
-    base = _with_execution_group(base, info.get(module.id))
     schema = list(module.param_schema or [])
     try:
         params = parameter_cipher.decrypt(
@@ -333,11 +290,9 @@ async def _get_module_or_404(db: AsyncSession, module_id: int) -> Module:
     return module
 
 
-async def _live_config(module: Module) -> ModuleConfig:
+def _live_config(module: Module) -> ModuleConfig:
     try:
-        return await asyncio.to_thread(
-            parse_config_file, get_module_physical_path(module) / "config.json"
-        )
+        return parse_config_file(get_module_physical_path(module) / "config.json")
     except ModuleConfigError as exc:
         raise HTTPException(
             status_code=409,
@@ -407,13 +362,11 @@ async def list_modules(db: AsyncSession = Depends(get_db)) -> list[ModuleOut]:
     )
     result: list[ModuleOut] = []
     owner_id = await owner_user_id(db)
-    group_info = await _execution_group_info(db)
     for module in modules:
         context = EncryptionContext(
             user_id=owner_id, module_key=module.key, account_index=-1
         )
-        out = _module_out(module, await _get_schedule(db, module), context)
-        result.append(_with_execution_group(out, group_info.get(module.id)))
+        result.append(_module_out(module, await _get_schedule(db, module), context))
     return result
 
 
@@ -553,10 +506,7 @@ async def _finish_upload(
             f"模块「{module.name}」安装成功，已加入模块列表"
             "（默认禁用，请配置账号与随机时间后启用）"
         ),
-        module=_with_execution_group(
-            _module_out(module, await _get_schedule(db, module), encryption_context),
-            (await _execution_group_info(db, [module.id])).get(module.id),
-        ),
+        module=_module_out(module, await _get_schedule(db, module), encryption_context),
     )
 
 
@@ -784,23 +734,29 @@ def _icon_response(
     return Response(content=data, media_type=media_type, headers=headers)
 
 
-def _icon_rate_allowed(client_ip: str) -> bool:
+@public_router.get("/icon", summary="读取签到模块本地图标")
+async def module_icon(
+    request: Request,
+    key: str = Query(min_length=1, max_length=80),
+    path: str = Query(default="icon.ico", min_length=1, max_length=255),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Serve a module-local icon; directory_name comes from Module metadata."""
+    # Process-local limiter. Multi-worker deployments need a shared Redis limiter.
+    client_ip = request.client.host if request.client else "unknown"
     now = time.monotonic()
     _cleanup_icon_rate(now)
-    bucket = [
-        stamp for stamp in _ICON_RATE.get(client_ip, [])
-        if now - stamp < _ICON_RATE_WINDOW
-    ]
+    bucket = [stamp for stamp in _ICON_RATE.get(client_ip, []) if now - stamp < _ICON_RATE_WINDOW]
     if len(bucket) >= _ICON_RATE_LIMIT:
-        return False
+        return Response(
+            content=json.dumps({"detail": "图标请求过于频繁"}).encode(),
+            status_code=429,
+            media_type="application/json",
+            headers={"Retry-After": "60"},
+        )
     bucket.append(now)
     _ICON_RATE[client_ip] = bucket
-    return True
 
-
-async def _resolve_icon_candidate(
-    db: AsyncSession, key: str, path: str
-) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", key):
         raise HTTPException(status_code=400, detail="模块标识不合法")
     module = await db.scalar(select(Module).where(Module.key == key))
@@ -808,8 +764,13 @@ async def _resolve_icon_candidate(
     try:
         validate_module_key(directory)
     except ModuleConfigError as exc:
-        logger.warning("模块图标目录映射非法：key=%s directory=%r", key, directory)
-        raise HTTPException(status_code=403, detail="模块标识不合法") from exc
+        logger.warning(
+            "模块图标目录映射非法：key=%s directory=%r", key, directory
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="模块标识不合法",
+        ) from exc
     if "\x00" in path or "\\" in path or path.startswith("/"):
         raise HTTPException(status_code=400, detail="图标路径不合法")
     from pathlib import PurePosixPath
@@ -826,26 +787,6 @@ async def _resolve_icon_candidate(
     if not candidate.is_relative_to(module_root):
         logger.warning("拒绝模块图标路径越界：%s/%s", key, path)
         raise HTTPException(status_code=403, detail="图标路径不合法")
-    return candidate
-
-
-@public_router.get("/icon", summary="读取签到模块本地图标")
-async def module_icon(
-    request: Request,
-    key: str = Query(min_length=1, max_length=80),
-    path: str = Query(default="icon.ico", min_length=1, max_length=255),
-    db: AsyncSession = Depends(get_db),
-) -> Response:
-    """Serve a module-local icon; directory_name comes from Module metadata."""
-    client_ip = request.client.host if request.client else "unknown"
-    if not _icon_rate_allowed(client_ip):
-        return Response(
-            content=json.dumps({"detail": "图标请求过于频繁"}).encode(),
-            status_code=429,
-            media_type="application/json",
-            headers={"Retry-After": "60"},
-        )
-    candidate = await _resolve_icon_candidate(db, key, path)
 
     try:
         current_mtime = await asyncio.to_thread(
@@ -868,7 +809,11 @@ async def module_icon(
             else:
                 loop = asyncio.get_running_loop()
                 data, media_type, mtime_ns = await asyncio.wait_for(
-                    loop.run_in_executor(pool, _tracked_load_icon, candidate),
+                    loop.run_in_executor(
+                        pool,
+                        _tracked_load_icon,
+                        candidate,
+                    ),
                     timeout=_ICON_DECODE_TIMEOUT,
                 )
                 cache_key = (str(candidate.resolve()), mtime_ns)
@@ -893,27 +838,11 @@ async def module_icon(
             content=content,
             headers={"Cache-Control": "no-store"},
         )
+    logger.info(
+        "解析模块图标：key=%s directory=%s path=%s resolved=%s",
+        key, directory, path, candidate,
+    )
     return _icon_response(request, data, media_type, current_mtime)
-
-@router.get("/{module_id}/icon", summary="代理远程模块图标")
-async def module_remote_icon(
-    module_id: int,
-    request: Request,
-    db: AsyncSession = Depends(get_db),
-) -> Response:
-    module = await _get_module_or_404(db, module_id)
-    icon = str(module.icon or "")
-    if not icon.startswith(("http://", "https://")):
-        raise HTTPException(status_code=404, detail="图标不存在")
-    try:
-        data, content_type, digest = await get_remote_icon(module.id, icon)
-    except RemoteIconError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-    etag = f'"{digest}"'
-    headers = {"Cache-Control": "public, max-age=86400, immutable", "ETag": etag, "X-Content-Type-Options": "nosniff"}
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers=headers)
-    return Response(content=data, media_type=content_type, headers=headers)
 
 
 @router.get("/{module_id}", response_model=ModuleDetail, summary="模块详情、账号与执行时间")
@@ -955,9 +884,7 @@ async def reveal_sensitive(
             raise HTTPException(status_code=404, detail="用户不存在")
         if module is None:
             raise HTTPException(status_code=404, detail="模块不存在")
-        if not await asyncio.to_thread(
-            verify_password, payload.current_password, stored_user.password_hash
-        ):
+        if not verify_password(payload.current_password, stored_user.password_hash):
             sensitive_limiter.record_failure(user_id)
             raise HTTPException(status_code=400, detail="当前密码不正确")
         sensitive_limiter.reset(user_id)
@@ -991,55 +918,6 @@ async def reveal_sensitive(
         )
 
 
-@router.get(
-    "/{module_id}/chrome-sync",
-    response_model=ChromeSyncOut,
-    responses={409: {"description": "模块参数损坏或无法解密"}},
-    summary="读取模块 Chrome 同步状态",
-)
-async def get_chrome_sync(module_id: int, db: AsyncSession = Depends(get_db)) -> ChromeSyncOut:
-    module = await _get_module_or_404(db, module_id)
-    try:
-        config = await load_module_config(module, persist_schema=False)
-        data = await get_module_sync(db, module, config=config)
-    except ModuleConfigReadError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ChromeSyncCorruptError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return ChromeSyncOut(**data)
-
-
-@router.put(
-    "/{module_id}/chrome-sync",
-    response_model=ChromeSyncOut,
-    responses={409: {"description": "模块参数损坏或无法解密"}},
-    summary="设置模块 Chrome 同步开关",
-)
-async def update_chrome_sync(
-    module_id: int, payload: ChromeSyncUpdate, db: AsyncSession = Depends(get_db)
-) -> ChromeSyncOut:
-    module = await _get_module_or_404(db, module_id)
-    try:
-        if payload.enabled:
-            config = await load_module_config(module, persist_schema=True)
-            if not await module_supports_chrome(module, config=config):
-                raise HTTPException(status_code=400, detail="该模块不支持自定义 Chrome 版本")
-            async with chrome_sync_lock:
-                data = await set_module_sync(db, module, True, config=config)
-                await db.commit()
-        else:
-            async with chrome_sync_lock:
-                data = await set_module_sync(db, module, False)
-                await db.commit()
-    except ModuleConfigReadError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ChromeSyncValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except ChromeSyncError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return ChromeSyncOut(**data)
-
-
 @router.put("/{module_id}", response_model=ModuleDetail, summary="保存账号、随机时间与推送开关")
 async def update_module(
     module_id: int,
@@ -1047,12 +925,7 @@ async def update_module(
     db: AsyncSession = Depends(get_db),
 ) -> ModuleDetail:
     module = await _get_module_or_404(db, module_id)
-    config = await _live_config(module)
-    if isinstance(config.icon, str) and config.icon.startswith(("http://", "https://")):
-        try:
-            normalize_remote_url(config.icon, field_label="模块图标")
-        except RemoteUrlError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    config = _live_config(module)
     context = EncryptionContext(
         user_id=await owner_user_id(db), module_key=module.key, account_index=-1
     )
@@ -1076,7 +949,6 @@ async def update_module(
     module.repeat_cycle = plan.repeat_cycle
     module.repeat_sub_value = plan.repeat_sub_value
     module.multi_account = bool(config.multi_account)
-    module.execution_timeout_seconds = plan.execution_timeout_seconds
     if plan.params_encrypted is not None:
         module.params_encrypted = plan.params_encrypted
     if plan.accounts_encrypted is not None:
@@ -1092,6 +964,8 @@ async def update_module(
         module.push_unified = False
         module.push_enabled = payload.push_enabled
     module.enabled = plan.target_enabled
+    if not module.enabled:
+        await cancel_retry(db, module.id)
 
     await db.commit()
     await db.refresh(module)
@@ -1112,7 +986,7 @@ async def toggle_module(
     db: AsyncSession = Depends(get_db),
 ) -> ModuleOut:
     module = await _get_module_or_404(db, module_id)
-    config = await _live_config(module)
+    config = _live_config(module)
     context = EncryptionContext(
         user_id=await owner_user_id(db), module_key=module.key, account_index=-1
     )
@@ -1129,6 +1003,8 @@ async def toggle_module(
             _validated_stored_params(module, config, context)
     module.multi_account = bool(config.multi_account)
     module.enabled = payload.enabled
+    if not module.enabled:
+        await cancel_retry(db, module.id)
     await db.commit()
     await db.refresh(module)
     if module.enabled:
@@ -1136,9 +1012,8 @@ async def toggle_module(
     else:
         scheduler_service.unschedule_module(module.id)
     await db.refresh(module)
-    return _with_execution_group(
-        _module_out(module, await _get_schedule(db, module), context),
-        (await _execution_group_info(db, [module.id])).get(module.id),
+    return _module_out(
+        module, await _get_schedule(db, module), context
     )
 
 
@@ -1166,10 +1041,7 @@ async def regenerate_schedule(
     return RegenerateScheduleResponse(
         message="本期随机执行时间已重新生成",
         schedule=ScheduleOut.model_validate(schedule_to_dict(schedule)),
-        module=_with_execution_group(
-            _module_out(module, schedule, context),
-            (await _execution_group_info(db, [module.id])).get(module.id),
-        ),
+        module=_module_out(module, schedule, context),
     )
 
 
@@ -1215,7 +1087,11 @@ async def delete_module(
     delete_files: bool = Query(default=True, description="同时删除模块目录"),
     db: AsyncSession = Depends(get_db),
 ) -> MessageResponse:
-    """Hard-delete a module, its physical directory and dependent rows."""
+    """Hard-delete a module, its physical directory and dependent rows.
+
+    The directory is first renamed to a hidden trash path so a DB failure can
+    restore it. Soft deletion is intentionally reserved for sync_modules().
+    """
     if module_id.isdigit():
         module = await db.get(Module, int(module_id))
     else:
@@ -1225,22 +1101,6 @@ async def delete_module(
     if execution.is_module_running(module.id):
         raise HTTPException(status_code=409, detail="模块正在执行，请等待结束后再删除")
 
-    group_id = await groups.execution_group_for_module(db, module.id)
-    if group_id is None:
-        return await _delete_module_impl(module, delete_files=delete_files, db=db)
-    try:
-        async with groups.group_operation_guard(group_id):
-            return await _delete_module_impl(
-                module, delete_files=delete_files, db=db
-            )
-    except groups.GroupExecutionBusyError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-
-async def _delete_module_impl(
-    module: Module, *, delete_files: bool, db: AsyncSession
-) -> MessageResponse:
-    """Delete a module after the caller has acquired any needed group guard."""
     scheduler_service.unschedule_module(module.id)
     key = module.key
     name = module.name
@@ -1256,32 +1116,23 @@ async def _delete_module_impl(
         if physical.exists():
             trash_path = physical.parent / f".trash-{key}-{uuid.uuid4().hex[:8]}"
             try:
-                await asyncio.to_thread(physical.rename, trash_path)
+                physical.rename(trash_path)
             except OSError as exc:
                 logger.exception("模块目录暂存失败：key=%s", key)
                 raise HTTPException(status_code=500, detail="无法移动模块目录，删除已取消") from exc
 
     try:
-        await groups.reset_execution_stats_for_module(db, module.id)
-        await detach_group_placeholders_for_module(db, module.id)
+        await cancel_retry(db, module.id)
         await db.execute(delete(ExecutionLog).where(ExecutionLog.module_id == module.id))
         await db.execute(delete(ModuleSchedule).where(ModuleSchedule.module_id == module.id))
         await db.execute(delete(PushPool).where(PushPool.module_id == module.id))
-        await db.execute(
-            delete(ModuleGroupMember).where(ModuleGroupMember.module_id == module.id)
-        )
-        await db.execute(
-            update(ModuleGroup)
-            .where(ModuleGroup.icon_module_id == module.id)
-            .values(icon_module_id=None)
-        )
         await db.delete(module)
         await db.commit()
     except Exception:
         await db.rollback()
         if trash_path is not None and trash_path.exists() and physical_path is not None:
             try:
-                await asyncio.to_thread(trash_path.rename, physical_path)
+                trash_path.rename(physical_path)
             except OSError:
                 logger.exception("数据库删除失败且无法恢复模块目录：%s", trash_path)
         logger.exception("模块硬删除失败：key=%s", key)
@@ -1290,14 +1141,13 @@ async def _delete_module_impl(
     cleanup_failed = False
     if trash_path is not None:
         try:
-            await asyncio.to_thread(shutil.rmtree, trash_path)
+            shutil.rmtree(trash_path)
         except OSError:
             cleanup_failed = True
             logger.exception("模块数据库已删除，但物理目录清理失败：%s", trash_path)
 
     remaining = await _load_modules(db)
     await scheduler_service.reconcile(remaining)
-    await reconcile_unified_after_module_delete()
     message = f"模块「{name}」已彻底删除"
     if cleanup_failed:
         message += "；数据库记录已删除，但临时目录需手动清理，请查看服务日志"

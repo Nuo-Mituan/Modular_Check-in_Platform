@@ -70,6 +70,7 @@ users (单管理员) ──(N) auth_sessions
 
 modules（全局表，无 user_id）──(N) execution_logs
   ├──(N) module_schedules
+  ├──(0..1) module_retries
   └──(N) push_pool ──(cycle_id 逻辑关联，无 FK)── push_batches
                                                       └──(N) push_records（batch_id FK）
 
@@ -85,6 +86,8 @@ push_config（单例） │ ring_logs │ ring_state（单例） │ app_setting
 | auth_sessions | session_hash, expires_at, revoked_at | 服务端白名单会话 |
 | modules | key, params_encrypted, accounts_encrypted, push_independent/unified | 加密参数、双推送开关 |
 | module_schedules | period_start, scheduled_at, status | 每周期一条随机执行时间 |
+| module_retries | module_id, retry_at, cycle_id, retry_group_id, accounts | 每模块至多一条网络超时重试，保存本轮标识、账号 ID、状态和脱敏结果；领取时原子删除 |
+| execution_logs | module_id, trigger_type, status, retry_group_id | 仅因网络超时失败且已安排重试的记录带本轮标识，模块重试成功时按模块和标识清理记录及正文 |
 | ring_logs | seq(单调递增), scope_type, scope_key, ref_type, ref_id | 统一环形日志，断点续读 |
 | push_pool | cycle_id, module_id, status | 统一推送等待池；按 cycle_id 逻辑关联批次 |
 | push_batches | cycle_id, idempotency_key, status | 批次幂等控制 |
