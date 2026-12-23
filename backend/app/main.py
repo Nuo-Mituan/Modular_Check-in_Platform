@@ -29,6 +29,7 @@ from .services.capture import install_stdout_router
 from .services.execution import shutdown_background_tasks
 from .services.hub import hub
 from .services.maintenance import mark_stale_running_logs, purge_old_logs
+from .services.module_retries import discard_interrupted_retries
 from .services.redaction import install_redaction
 from .services.ring_log import ring_log
 from .services.schedules import mark_stale_running_schedules
@@ -97,6 +98,7 @@ async def lifespan(app: FastAPI):
         await wash_legacy_admin_credentials(wash_db)
     admin_created = await seed_admin()
     await mark_stale_running_logs()
+    await discard_interrupted_retries()
     await mark_stale_running_schedules()
 
     scheduler_service.start()
@@ -124,6 +126,7 @@ async def lifespan(app: FastAPI):
 
     all_modules = await load_all_modules()
     scheduled_count = await scheduler_service.reconcile(all_modules)
+    await scheduler_service.recover_retries()
     logger.info(
         "%s v%s 启动完成 | 模块 %s | 已排程 %s | 时区 %s",
         settings.app_name,

@@ -81,6 +81,7 @@ from ..services.auth_guard import lock_for_user, sensitive_limiter
 from ..services.ownership import owner_user_id
 from ..services.chrome_sync import ChromeSyncCorruptError, ChromeSyncError, ChromeSyncValidationError, chrome_sync_lock, get_module_sync, module_supports_chrome, set_module_sync
 from ..services.module_params import ModuleConfigReadError, load_module_config
+from ..services.module_retries import cancel_retry
 from ..services.module_update import (
     ModuleUpdateError,
     ModuleUpdateHooks,
@@ -1092,6 +1093,8 @@ async def update_module(
         module.push_unified = False
         module.push_enabled = payload.push_enabled
     module.enabled = plan.target_enabled
+    if not module.enabled:
+        await cancel_retry(db, module.id)
 
     await db.commit()
     await db.refresh(module)
@@ -1129,6 +1132,8 @@ async def toggle_module(
             _validated_stored_params(module, config, context)
     module.multi_account = bool(config.multi_account)
     module.enabled = payload.enabled
+    if not module.enabled:
+        await cancel_retry(db, module.id)
     await db.commit()
     await db.refresh(module)
     if module.enabled:
@@ -1264,6 +1269,7 @@ async def _delete_module_impl(
     try:
         await groups.reset_execution_stats_for_module(db, module.id)
         await detach_group_placeholders_for_module(db, module.id)
+        await cancel_retry(db, module.id)
         await db.execute(delete(ExecutionLog).where(ExecutionLog.module_id == module.id))
         await db.execute(delete(ModuleSchedule).where(ModuleSchedule.module_id == module.id))
         await db.execute(delete(PushPool).where(PushPool.module_id == module.id))

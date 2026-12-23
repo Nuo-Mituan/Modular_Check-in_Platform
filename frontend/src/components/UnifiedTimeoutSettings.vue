@@ -4,8 +4,7 @@
       <div>
         <div class="panel-title">超时推送兜底</div>
         <div class="panel-desc">
-          主触发时间 = 当日所有已启用统一推送模块的最晚签到时间 + 1 分钟。
-          只有主触发失败或未执行时，才会在此时间兜底发送。
+          参与统一推送的模块将在此时间停止网络超时重试。
         </div>
       </div>
       <el-switch
@@ -13,30 +12,29 @@
         :loading="saving"
         active-text="开启兜底"
         inactive-text="不兜底"
-        @change="saveEnabled"
+        @change="save"
       />
     </div>
     <div class="panel-body timeout-body">
-      <template v-if="enabled">
-        <span class="timeout-label">超时推送时间</span>
-        <el-time-picker
-          v-model="timeModel"
-          format="HH:mm"
-          value-format="HH:mm"
-          :clearable="false"
-          placeholder="23:30"
-          @change="saveTime"
-        />
-      </template>
+      <span class="timeout-label">重试截止时间</span>
+      <el-time-picker
+        v-model="timeModel"
+        format="HH:mm"
+        value-format="HH:mm"
+        :clearable="false"
+        :disabled="saving"
+        placeholder="23:30"
+        @change="save"
+      />
       <p class="timeout-note">
-        该配置仅作异常补偿：主触发成功后不会再次推送；兜底触发会将未完成模块标记为“推送超时”。
+        开启兜底后，主触发未成功时会在同一时间尝试发送。关闭兜底发送时，重试截止时间仍然生效。
       </p>
     </div>
   </section>
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { ref, watch } from 'vue'
 
 const props = defineProps({
   enabled: { type: Boolean, default: false },
@@ -45,25 +43,16 @@ const props = defineProps({
 })
 const emit = defineEmits(['update:enabled', 'update:time', 'save'])
 
-const enabledModel = computed({
-  get: () => props.enabled,
-  set: (value) => emit('update:enabled', Boolean(value)),
-})
-const timeModel = computed({
-  get: () => props.time,
-  set: (value) => emit('update:time', value || '23:30'),
-})
+const enabledModel = ref(props.enabled)
+const timeModel = ref(props.time)
+watch(() => props.enabled, (value) => { enabledModel.value = value })
+watch(() => props.time, (value) => { timeModel.value = value })
 
-function saveEnabled(value) {
-  const enabled = Boolean(value)
-  emit('update:enabled', enabled)
-  emit('save', { enabled, time: timeModel.value })
-}
-
-function saveTime(value) {
-  const time = value || '23:30'
-  emit('update:time', time)
-  emit('save', { enabled: enabledModel.value, time })
+function save() {
+  timeModel.value ||= '23:30'
+  emit('update:enabled', enabledModel.value)
+  emit('update:time', timeModel.value)
+  emit('save', { enabled: enabledModel.value, time: timeModel.value })
 }
 </script>
 

@@ -21,7 +21,7 @@ import logging
 from dataclasses import dataclass
 from typing import cast
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
 from ..database import SessionLocal
@@ -29,6 +29,7 @@ from .push_lock import get_cycle_lock as _lock
 from .push_plan import _timeout_at_for_cycle
 from .push_plan import cycle_id_for
 from ..models import (
+    TRIGGER_RETRY,
     PushBatch,
     PushPool,
     PushRecord,
@@ -45,6 +46,7 @@ from .push import (
     send_message,
 )
 from .redaction import redact_text
+from .module_retries import batch_waiting_for_retries
 from .ring_log import ring_log
 logger = logging.getLogger(__name__)
 
@@ -332,7 +334,7 @@ def _pool_counts(rows) -> dict[str, int]:
 
 
 async def _prepare_flush(
-    cycle_id: str, mode: str, config: dict[str, object]
+    cycle_id: str, mode: str, config: dict[str, object], *, wait_for_retries: bool = False,
 ) -> tuple[int, dict[str, int], str, str] | None:
     """Locked phase: validate, mark pending rows, persist summary and claim."""
     async with _lock(cycle_id):
@@ -347,6 +349,8 @@ async def _prepare_flush(
                 if batch.status != BATCH_PENDING:
                     return None
                 if batch.trigger_at is not None and now < batch.trigger_at.astimezone(timezone.utc):
+                    return None
+                if wait_for_retries and await batch_waiting_for_retries(db, cycle_id, now):
                     return None
                 if batch.delivery_started_at is not None:
                     if not _is_stale_claim(batch.delivery_started_at, now):
@@ -413,12 +417,12 @@ async def _prepare_flush(
 
 
 async def flush_batch(
-    cycle_id: str | None = None, *, mode: str = FLUSH_MAIN
+    cycle_id: str | None = None, *, mode: str = FLUSH_MAIN, wait_for_retries: bool = False,
 ) -> bool:
     """Prepare under the cycle lock, send HTTP outside it, then finalize under lock."""
     cycle_id = cycle_id or cycle_id_for()
     config = await _load_push_config()
-    prepared = await _prepare_flush(cycle_id, mode, config)
+    prepared = await _prepare_flush(cycle_id, mode, config, wait_for_retries=wait_for_retries)
     if prepared is None:
         return False
     batch_id, counts, summary, claim_token = prepared
@@ -446,6 +450,7 @@ async def flush_batch(
                         select(PushPool).where(
                             PushPool.cycle_id == cycle_id,
                             PushPool.updated_at > claim_at,
+                            PushPool.trigger != TRIGGER_RETRY,
                         )
                     )
                 ).scalars().all()
@@ -679,7 +684,10 @@ async def _finalize_flush(
     if success or timeout:
         stmt = delete(PushPool).where(PushPool.cycle_id == batch.cycle_id)
         if batch.delivery_started_at is not None:
-            stmt = stmt.where(PushPool.updated_at <= batch.delivery_started_at)
+            stmt = stmt.where(or_(
+                PushPool.updated_at <= batch.delivery_started_at,
+                PushPool.trigger == TRIGGER_RETRY,
+            ))
         await db.execute(stmt)
     await db.commit()
     await drain_outbox()
@@ -747,6 +755,8 @@ async def _due_batch_state(
         )
         if not main_due and not timeout_due:
             return None
+        if main_due and not timeout_due and await batch_waiting_for_retries(db, cycle_id, now):
+            return None
         timeout_settings = await load_unified_settings(db)
         computed_timeout = _timeout_at_for_cycle(
             cycle_id, trigger_at, timeout_settings
@@ -774,6 +784,7 @@ async def flush_due_batches() -> FlushStats:
             due = await _due_batch_state(cycle_id, now, all_skipped)
             if due is None:
                 continue
+            status: str | None
             trigger_at, timeout_at, status = due
             if all_skipped and status == BATCH_PENDING:
                 await flush_batch(cycle_id, mode=FLUSH_MAIN)
@@ -790,13 +801,18 @@ async def flush_due_batches() -> FlushStats:
                 continue
             main_attempted = False
             main_success = False
+            timeout_due_now = (
+                timeout_at is not None
+                and now >= timeout_at.astimezone(timezone.utc)
+            )
             if (
                 status == BATCH_PENDING
                 and trigger_at is not None
                 and now >= trigger_at.astimezone(timezone.utc)
+                and not timeout_due_now
             ):
                 main_attempted = True
-                main_success = await flush_batch(cycle_id, mode=FLUSH_MAIN)
+                main_success = await flush_batch(cycle_id, mode=FLUSH_MAIN, wait_for_retries=True)
                 async with SessionLocal() as db:
                     stored = await db.scalar(
                         select(PushBatch).where(PushBatch.cycle_id == cycle_id)
@@ -804,8 +820,7 @@ async def flush_due_batches() -> FlushStats:
                     status = stored.status if stored else None
             if (
                 status in {BATCH_PENDING, BATCH_FAILED}
-                and timeout_at is not None
-                and now >= timeout_at.astimezone(timezone.utc)
+                and timeout_due_now
             ):
                 stats.retried += 1
                 if await flush_batch(cycle_id, mode=FLUSH_TIMEOUT):

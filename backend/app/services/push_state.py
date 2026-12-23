@@ -602,7 +602,7 @@ async def get_scheduled_deadlines(cycle_id: str) -> list[datetime]:
     """Return scheduled_at + each module's execution timeout (0 if unset)."""
     from datetime import timedelta
 
-    from ..scheduling import ScheduleError, parse_hhmm
+    from ..scheduling import parse_hhmm
 
     day = date.fromisoformat(cycle_id)
     async with SessionLocal() as db:

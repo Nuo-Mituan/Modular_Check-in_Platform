@@ -1,0 +1,173 @@
+"""Persistent execution retries for connection and request timeouts."""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..config import settings
+from ..contracts import RetryAccount
+from ..database import SessionLocal
+from ..models import (
+    GROUP_TYPE_EXECUTION,
+    STATUS_FAILED,
+    ExecutionLog,
+    Module,
+    ModuleGroup,
+    ModuleGroupMember,
+    ModuleRetry,
+    PushPool,
+)
+from .push import load_unified_settings
+from .push_plan import configured_timeout_at
+from .ring_log import ring_log
+
+
+@dataclass(frozen=True)
+class RetryAttempt:
+    cycle_id: str
+    group_id: str
+    notify: bool
+    deadline: datetime | None
+    accounts: list[RetryAccount]
+
+
+def is_network_timeout(message: object) -> bool:
+    return isinstance(message, str) and any(reason in message for reason in ("连接超时", "请求超时"))
+
+
+def next_retry_at(finished_at: datetime, deadline: datetime | None) -> datetime | None:
+    candidate = finished_at + timedelta(hours=1)
+    return candidate if deadline is None or candidate < deadline else None
+
+
+def can_start_retry(now: datetime, due: datetime, deadline: datetime | None) -> bool:
+    return due <= now and (deadline is None or now < deadline)
+
+
+async def _deadline(db: AsyncSession, module: Module, cycle_id: str) -> datetime | None:
+    group_push = await db.scalar(
+        select(ModuleGroup.push_unified)
+        .join(ModuleGroupMember, ModuleGroupMember.group_id == ModuleGroup.id)
+        .where(
+            ModuleGroup.type == GROUP_TYPE_EXECUTION,
+            ModuleGroupMember.module_id == module.id,
+        )
+    )
+    if not (module.push_unified if group_push is None else group_push):
+        return None
+    return configured_timeout_at(cycle_id, await load_unified_settings(db))
+
+
+async def cancel_retry(db: AsyncSession, module_id: int) -> None:
+    await db.execute(delete(ModuleRetry).where(ModuleRetry.module_id == module_id))
+
+
+async def discard_interrupted_retries() -> None:
+    """Startup recovery closes interrupted attempts and retains queued retries."""
+    async with SessionLocal() as db:
+        await db.execute(delete(ModuleRetry).where(ModuleRetry.retry_at.is_(None)))
+        await db.commit()
+
+
+async def claim_retry(db: AsyncSession, module: Module, now: datetime) -> RetryAttempt | None:
+    row = await db.get(ModuleRetry, module.id)
+    if row is None or row.retry_at is None or now < row.retry_at:
+        return None
+    deadline = await _deadline(db, module, row.cycle_id)
+    if not can_start_retry(now, row.retry_at, deadline):
+        await db.delete(row)
+        return None
+    group_id = row.retry_group_id or uuid.uuid4().hex
+    row.retry_group_id = group_id
+    row.retry_at = None
+    return RetryAttempt(row.cycle_id, group_id, row.notify, deadline, row.accounts)
+
+
+async def store_next_retry(
+    db: AsyncSession,
+    module: Module,
+    log: ExecutionLog,
+    finished_at: datetime,
+    accounts: list[RetryAccount],
+    *,
+    attempt: RetryAttempt | None,
+    notify: bool,
+) -> datetime | None:
+    if not module.enabled or module.load_error or not any(a["retryable"] for a in accounts):
+        return None
+    cycle_id = (
+        attempt.cycle_id if attempt else log.started_at.astimezone(settings.timezone_info).date().isoformat()
+    )
+    cutoff = await _deadline(db, module, cycle_id)
+    if attempt and attempt.deadline is not None:
+        cutoff = attempt.deadline if cutoff is None else min(cutoff, attempt.deadline)
+    due = next_retry_at(finished_at, cutoff)
+    if due is None:
+        return None
+    if attempt is None:
+        row = ModuleRetry(
+            module_id=module.id, cycle_id=cycle_id, retry_group_id=uuid.uuid4().hex,
+            notify=notify, accounts=accounts, retry_at=due,
+        )
+        db.add(row)
+    else:
+        row = await db.get(ModuleRetry, module.id)
+        if row is None:
+            return None  # The module was disabled while the retry was running.
+        row.accounts = accounts
+        row.retry_at = due
+    log.retry_group_id = row.retry_group_id
+    return due
+
+
+async def finish_retry(module_id: int, log_id: int, attempt: RetryAttempt, *, success: bool) -> None:
+    # Keep the claim until the push pool has received the final result.
+    async with SessionLocal() as db:
+        await db.execute(
+            delete(ModuleRetry).where(
+                ModuleRetry.module_id == module_id,
+                ModuleRetry.retry_group_id == attempt.group_id,
+                ModuleRetry.retry_at.is_(None),
+            )
+        )
+        await db.commit()
+    if not success:
+        return
+    await ring_log.flush_async()
+    async with SessionLocal() as db:
+        failed = (
+            ExecutionLog.module_id == module_id,
+            ExecutionLog.retry_group_id == attempt.group_id,
+            ExecutionLog.status == STATUS_FAILED,
+            ExecutionLog.id < log_id,
+        )
+        ids = list(await db.scalars(select(ExecutionLog.id).where(*failed)))
+        if ids:
+            await ring_log.delete_execution_bodies(db, ids)
+            await db.execute(delete(ExecutionLog).where(*failed))
+            await db.commit()
+
+
+async def batch_waiting_for_retries(db: AsyncSession, cycle_id: str, now: datetime) -> bool:
+    retry_times = list(await db.scalars(
+        select(ModuleRetry.retry_at)
+        .join(Module, Module.id == ModuleRetry.module_id)
+        .join(PushPool, (PushPool.module_id == Module.id) & (PushPool.cycle_id == cycle_id))
+        .where(
+            ModuleRetry.cycle_id == cycle_id,
+            ModuleRetry.notify.is_(True),
+            Module.enabled.is_(True),
+            Module.load_error.is_(None),
+            Module.push_unified.is_(True),
+            PushPool.group_id.is_(None),
+        )
+    ))
+    if not retry_times:
+        return False
+    cutoff = configured_timeout_at(cycle_id, await load_unified_settings(db))
+    return now < cutoff and any(retry_at is None or retry_at < cutoff for retry_at in retry_times)

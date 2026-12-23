@@ -89,8 +89,8 @@
 
 `GET/PUT /api/push/unified-settings` 返回：
 
-- `timeout_enabled`
-- `timeout_time`
+- `timeout_enabled`：是否发送超时兜底推送。
+- `timeout_time`：参与统一推送任务的网络超时重试截止时间；开启兜底发送后同时作为兜底时间。
 - `plan_refresh_pending`：保存设置后批次计划刷新失败时为 `true`；设置已保存，但需重试/刷新计划。
 
 ## 错误响应

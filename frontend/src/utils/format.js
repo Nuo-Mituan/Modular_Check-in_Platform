@@ -49,6 +49,7 @@ export function statusMeta(status) {
 
 export function triggerLabel(trigger) {
   if (trigger === 'schedule') return '定时执行'
+  if (trigger === 'retry') return '超时重试'
   if (trigger === 'test') return '测试执行'
   return '手动执行'
 }

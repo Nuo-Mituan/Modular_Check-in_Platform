@@ -60,6 +60,15 @@
 - ✅ Idempotency under retry verified by PBT (Contract ID: `shutdown-flush-idempotency`)
 - ⚠️ `_DECAY_FLUSH_IN_PROGRESS` is never reset; this is intentional for shutdown-only semantics
 
+## 4. 模块网络超时重试 (`services/module_retries.py`)
+
+### 决策与不变量
+
+- 每个模块最多有一条待重试记录。执行结束与下次重试时间一起提交，调度器可在重启后恢复等待中的任务。开始重试和建立执行日志在同一事务内完成；服务中断正在执行的重试时，沿用运行中任务的中断规则。
+- 每次从执行结束时刻起等待一小时。参与统一推送的模块使用原执行日的业务时区兜底时间作为严格上限，开始重试前重新读取设置。（Contract ID: `module-timeout-retry-window`）
+- 重试只运行原执行中仍因网络超时失败的账号，使用当前配置并保留其它账号的结果。禁用、删除或开始新的正式执行可结束等待中的重试。开发者测试不改变重试状态。
+- 统一推送批次等待可执行的模块重试至多到兜底时间；已发送的批次不补发重试结果。重试完全成功后，同一重试链中的早期失败日志与对应环形日志可一并清理。其它链和普通历史保留。
+
 ## CI Enforcement
 - Fast unit tests (`pytest backend/tests`) provide <30s feedback on every push
 - PBT contract tests (`pytest -m property`) run as required check before merge

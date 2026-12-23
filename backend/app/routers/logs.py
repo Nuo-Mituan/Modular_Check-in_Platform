@@ -31,7 +31,7 @@ router = APIRouter(
 )
 
 LogStatus = Literal["running", "success", "failed"]
-LogTrigger = Literal["manual", "schedule"]
+LogTrigger = Literal["manual", "schedule", "retry"]
 
 _SSE_HEADERS = {
     "Cache-Control": "no-cache, no-transform",

@@ -10,7 +10,8 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select
+from sqlalchemy.engine import Connection
 
 from .config import settings
 from .database import SessionLocal, engine
@@ -212,16 +213,28 @@ async def migrate_schema() -> None:
     else:
         async with engine.begin() as connection:
             await _migrate_td19_output(connection)
+            await connection.run_sync(_add_retry_group_columns)
     if engine.dialect.name != "sqlite":
         return
 
     async with engine.begin() as connection:
+        await connection.run_sync(_add_retry_group_columns)
         await _migrate_module_columns(connection)
         await _migrate_push_columns(connection)
         await _migrate_group_columns(connection)
         await _migrate_user_columns(connection)
         await _migrate_idempotency_columns(connection)
     await _migrate_legacy_cycles()
+
+
+def _add_retry_group_columns(connection: Connection) -> None:
+    """Keep existing logs and pending retries when adding retry history links."""
+    inspector = inspect(connection)
+    for table in ("execution_logs", "module_retries"):
+        if inspector.has_table(table) and not any(
+            column["name"] == "retry_group_id" for column in inspector.get_columns(table)
+        ):
+            connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN retry_group_id VARCHAR(32)")
 
 
 async def _migrate_module_columns(connection) -> None:

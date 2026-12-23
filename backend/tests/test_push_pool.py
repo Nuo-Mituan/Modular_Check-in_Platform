@@ -1064,7 +1064,8 @@ async def test_stale_delivery_claim_is_reclaimed(monkeypatch) -> None:
 
     await init_db()
     await _disable_pool_modules()
-    cycle = "2026-12-22"
+    # Keep this batch distinct from the suite's cross-day cleanup fixtures.
+    cycle = "2099-12-22"
     module = _module(cycle="daily")
     await _add_modules(module)
     await push_pool.ensure_batch(cycle)

@@ -486,7 +486,6 @@ async def test_chrome_sync_corrupt_params_raise_conflict() -> None:
     from app.models import Module
     from app.services.bootstrap import seed_admin
     from app.services.chrome_sync import ChromeSyncCorruptError, get_module_sync
-    from app.config import settings
 
     await init_db()
     await seed_admin()

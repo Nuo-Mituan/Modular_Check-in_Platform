@@ -6,6 +6,8 @@ Each enabled module has up to three one-shot DateTrigger jobs:
 * ``module:<id>:exec``     -> the generated random execution moment
 * ``module:<id>:fallback`` -> window midpoint, only acts if no schedule exists
 
+A separate ``module:<id>:retry`` job resumes a persisted network timeout retry.
+
 Execution groups follow the same pattern, with a group plan job at local 00:05
 on the next execution day (``group:<id>:plan``) and one execution job
 (``group:<id>:exec``).
@@ -28,7 +30,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from ..config import settings
 from ..database import SessionLocal
-from ..models import GROUP_TYPE_EXECUTION, Module, ModuleGroup, ModuleGroupSchedule
+from ..models import GROUP_TYPE_EXECUTION, Module, ModuleGroup, ModuleGroupSchedule, ModuleRetry
 from ..scheduling import (
     ScheduleError,
     midpoint_scheduled_at,
@@ -36,9 +38,6 @@ from ..scheduling import (
     next_occurrence,
     period_start_for,
     repeat_sub_label,
-    next_period_start,
-    parse_hhmm,
-    period_start_for,
     random_scheduled_at,
     validate_schedule,
 )
@@ -181,15 +180,69 @@ class SchedulerService:
             self._fallback_id(module_id),
         )
 
-    def unschedule_module(self, module_id: int) -> None:
+    def unschedule_module(self, module_id: int, *, include_retry: bool = True) -> None:
         if self._scheduler is None:
             return
-        for job_id in self._module_job_ids(module_id):
+        ids = self._module_job_ids(module_id)
+        for job_id in (*ids, self._retry_id(module_id)) if include_retry else ids:
             if self._scheduler.get_job(job_id) is not None:
                 try:
                     self._scheduler.remove_job(job_id)
                 except Exception:
                     logger.debug("移除调度任务失败：%s", job_id, exc_info=True)
+
+    def _retry_id(self, module_id: int) -> str:
+        return f"{MODULE_JOB_PREFIX}{module_id}:retry"
+
+    def schedule_retry(
+        self, module_id: int, due: datetime, *, not_before: datetime | None = None,
+    ) -> None:
+        if self._scheduler is None or not self._scheduler.running:
+            return
+        earliest = not_before or datetime.now(timezone.utc) + timedelta(seconds=1)
+        self._scheduler.add_job(
+            self._run_timeout_retry,
+            trigger=DateTrigger(run_date=max(due, earliest)),
+            args=[module_id],
+            id=self._retry_id(module_id),
+            name=f"模块 {module_id} 超时重试",
+            replace_existing=True,
+            misfire_grace_time=None,
+        )
+
+    def unschedule_retry(self, module_id: int) -> None:
+        if self._scheduler is None:
+            return
+        job_id = self._retry_id(module_id)
+        if self._scheduler.get_job(job_id) is not None:
+            self._scheduler.remove_job(job_id)
+
+    async def recover_retries(self) -> None:
+        """Restore one-shot jobs from the DB after startup or scheduler errors."""
+        if not self.running:
+            return
+        async with SessionLocal() as db:
+            queued = (await db.execute(
+                select(ModuleRetry.module_id, ModuleRetry.retry_at).where(ModuleRetry.retry_at.is_not(None))
+            )).all()
+        for module_id, due in queued:
+            if due is not None and self._scheduler and self._scheduler.get_job(self._retry_id(module_id)) is None:
+                self.schedule_retry(module_id, due)
+
+    async def _run_timeout_retry(self, module_id: int) -> int | None:
+        log_id = None
+        try:
+            log_id = await run_scheduled(module_id, timeout_retry=True)
+        except Exception:
+            logger.exception("模块 %s 超时重试失败", module_id)
+        if self.running:
+            async with SessionLocal() as db:
+                row = await db.get(ModuleRetry, module_id)
+            if row is not None and row.retry_at is not None:
+                # If a test or group holds the execution lock, check again shortly.
+                earliest = datetime.now(timezone.utc) + timedelta(minutes=1) if log_id is None else None
+                self.schedule_retry(module_id, row.retry_at, not_before=earliest)
+        return log_id
 
     def _add_job(self, func, trigger, job_id: str, name: str) -> None:
         if self._scheduler is None:
@@ -375,7 +428,7 @@ class SchedulerService:
 
     async def refresh_module(self, module_id: int) -> bool:
         """Recompute module plan/execution/fallback jobs."""
-        self.unschedule_module(module_id)
+        self.unschedule_module(module_id, include_retry=False)
         from .module_groups import execution_group_for_module
 
         async with SessionLocal() as db:
@@ -517,6 +570,7 @@ class SchedulerService:
             except Exception:
                 logger.exception("整点调度补偿失败（模块 %s）", module.key)
         await self._retry_groups()
+        await self.recover_retries()
 
     async def _retry_groups(self) -> None:
         """Repair missing group plans only after the 00:05 plan boundary."""
@@ -807,7 +861,7 @@ class SchedulerService:
         try:
             from .push_pool import FLUSH_MAIN, flush_batch
 
-            await flush_batch(cycle_id, mode=FLUSH_MAIN)
+            await flush_batch(cycle_id, mode=FLUSH_MAIN, wait_for_retries=True)
         except Exception:
             logger.exception("统一推送主触发失败：%s", cycle_id)
         finally:

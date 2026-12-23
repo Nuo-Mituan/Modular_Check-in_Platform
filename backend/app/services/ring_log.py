@@ -24,8 +24,12 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
+from sqlalchemy import delete
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from ..config import settings
 from ..contracts import RingLogEntry, RingScopeEntry
+from ..models import RingLog
 from .redaction import redact_text
 
 logger = logging.getLogger(__name__)
@@ -595,6 +599,12 @@ class RingLogStore:
                     return result.rowcount or 0
         except sqlite3.Error:
             return 0
+
+    async def delete_execution_bodies(self, db: AsyncSession, ids: list[int]) -> None:
+        """Delete ring rows in the caller's execution history transaction."""
+        for start in range(0, len(ids), settings.ring_trim_batch_size):
+            batch = ids[start : start + settings.ring_trim_batch_size]
+            await db.execute(delete(RingLog).where(RingLog.ref_type == "execution", RingLog.ref_id.in_(batch)))
 
     def stats(self) -> dict[str, object]:
         self.flush()

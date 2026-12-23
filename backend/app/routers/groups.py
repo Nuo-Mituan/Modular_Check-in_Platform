@@ -154,7 +154,7 @@ async def add_group_module(
         async with groups.group_operation_guard(group_id):
             group = await groups.add_module(db, group_id, payload.module_id)
             if group.type == GROUP_TYPE_EXECUTION:
-                scheduler_service.unschedule_module(payload.module_id)
+                scheduler_service.unschedule_module(payload.module_id, include_retry=False)
                 await scheduler_service.refresh_group(group_id)
     except groups.GroupExecutionBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

@@ -21,6 +21,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
+from .contracts import RetryAccount
 from .timeutils import utcnow
 
 
@@ -195,6 +196,7 @@ class ExecutionLog(Base):
     started_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    retry_group_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     module: Mapped[Module] = relationship(back_populates="executions")
 
@@ -206,6 +208,23 @@ STATUS_FAILED = "failed"
 TRIGGER_MANUAL = "manual"
 TRIGGER_SCHEDULE = "schedule"
 TRIGGER_TEST = "test"
+TRIGGER_RETRY = "retry"
+
+
+class ModuleRetry(Base):
+    """One pending or claimed network timeout retry per module."""
+
+    __tablename__ = "module_retries"
+
+    module_id: Mapped[int] = mapped_column(
+        ForeignKey("modules.id", ondelete="CASCADE"), primary_key=True, autoincrement=False
+    )
+    # A null time means the retry has been claimed by the execution pipeline.
+    retry_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    cycle_id: Mapped[str] = mapped_column(String(10), index=True)
+    retry_group_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    notify: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    accounts: Mapped[list[RetryAccount]] = mapped_column(JSON)
 
 
 class ModuleSchedule(Base):

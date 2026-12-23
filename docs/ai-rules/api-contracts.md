@@ -133,6 +133,8 @@
 | GET | /api/system/logs | 是 | Query: scope_type, level, page, page_size | SystemLogPage | 系统环形日志 |
 | GET | /api/system/metrics | 是 | - | RuntimeMetricsOut | 运行时诊断指标 |
 
+`GET /api/logs` 的 `trigger` 可筛选 `retry`（网络超时自动重试），响应字段类型不变。
+
 ## SSE 实时日志协议
 
 ```http

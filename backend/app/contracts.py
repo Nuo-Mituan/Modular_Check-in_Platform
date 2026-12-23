@@ -45,3 +45,12 @@ class ChromeSyncData(TypedDict):
     supported: bool
     enabled: bool
     chrome_version: int | None
+
+
+class RetryAccount(TypedDict):
+    account_id: str
+    success: bool
+    message: str
+    error: str
+    duration_ms: int
+    retryable: bool

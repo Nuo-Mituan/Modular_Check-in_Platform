@@ -84,7 +84,7 @@ async def configure_daily_batch(cycle_id: str | None = None):
     return batch
 
 
-async def _flush_early_if_complete(cycle_id: str) -> None:
+async def _flush_early_if_complete(cycle_id: str, *, defer: bool = False) -> None:
     """Flush as soon as every expected module has a terminal pool result."""
     from sqlalchemy import func, select
 
@@ -104,13 +104,14 @@ async def _flush_early_if_complete(cycle_id: str) -> None:
                 PushPool.status == POOL_PENDING,
             )
         )
-        if pending:
+        if pending or (defer and batch.trigger_at is not None):
             return
         # Make the normal main-trigger guard eligible without waiting for the
         # per-module execution timeout deadline.
         batch.trigger_at = datetime.now(timezone.utc)
         await db.commit()
-    await flush_batch(cycle_id, mode=FLUSH_MAIN)
+    if not defer:
+        await flush_batch(cycle_id, mode=FLUSH_MAIN, wait_for_retries=True)
 
 
 async def record_unified_result(
@@ -121,6 +122,7 @@ async def record_unified_result(
     details: str,
     trigger: str,
     cycle_id: str | None = None,
+    defer_early: bool = False,
 ) -> None:
     cycle_id = cycle_id or cycle_id_for()
     batch = await ensure_batch(cycle_id)
@@ -178,7 +180,10 @@ async def record_unified_result(
                     await outbox_db.commit()
 
     if decision.applied:
-        await _flush_early_if_complete(cycle_id)
+        if defer_early:
+            await _flush_early_if_complete(cycle_id, defer=True)
+        else:
+            await _flush_early_if_complete(cycle_id)
         try:
             from .scheduler import scheduler_service
 
@@ -499,7 +504,7 @@ async def record_group_unified_result(
     """Record one serial execution-group result in the daily unified pool."""
     from sqlalchemy import select
 
-    from ..models import ModuleGroup, PushBatch, PushPool
+    from ..models import ModuleGroup, PushBatch
 
     cycle_id = cycle_id_for()
     state = await _unified_group_state(group_id, cycle_id)
