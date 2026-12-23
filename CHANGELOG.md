@@ -9,6 +9,7 @@
 
 ### Changed
 
+- 项目许可证由 MIT 改为 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)，Docker 镜像随附许可全文。
 - 运行概览“最近执行”调整为“最近失败”，仅展示最近执行失败的记录。
 - 运行概览的待执行计划与“即将执行”列表按执行分组聚合展示；组内模块不再单独显示，执行分组不重复出现。
 - 恢复模块本地 `.svg` 图标支持：`defusedxml` 净化 + `resvg-py` 栅格化为 PNG，远程 SVG 代理同样转 PNG；SVG Data URI 仍不支持。

@@ -1,5 +1,7 @@
 # 签到云台 · Modular Check-in Platform
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 > ## v1.1.3
 >
 > v1.1.3 将运行概览的最近记录调整为最近失败。
@@ -56,6 +58,7 @@
 - [常见问题](#常见问题)
 - [API 一览](#api-一览)
 - [更新日志](#更新日志)
+- [许可证](#许可证)
 
 ---
 
@@ -1060,3 +1063,10 @@ Cookie 会话登录；写请求还需携带 `X-CSRF-Token`。不再使用 JWT/Be
 
 示例模块仅用于演示平台能力，不包含任何真实平台接口。
 请在遵守目标平台服务条款的前提下开发自己的签到模块。
+
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)，协议来自 [the-shop/mitnc](https://github.com/the-shop/mitnc)。
+该许可排除 Anthropic, PBC 及第 2 条列出的其他主体，属于源码可用许可，不符合 [OSI 开源定义](https://opensource.org/osd)第 5 条。
+
+其他使用者可按条款使用、修改、分发和销售本项目。分发副本或实质性部分时，须保留版权声明、许可声明及第 2 条；再分发、再许可和衍生作品均须继续遵守第 2 条。第三方组件仍适用各自的许可证。

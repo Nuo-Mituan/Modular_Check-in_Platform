@@ -25,6 +25,7 @@ ENV PUID=${APP_UID} \
 
 LABEL org.opencontainers.image.title="Modular Check-in Platform" \
       org.opencontainers.image.description="Self-hosted daily check-in platform with hot-pluggable modules" \
+      org.opencontainers.image.licenses="LicenseRef-MITNC-1.0" \
       org.opencontainers.image.version="1.1.3"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -50,6 +51,7 @@ RUN groupadd --system --gid "${APP_GID}" app \
 COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
+COPY LICENSE /app/LICENSE
 COPY backend/app ./app
 COPY --from=frontend-builder /web/dist ./static
 COPY modules ./modules
