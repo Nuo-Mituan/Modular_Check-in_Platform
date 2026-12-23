@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED
+from fastapi import HTTPException
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -164,6 +165,37 @@ async def test_retries_from_finish_time_until_success_or_other_failure(runner, s
         assert failed.total == (0 if success else 3)
         detail = await get_log(final_id, db)
         assert ("签到成功" if success else "登录过期") in detail.output
+
+
+async def test_retry_success_clears_history_before_notification(runner):
+    module_id = runner.module_id
+    runner.run.side_effect = [
+        httpx.ConnectTimeout("connect"),
+        {"success": False, "message": "请求超时"},
+        {"success": True, "message": "已签到"},
+    ]
+    first_id = await execution.run_scheduled(module_id)
+    runner.now = (await pending(module_id)).retry_at
+    second_id = await execution.run_scheduled(module_id, timeout_retry=True)
+    runner.now = (await pending(module_id)).retry_at
+
+    async def check_history(*_args, **_kwargs):
+        # The UI refreshes on completion, while delivery can still be in progress.
+        async with SessionLocal() as db:
+            page = await list_logs(module_id, None, None, 1, 20, db)
+            assert page.total == 1
+            assert page.items[0].trigger == "retry" and page.items[0].status == "success"
+            for old_id in (first_id, second_id):
+                with pytest.raises(HTTPException) as missing:
+                    await get_log(old_id, db)
+                assert missing.value.status_code == 404
+                assert not await ring_log.read_execution_async(old_id)
+        assert (await pending(module_id)).retry_at is None
+
+    runner.notify.side_effect = check_history
+    await execution.run_scheduled(module_id, timeout_retry=True)
+    runner.notify.assert_awaited_once()
+    assert await pending(module_id) is None
 
 
 async def test_cleanup_is_scoped_to_one_retry_group_even_on_the_same_day(runner):

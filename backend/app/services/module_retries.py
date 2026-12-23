@@ -15,6 +15,8 @@ from ..database import SessionLocal
 from ..models import (
     GROUP_TYPE_EXECUTION,
     STATUS_FAILED,
+    STATUS_SUCCESS,
+    TRIGGER_RETRY,
     ExecutionLog,
     Module,
     ModuleGroup,
@@ -125,7 +127,7 @@ async def store_next_retry(
     return due
 
 
-async def finish_retry(module_id: int, log_id: int, attempt: RetryAttempt, *, success: bool) -> None:
+async def finish_retry(module_id: int, attempt: RetryAttempt) -> None:
     # Keep the claim until the push pool has received the final result.
     async with SessionLocal() as db:
         await db.execute(
@@ -136,21 +138,26 @@ async def finish_retry(module_id: int, log_id: int, attempt: RetryAttempt, *, su
             )
         )
         await db.commit()
-    if not success:
+
+
+async def clear_recovered_timeouts(db: AsyncSession, log: ExecutionLog) -> None:
+    """Remove earlier failures in the same transaction that saves the successful retry."""
+    if log.trigger != TRIGGER_RETRY or log.status != STATUS_SUCCESS or not log.retry_group_id:
         return
+    # Drain the separate SQLite writer before begin_nested() flushes the success
+    # and takes the write lock. A cleanup error rolls back only the savepoint.
     await ring_log.flush_async()
-    async with SessionLocal() as db:
+    async with db.begin_nested():
         failed = (
-            ExecutionLog.module_id == module_id,
-            ExecutionLog.retry_group_id == attempt.group_id,
+            ExecutionLog.module_id == log.module_id,
+            ExecutionLog.retry_group_id == log.retry_group_id,
             ExecutionLog.status == STATUS_FAILED,
-            ExecutionLog.id < log_id,
+            ExecutionLog.id < log.id,
         )
         ids = list(await db.scalars(select(ExecutionLog.id).where(*failed)))
         if ids:
             await ring_log.delete_execution_bodies(db, ids)
             await db.execute(delete(ExecutionLog).where(*failed))
-            await db.commit()
 
 
 async def batch_waiting_for_retries(db: AsyncSession, cycle_id: str, now: datetime) -> bool:

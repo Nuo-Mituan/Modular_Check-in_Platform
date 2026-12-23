@@ -2,6 +2,11 @@
 
 ## [1.1.3] - 2026-12-15
 
+### Added
+
+- 模块因连接或请求超时失败时，从每次执行结束起等待 1 小时，只重试仍超时的账号，直到成功或出现其他失败原因。开启统一推送时，重试受原执行日的兜底时间限制。
+- 执行日志新增“超时重试”筛选项。自动重试全部成功后，本轮只保留最终成功记录，清理此前的超时失败记录及正文。
+
 ### Changed
 
 - 运行概览“最近执行”调整为“最近失败”，仅展示最近执行失败的记录。
@@ -139,7 +144,6 @@
 - [BREAKING] Removed the internal `is_new` parameter from `_module_field_values`; create/update both use `_module_field_values(config)` and set `directory_name` explicitly at the create call site. This internal helper has no external callers.
 
 ### Added
-- 模块因连接或请求超时失败时，每小时重试仍超时的账号，直到成功或出现其它失败原因；统一推送启用时按兜底时间停止。
 - Added `/app/down` (`DOWN_DIR`) shared download directory for download-capable modules, with 700 permissions, a persistent Compose volume (`DOWN_DIR_HOST`), and a resolved absolute path exposed via `DOWN_DIR`.
 - Created pbt_bootstrap.py CLI tool for standardized PBT contract scaffolding
 - Released State Machine Refactoring Playbook v2.0 with integration hardening patterns from R54-R55

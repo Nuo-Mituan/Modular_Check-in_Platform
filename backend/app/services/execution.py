@@ -52,6 +52,7 @@ from .module_retries import (
     RetryAttempt,
     cancel_retry,
     claim_retry,
+    clear_recovered_timeouts,
     finish_retry,
     is_network_timeout,
     store_next_retry,
@@ -872,7 +873,6 @@ async def _complete_attempt(
     finished_at = utcnow()
     cycle_id = retry.cycle_id if retry else started_at.astimezone(settings.timezone_info).date().isoformat()
     due = None
-    saved = False
     cancelled = outcome.cancelled
     try:
         due = await _finalize(
@@ -887,7 +887,6 @@ async def _complete_attempt(
             retry=retry,
             notify=not suppress_push and trigger != TRIGGER_MANUAL,
         )
-        saved = True
         if due is not None:
             capture.writeline(f"下次超时重试：{due.astimezone(settings.timezone_info):%Y-%m-%d %H:%M:%S}")
             from .scheduler import scheduler_service
@@ -912,10 +911,7 @@ async def _complete_attempt(
     finally:
         if retry and due is None:
             try:
-                await finish_retry(
-                    module_id, log_id, retry,
-                    success=saved and not cancelled and outcome.status == STATUS_SUCCESS,
-                )
+                await finish_retry(module_id, retry)
             except Exception:
                 logger.exception("清理重试记录失败（log_id=%s）", log_id)
     return cancelled
@@ -991,6 +987,11 @@ async def _finalize(
                 logger.error("执行日志 ring 写入失败，输出未落库 log_id=%s", log_id)
             log.finished_at = finished_at
             log.duration_ms = duration_ms
+            if retry is not None and log.retry_group_id == retry.group_id:
+                try:
+                    await clear_recovered_timeouts(db, log)
+                except Exception:
+                    logger.exception("未能清理本轮超时日志（log_id=%s）", log_id)
         module = await db.get(Module, module_id)
         if module is not None:
             module.last_status = status
