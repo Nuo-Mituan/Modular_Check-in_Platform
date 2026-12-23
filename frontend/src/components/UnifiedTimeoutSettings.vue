@@ -13,30 +13,30 @@
         :loading="saving"
         active-text="开启兜底"
         inactive-text="不兜底"
-        @change="save"
+        @change="saveEnabled"
       />
     </div>
     <div class="panel-body timeout-body">
-      <span class="timeout-label">{{ enabled ? '超时推送时间' : '重试截止时间' }}</span>
-      <el-time-picker
-        v-model="timeModel"
-        format="HH:mm"
-        value-format="HH:mm"
-        :disabled="saving"
-        :clearable="false"
-        placeholder="23:30"
-        @change="save"
-      />
+      <template v-if="enabled">
+        <span class="timeout-label">超时推送时间</span>
+        <el-time-picker
+          v-model="timeModel"
+          format="HH:mm"
+          value-format="HH:mm"
+          :clearable="false"
+          placeholder="23:30"
+          @change="saveTime"
+        />
+      </template>
       <p class="timeout-note">
-        统一推送模块遇到连接超时或请求超时后，每隔 1 小时重试，到当天 {{ timeModel }} 停止。
-        关闭兜底仅取消补发，重试仍按此时间截止。主触发成功后不会再次推送。
+        该配置仅作异常补偿：主触发成功后不会再次推送；兜底触发会将未完成模块标记为“推送超时”。
       </p>
     </div>
   </section>
 </template>
 
 <script setup>
-import { computed, nextTick } from 'vue'
+import { computed } from 'vue'
 
 const props = defineProps({
   enabled: { type: Boolean, default: false },
@@ -54,12 +54,16 @@ const timeModel = computed({
   set: (value) => emit('update:time', value || '23:30'),
 })
 
-async function save() {
-  await nextTick() // The parent supplies both v-model values as props.
-  emit('save', {
-    enabled: enabledModel.value,
-    time: timeModel.value,
-  })
+function saveEnabled(value) {
+  const enabled = Boolean(value)
+  emit('update:enabled', enabled)
+  emit('save', { enabled, time: timeModel.value })
+}
+
+function saveTime(value) {
+  const time = value || '23:30'
+  emit('update:time', time)
+  emit('save', { enabled: enabledModel.value, time })
 }
 </script>
 

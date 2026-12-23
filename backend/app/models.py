@@ -21,7 +21,6 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
-from .contracts import RetryAccount
 from .timeutils import utcnow
 
 
@@ -133,6 +132,10 @@ class Module(Base):
     repeat_sub_value: Mapped[str] = mapped_column(String(10), default="")
 
     multi_account: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Per-module execution timeout; also drives the unified-push wait (no default).
+    execution_timeout_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=300
+    )
     # Legacy aggregate kept in sync by the API for older clients.
     push_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     # Independent = push this run immediately; unified = contribute to the
@@ -188,12 +191,7 @@ class ExecutionLog(Base):
     module_name: Mapped[str] = mapped_column(String(120))
     trigger: Mapped[str] = mapped_column("trigger_type", String(16), default="manual")
     status: Mapped[str] = mapped_column(String(16), default="running", index=True)
-    # Mark failed attempts eligible for cleanup when their retry group succeeds.
-    retry_group_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # Deprecated in rc.2: new output lives in ring_logs (ref_id=ExecutionLog.id).
-    # Kept nullable for v5 read-only fallback; removal is a v2.0 migration.
-    output: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -208,21 +206,6 @@ STATUS_FAILED = "failed"
 TRIGGER_MANUAL = "manual"
 TRIGGER_SCHEDULE = "schedule"
 TRIGGER_TEST = "test"
-TRIGGER_RETRY = "retry"
-
-
-class ModuleRetry(Base):
-    """One outstanding network timeout retry, independent of the period plan."""
-
-    __tablename__ = "module_retries"
-
-    module_id: Mapped[int] = mapped_column(
-        ForeignKey("modules.id", ondelete="CASCADE"), primary_key=True
-    )
-    retry_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
-    cycle_id: Mapped[str] = mapped_column(String(10))
-    retry_group_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    accounts: Mapped[dict[str, RetryAccount]] = mapped_column(JSON)
 
 
 class ModuleSchedule(Base):
@@ -248,6 +231,96 @@ class ModuleSchedule(Base):
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     module: Mapped[Module] = relationship(back_populates="schedules")
+
+
+GROUP_TYPE_NORMAL = "normal"
+GROUP_TYPE_EXECUTION = "execution"
+
+
+class ModuleGroup(Base):
+    """User-defined module group; execution groups enforce serial runs."""
+
+    __tablename__ = "module_groups"
+    __table_args__ = (
+        CheckConstraint(
+            "type IN ('normal','execution')", name="ck_module_groups_type"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    type: Mapped[str] = mapped_column(String(16), default=GROUP_TYPE_NORMAL)
+    icon_module_id: Mapped[int | None] = mapped_column(
+        ForeignKey("modules.id", ondelete="SET NULL"), nullable=True
+    )
+    execute_time: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    start_time: Mapped[str] = mapped_column(String(5), default="08:00")
+    end_time: Mapped[str] = mapped_column(String(5), default="09:00")
+    repeat_cycle: Mapped[str] = mapped_column(String(20), default="daily")
+    repeat_sub_value: Mapped[str] = mapped_column(String(10), default="")
+    push_unified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    push_independent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    last_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    last_scheduled_run_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime, nullable=True
+    )
+    last_success_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_failed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, default=utcnow, onupdate=utcnow
+    )
+
+    members: Mapped[list["ModuleGroupMember"]] = relationship(
+        back_populates="group",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="ModuleGroupMember.position",
+    )
+
+
+class ModuleGroupSchedule(Base):
+    """Persisted random/fixed execution time for one group recurrence period."""
+
+    __tablename__ = "module_group_schedules"
+    __table_args__ = (
+        UniqueConstraint(
+            "group_id", "period_start", name="uq_module_group_schedule_period"
+        ),
+        Index(
+            "ix_module_group_schedules_group_period", "group_id", "period_start"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    group_id: Mapped[int] = mapped_column(
+        ForeignKey("module_groups.id", ondelete="CASCADE"), index=True
+    )
+    period_start: Mapped[date] = mapped_column(Date, index=True)
+    scheduled_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    generated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    executed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+
+
+class ModuleGroupMember(Base):
+    __tablename__ = "module_group_members"
+    __table_args__ = (
+        UniqueConstraint("group_id", "module_id", name="uq_group_member"),
+        Index("ix_group_members_group_position", "group_id", "position"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    group_id: Mapped[int] = mapped_column(
+        ForeignKey("module_groups.id", ondelete="CASCADE"), index=True
+    )
+    module_id: Mapped[int] = mapped_column(
+        ForeignKey("modules.id", ondelete="CASCADE"), index=True
+    )
+    position: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    group: Mapped[ModuleGroup] = relationship(back_populates="members")
 
 
 class PushConfig(Base):
@@ -340,6 +413,9 @@ class PushPool(Base):
     module_id: Mapped[int] = mapped_column(
         ForeignKey("modules.id", ondelete="CASCADE"), index=True
     )
+    group_id: Mapped[int | None] = mapped_column(
+        ForeignKey("module_groups.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     module_key: Mapped[str] = mapped_column(String(80))
     module_name: Mapped[str] = mapped_column(String(120))
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
@@ -382,6 +458,8 @@ class PushBatch(Base):
     trigger_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     timeout_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     timeout_attempted_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    delivery_started_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    delivery_claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_attempt_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     flushed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
 

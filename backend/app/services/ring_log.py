@@ -24,12 +24,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
-from sqlalchemy import Select, delete
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from ..config import settings
 from ..contracts import RingLogEntry, RingScopeEntry
-from ..models import RingLog
 from .redaction import redact_text
 
 logger = logging.getLogger(__name__)
@@ -56,7 +52,7 @@ class RingLogStore:
         self._dropped = 0
         self._initialized = False
         self._retention_days = max(1, min(365, int(settings.log_retention_days)))
-        self._path = settings.data_dir / "checkin.db"
+        self._path = settings.sqlite_file_path or (settings.data_dir / "checkin.db")
 
     # --------------------------------------------------------------- lifecycle
     def initialize(self) -> None:
@@ -599,20 +595,6 @@ class RingLogStore:
                     return result.rowcount or 0
         except sqlite3.Error:
             return 0
-
-    async def delete_execution_bodies(self, db: AsyncSession, ids: Select[tuple[int]]) -> None:
-        """Delete flushed output with its metadata when both share the SQLite database."""
-        url = db.get_bind().engine.url
-        if url.get_backend_name() == "sqlite" and url.database == str(self._path):
-            await db.execute(
-                delete(RingLog)
-                .where(RingLog.ref_type == "execution", RingLog.ref_id.in_(ids))
-                .execution_options(synchronize_session=False)
-            )
-        else:
-            # A custom application database can be separate from the local ring store.
-            values = (await db.scalars(ids)).all()
-            await asyncio.to_thread(self.delete_execution_ids, values)
 
     def stats(self) -> dict[str, object]:
         self.flush()

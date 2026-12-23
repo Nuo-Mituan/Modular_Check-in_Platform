@@ -1,11 +1,93 @@
 # Changelog
 
-## [Unreleased]
+## [1.1.3] - 2026-12-15
 
-### Added
+### Changed
 
-- 已启用模块因连接超时、请求超时失败时，每隔 1 小时重试超时账号。支持重启恢复和按「超时重试」筛选日志；统一推送模块在当天兜底时间截止。启动时自动创建 `module_retries` 表。
-- 模块自动重试成功后，清理本轮此前仅因网络超时失败的执行记录和日志正文，保留最终成功结果。升级前缺少重试标识的记录保持原样。
+- 运行概览“最近执行”调整为“最近失败”，仅展示最近执行失败的记录。
+- 运行概览的待执行计划与“即将执行”列表按执行分组聚合展示；组内模块不再单独显示，执行分组不重复出现。
+- 恢复模块本地 `.svg` 图标支持：`defusedxml` 净化 + `resvg-py` 栅格化为 PNG，远程 SVG 代理同样转 PNG；SVG Data URI 仍不支持。
+- 执行分组下期计划改为执行日 00:05 生成（与普通模块计划刷新节奏一致）；执行结束后不再立即刷新下一期时间。
+- 执行分组增加整点调度补偿与计划任务异常重试，避免 00:05 计划丢失后下期时间长期为空。
+- 执行分组当天执行完成后，“下次执行”在下一期计划尚未生成前显示“已执行”，不再显示“未安排”。
+- 模块目录新增普通分组与执行分组；执行分组支持每日执行时间、严格顺序、失败停止与组内模块执行时间屏蔽。
+- 执行分组支持与模块一致的随机时间窗/重复周期，以及组级统一推送、独立推送；组内模块自身推送被屏蔽。
+- 分组支持自定义简介；已归入分组的模块从模块目录一级列表隐藏；执行分组支持重新生成执行时间。
+- 执行分组详情显式展示本期执行时间，重新生成按钮移入分组设置；执行分组内模块的执行时间/推送控件在模块详情页置灰。
+- Dashboard API 增加可选 recent_status 过滤参数，保持默认响应兼容。
+
+## [1.1.2] - 2026-11-28
+
+### Changed
+
+- Python 运行时、Docker 构建、CI、ruff/mypy 目标迁移到 Python 3.13。
+- 开发依赖升级为 pytest 9.2.0 + pytest-asyncio 1.5.0，修复安装冲突。
+- Pillow/redis/hypothesis 下限提升到具备 cp313 wheel 的版本。
+
+### Tests
+
+- 固定长链路 API 集成测试时钟，消除跨午夜偶发失败；新增 freezegun。
+
+### Backend
+
+- FastAPI 0.165.0、Uvicorn 0.55.0、SQLAlchemy 2.1.9、aiosqlite 0.22.1。
+- APScheduler 3.11.3、cryptography 50.0.2、pydantic-settings 2.16.3。
+- httpx 0.29.0、python-multipart 0.0.34、Pillow 13.0.0、redis 8.2.0。
+- ruff 0.17.6、mypy 2.4.1。
+- 显式保持 SQLite NullPool，避免 SQLAlchemy 2.1 默认 QueuePool 改变连接语义。
+
+### Frontend
+
+- 升级 overrides：minimatch 11.0.10、glob 14.0.6，npm audit 0。
+
+- Vue 3.5.46、Element Plus 2.14.9、Pinia 4.1.0、Vue Router 5.5.3。
+- Vite 8.4.0、@vitejs/plugin-vue 6.0.11、Vitest 5.1.2、jsdom 31.0.1。
+- 适配 Vite 8/Rolldown 的 manualChunks 配置，Node 要求 >=22.22.2。
+- Element Plus 按需组件导入并移除全量图标注册，vendor JS 体积约减半。
+- 抽取共享 Vite 插件配置，Vitest 与生产构建共用 Element Plus 自动解析。
+
+### Docs
+
+- `.cursorrules` / `.cursorrules.md` 合并迁移为 `AGENTS.md`。
+
+### Fixed
+
+- 模块预期执行时间日志按模块/日期/时间点去重，避免整点补偿每小时刷屏。
+- 拆分 module_loader 的 validate_config 与参数归一化函数，全部后端函数低于 80 行。
+- 拆分 Settings.prepare 与 schedules._ensure_current_locked，降低配置和调度生成耦合。
+- 统一设置响应新增 plan_refresh_pending；刷新失败不再静默返回成功。
+- 拆分 module_upload 安装流程与 migrate_modules 迁移流程。
+- 保存统一推送超时设置后立即重算当天批次时间并刷新调度，避免新设置当天不生效。
+- 统一推送增加“全部模块已完成立即触发”，同时保留 execution_timeout 主触发/兜底条件。
+- 定时执行完成结果由执行器直接写入 push_pool，与通知渲染解耦，不依赖 sweep 采集。
+- 提前发送成功后进入 sent 终态，阻止主触发/超时兜底重复推送。
+- 修复 ruff F/E9 与 Python 3.13 目标下的 mypy 类型问题。
+- 修复 import-linter CI 无效安装步骤。
+
+
+## [1.1.1] - 2026-11-26
+
+### Fixed
+
+- 管理员强密码不再在重启时被重置为必须改密。
+- 统一推送兜底失败不再触发 failed→failed 非法跃迁或重复发送。
+- 账号返回消息在敏感上下文中完成精确脱敏。
+- 发布脚本恢复 git_commit 溯源。
+
+### Security / Async
+
+- PBKDF2 校验移出事件循环；自定义驱动同步 send 移入线程。
+- 可信代理默认仅 127.0.0.1，支持 TRUSTED_PROXY_IPS。
+- 多账号模块拒绝 Chrome 同步。
+- SQLite WAL/权限/ring 路径按 DATABASE_URL 解析。
+- 模块导入临时 sys.path，导入后立即移除。
+
+### Unified Push
+
+- noop 批次重开时重置触发时间。
+- 移除模块的池明细置为 skipped。
+- outbox 达到最大尝试次数进入 dead 终态。
+
 
 ## [1.0.6] - 2026-10-31
 
@@ -57,6 +139,7 @@
 - [BREAKING] Removed the internal `is_new` parameter from `_module_field_values`; create/update both use `_module_field_values(config)` and set `directory_name` explicitly at the create call site. This internal helper has no external callers.
 
 ### Added
+- Added `/app/down` (`DOWN_DIR`) shared download directory for download-capable modules, with 700 permissions, a persistent Compose volume (`DOWN_DIR_HOST`), and a resolved absolute path exposed via `DOWN_DIR`.
 - Created pbt_bootstrap.py CLI tool for standardized PBT contract scaffolding
 - Released State Machine Refactoring Playbook v2.0 with integration hardening patterns from R54-R55
 - Published team enablement materials for State Machine Refactoring Playbook
