@@ -10,7 +10,6 @@
 
 # 文档和说明
 README.md
-LICENSE
 docs/
 *.md
 .cursorruless
@@ -49,3 +48,6 @@ tools/
 backend/observability/
 pyproject.toml
 pytest.ini
+
+# All runtime images ship the project license at /app/LICENSE.
+!LICENSE
