@@ -22,6 +22,10 @@
 - 执行分组详情显式展示本期执行时间，重新生成按钮移入分组设置；执行分组内模块的执行时间/推送控件在模块详情页置灰。
 - Dashboard API 增加可选 recent_status 过滤参数，保持默认响应兼容。
 
+### Fixed
+
+- 修复 `.dockerignore` 排除 `LICENSE` 导致 GitHub Actions 中 Docker Buildx 构建失败的问题。
+
 ## [1.1.2] - 2026-11-28
 
 ### Changed

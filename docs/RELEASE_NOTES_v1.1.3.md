@@ -64,3 +64,4 @@
 
 - 本版项目许可证由 MIT 改为 [MIT + NO CLAUDE（MITNC-1.0）](../LICENSE)。该许可排除 Anthropic, PBC 及第 2 条列出的其他主体，属于源码可用许可。再分发、再许可及衍生作品须遵守第 2 条。
 - Docker 镜像在 `/app/LICENSE` 提供许可全文。此前按 MIT 许可取得的副本及第三方组件仍适用各自的原许可。
+- 修复 GitHub Actions 构建镜像时找不到 `LICENSE` 的问题。根目录 `.dockerignore` 显式保留该文件。
