@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from app.crypto import EncryptionContext, ParameterCipher, ParameterDecryptionError, mask_secret
+from app.models import Module
 from app.module_loader import (
     MAX_ACCOUNTS,
     ModuleConfigError,
@@ -419,9 +420,9 @@ def test_chrome_version_param_boundaries() -> None:
     )
     for value in (1, 999):
         assert validate_and_normalize_params(config, {"chrome_version": value})["chrome_version"] == value
-    for value in (0, 1000, "not-a-number", 1.5):
+    for invalid in (0, 1000, "not-a-number", 1.5):
         with pytest.raises(ModuleConfigError):
-            validate_and_normalize_params(config, {"chrome_version": value})
+            validate_and_normalize_params(config, {"chrome_version": invalid})
 
 
 def test_fixed_schedule_window() -> None:
@@ -447,7 +448,6 @@ def test_chrome_sync_validator_rejects_float() -> None:
 
 
 def test_chrome_sync_uses_module_param_validation() -> None:
-    from app.models import Module
     from app.services.module_params import validate_module_params
 
     module = Module(
@@ -464,29 +464,63 @@ def test_chrome_sync_uses_module_param_validation() -> None:
         validate_module_params(module, {"chrome_version": 1.5})
 
 
-def test_chrome_sync_refreshes_stale_param_schema_from_runtime_config() -> None:
-    from app.models import Module
+@pytest.fixture
+def chrome_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Module:
+    """Exercise real config loading without requiring an optional module installation."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "modules_dir", tmp_path)
+    directory = tmp_path / "chrome-files"
+    directory.mkdir()
+    config = {
+        "name": "Chrome test",
+        "params": [
+            {"key": "chrome_version", "label": "Chrome 主版本号", "type": "number", "default": 156}
+        ],
+    }
+    (directory / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    return Module(
+        key="chrome-test",
+        directory_name=directory.name,
+        name=config["name"],
+        multi_account=False,
+        param_schema=[],
+    )
+
+
+def test_chrome_sync_refreshes_stale_param_schema_from_runtime_config(chrome_module: Module) -> None:
     from app.services.module_params import config_from_module
 
-    module = Module(key="e-hentai", name="e-hentai", param_schema=[])
-    config = config_from_module(module)
+    config = config_from_module(chrome_module)
     assert any(param.key == "chrome_version" for param in config.params)
-    assert any(item.get("key") == "chrome_version" for item in module.param_schema)
+    assert any(item.get("key") == "chrome_version" for item in chrome_module.param_schema)
 
 
 @pytest.mark.asyncio
-async def test_chrome_support_refreshes_stale_schema_before_gate() -> None:
-    from app.models import Module
+async def test_chrome_support_refreshes_stale_schema_before_gate(chrome_module: Module) -> None:
     from app.services.chrome_sync import module_supports_chrome
 
-    module = Module(key="e-hentai", name="e-hentai", param_schema=[])
-    assert await module_supports_chrome(module, persist_schema=True) is True
-    assert any(item.get("key") == "chrome_version" for item in module.param_schema)
+    assert await module_supports_chrome(chrome_module, persist_schema=True) is True
+    assert any(item.get("key") == "chrome_version" for item in chrome_module.param_schema)
+
+
+@pytest.mark.asyncio
+async def test_chrome_support_detects_removed_parameter(chrome_module: Module, tmp_path: Path) -> None:
+    import asyncio
+
+    from app.services.chrome_sync import module_supports_chrome
+
+    assert await module_supports_chrome(chrome_module, persist_schema=True) is True
+    assert chrome_module.directory_name
+    path = tmp_path / chrome_module.directory_name / "config.json"
+    config = {"name": chrome_module.name, "params": []}
+    await asyncio.to_thread(path.write_text, json.dumps(config), encoding="utf-8")
+    assert await module_supports_chrome(chrome_module, persist_schema=True) is False
+    assert chrome_module.param_schema == []
 
 
 @pytest.mark.asyncio
 async def test_module_config_parse_failure_is_not_silently_fallen_back(tmp_path, monkeypatch) -> None:
-    from app.models import Module
     from app.services import module_params
 
     module = Module(key="broken-config", name="broken", param_schema=[])
@@ -497,23 +531,21 @@ async def test_module_config_parse_failure_is_not_silently_fallen_back(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_chrome_read_config_does_not_mutate_schema() -> None:
-    from app.models import Module
+async def test_chrome_read_config_does_not_mutate_schema(chrome_module: Module) -> None:
     from app.services.module_params import load_module_config
 
-    module = Module(key="e-hentai", name="e-hentai", param_schema=[])
-    config = await load_module_config(module, persist_schema=False)
+    config = await load_module_config(chrome_module, persist_schema=False)
     assert any(param.key == "chrome_version" for param in config.params)
-    assert module.param_schema == []
+    assert chrome_module.param_schema == []
 
 
 @pytest.mark.asyncio
-async def test_chrome_config_loaded_once_for_support_and_validation(monkeypatch) -> None:
-    from app.models import Module
+async def test_chrome_config_loaded_once_for_support_and_validation(
+    chrome_module: Module, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from app.services import module_params
     from app.services.chrome_sync import module_supports_chrome
 
-    module = Module(key="e-hentai", name="e-hentai", param_schema=[])
     calls = {"n": 0}
     original = module_params.parse_config_file
 
@@ -522,12 +554,12 @@ async def test_chrome_config_loaded_once_for_support_and_validation(monkeypatch)
         return original(path)
 
     monkeypatch.setattr(module_params, "parse_config_file", counted)
-    config = await module_params.load_module_config(module, persist_schema=False)
-    assert await module_supports_chrome(module, config=config) is True
-    try:
-        module_params.validate_module_params_with_config(config, {"chrome_version": 156})
-    except Exception:
-        pass
+    config = await module_params.load_module_config(chrome_module, persist_schema=False)
+    assert await module_supports_chrome(chrome_module, config=config) is True
+    params = module_params.validate_module_params_with_config(config, {"chrome_version": 159})
+    assert params["chrome_version"] == 159
+    with pytest.raises(ModuleConfigError):
+        module_params.validate_module_params_with_config(config, {"chrome_version": 1.5})
     assert calls["n"] == 1
 
 

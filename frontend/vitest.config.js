@@ -15,6 +15,7 @@ export default defineConfig({
       'tests/**/unified-timeout-settings.test.mjs', 'tests/**/http-error-message.test.mjs',
       'tests/**/icon-error-message.test.mjs', 'tests/**/version-check.test.mjs',
       'tests/**/dashboard-upcoming.test.mjs',
+      'tests/**/log-retry-trigger.test.mjs',
       'tests/**/group-schedule.test.mjs'],
   },
 })

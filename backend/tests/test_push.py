@@ -204,10 +204,10 @@ async def test_corrupt_push_config_is_not_silently_overwritten() -> None:
             db.add(row)
         row.channel = "bark"
         row.config_encrypted = "not-a-valid-v1-or-v2-token"
-        await db.commit()
+        # Keep the invalid token in this transaction. Closing the session rolls it back.
+        await db.flush()
         original = row.config_encrypted
-    with pytest.raises(PushConfigError):
-        async with SessionLocal() as db:
+        with pytest.raises(PushConfigError, match="原推送配置无法解密"):
             await save_push_config(
                 db,
                 "bark",
@@ -215,7 +215,6 @@ async def test_corrupt_push_config_is_not_silently_overwritten() -> None:
                 "{event}",
                 "{result}",
             )
-    async with SessionLocal() as db:
-        row = await db.get(PushConfig, 1)
-        assert row is not None
+        await db.flush()
+        await db.refresh(row)
         assert row.config_encrypted == original

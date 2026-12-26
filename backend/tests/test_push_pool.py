@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -87,6 +88,16 @@ async def _clear_push_state() -> None:
         await db.execute(delete(PushPool))
         await db.execute(delete(PushBatch))
         await db.commit()
+
+
+@pytest.fixture
+async def isolated_push_batches() -> AsyncIterator[None]:
+    """Keep sweeps relative to today from leaving terminal batches for fixed-date tests."""
+    await init_db()
+    await _clear_push_state()
+    await _disable_pool_modules()
+    yield
+    await _clear_push_state()
 
 
 @pytest.fixture
@@ -861,14 +872,12 @@ async def test_direct_flush_rejects_expired_batch() -> None:
 
 
 @pytest.mark.asyncio
-async def test_noop_batch_restores_outbox_audit() -> None:
+async def test_noop_batch_restores_outbox_audit(isolated_push_batches) -> None:
     from app.models import PushOutbox
 
-    await init_db()
-    await _clear_push_state()
-    await _disable_pool_modules()
-    cycle = datetime.now(settings.timezone_info).date().isoformat()
-    only_skip = _module(cycle="yearly", sub="01-01")
+    today = datetime.now(settings.timezone_info).date()
+    cycle = today.isoformat()
+    only_skip = _module(cycle="weekly", sub=str((today + timedelta(days=1)).isoweekday()))
     await _add_modules(only_skip)
     await push_pool.ensure_batch(cycle)
     await push_pool.flush_due_batches()
@@ -885,17 +894,7 @@ async def test_noop_batch_restores_outbox_audit() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cross_day_pending_batches_are_terminalized() -> None:
-    from datetime import timedelta
-
-    await init_db()
-    await _clear_push_state()
-    await _disable_pool_modules()
-    from sqlalchemy import delete
-    async with SessionLocal() as db:
-        await db.execute(delete(PushPool))
-        await db.execute(delete(PushBatch))
-        await db.commit()
+async def test_cross_day_pending_batches_are_terminalized(isolated_push_batches) -> None:
     today = datetime.now(settings.timezone_info).date()
     skip_cycle = (today - timedelta(days=2)).isoformat()
     active_cycle = (today - timedelta(days=1)).isoformat()
@@ -1064,7 +1063,6 @@ async def test_stale_delivery_claim_is_reclaimed(monkeypatch) -> None:
 
     await init_db()
     await _disable_pool_modules()
-    # Keep this batch distinct from the suite's cross-day cleanup fixtures.
     cycle = "2099-12-22"
     module = _module(cycle="daily")
     await _add_modules(module)
@@ -1110,11 +1108,24 @@ async def test_cleanup_dead_outbox(monkeypatch) -> None:
     assert deleted >= 1
 
 
+async def _record_late_success(batch: PushBatch, module_id: int) -> None:
+    """Write from a second session strictly after the claim, even with a frozen clock."""
+    assert batch.delivery_started_at is not None
+    async with SessionLocal() as late_db:
+        row = await late_db.scalar(
+            select(PushPool).where(
+                PushPool.cycle_id == batch.cycle_id, PushPool.module_id == module_id
+            )
+        )
+        assert row is not None
+        row.status = "success"
+        row.message = "late"
+        row.updated_at = batch.delivery_started_at + timedelta(microseconds=1)
+        await late_db.commit()
+
+
 @pytest.mark.asyncio
 async def test_late_result_during_send_is_supplemented(monkeypatch) -> None:
-    from datetime import timezone
-    from app.models import PushPool
-    from app.services import push_delivery
     from app.services.push_delivery import SendOutcome
 
     await init_db()
@@ -1131,16 +1142,7 @@ async def test_late_result_during_send_is_supplemented(monkeypatch) -> None:
     supplements: list[tuple] = []
 
     async def fake_send(db, batch, summary, *, config, timeout=False):
-        async with SessionLocal() as late_db:
-            row = await late_db.scalar(
-                select(PushPool).where(
-                    PushPool.cycle_id == cycle, PushPool.module_id == module_id
-                )
-            )
-            assert row is not None
-            row.status = "success"
-            row.message = "late"
-            await late_db.commit()
+        await _record_late_success(batch, module_id)
         return config, SendOutcome(sent=True)
 
     async def fake_supplement(*args):
@@ -1155,9 +1157,6 @@ async def test_late_result_during_send_is_supplemented(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_late_supplement_failure_keeps_row(monkeypatch) -> None:
-    from datetime import timezone
-    from app.models import PushPool
-    from app.services import push_delivery
     from app.services.push_delivery import SendOutcome
 
     await init_db()
@@ -1173,16 +1172,7 @@ async def test_late_supplement_failure_keeps_row(monkeypatch) -> None:
         await db.commit()
 
     async def fake_send(db, batch, summary, *, config, timeout=False):
-        async with SessionLocal() as late_db:
-            row = await late_db.scalar(
-                select(PushPool).where(
-                    PushPool.cycle_id == cycle, PushPool.module_id == module_id
-                )
-            )
-            assert row is not None
-            row.status = "success"
-            row.message = "late"
-            await late_db.commit()
+        await _record_late_success(batch, module_id)
         return config, SendOutcome(sent=True)
 
     async def failed_supplement(*_args):
@@ -1201,9 +1191,6 @@ async def test_late_supplement_failure_keeps_row(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_none_mode_keeps_late_row(monkeypatch) -> None:
-    from datetime import timezone
-    from app.config import settings
-    from app.services import push_delivery
     from app.services.push_delivery import SendOutcome
 
     await init_db()
@@ -1221,16 +1208,7 @@ async def test_none_mode_keeps_late_row(monkeypatch) -> None:
     settings.push_after_flush_mode = "none"
     try:
         async def fake_send(db, batch, summary, *, config, timeout=False):
-            async with SessionLocal() as late_db:
-                row = await late_db.scalar(
-                    select(PushPool).where(
-                        PushPool.cycle_id == cycle, PushPool.module_id == module_id
-                    )
-                )
-                assert row is not None
-                row.status = "success"
-                row.message = "late"
-                await late_db.commit()
+            await _record_late_success(batch, module_id)
             return config, SendOutcome(sent=True)
 
         monkeypatch.setattr(push_delivery, "_send_summary", fake_send)
@@ -1382,10 +1360,7 @@ async def test_scheduled_completion_writes_unified_pool_immediately(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_early_flush_blocks_timeout_fallback(fast_retries) -> None:
-    await init_db()
-    await _clear_push_state()
-    await _disable_pool_modules()
+async def test_early_flush_blocks_timeout_fallback(isolated_push_batches, fast_retries) -> None:
     cycle = datetime.now(settings.timezone_info).date().isoformat()
     module = _module(cycle="daily")
     (module_id,) = await _add_modules(module)
@@ -1417,10 +1392,7 @@ async def test_early_flush_blocks_timeout_fallback(fast_retries) -> None:
 
 
 @pytest.mark.asyncio
-async def test_sweep_skips_settings_for_future_batch(monkeypatch) -> None:
-    await init_db()
-    await _clear_push_state()
-    await _disable_pool_modules()
+async def test_sweep_skips_settings_for_future_batch(isolated_push_batches, monkeypatch) -> None:
     cycle = datetime.now(settings.timezone_info).date().isoformat()
     module = _module(cycle="daily")
     await _add_modules(module)
