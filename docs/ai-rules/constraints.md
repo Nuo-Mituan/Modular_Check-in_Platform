@@ -15,16 +15,16 @@
 | python-multipart | 0.0.34 | 文件上传 |
 | httpx | 0.29.0 | 异步 HTTP（推送） |
 | itsdangerous | 2.2.0 | 会话签名 |
-| Pillow | 13.0.0 | 栅格图标处理 |
+| Pillow | 13.1.0.dev0（固定官方提交 `f1d7ae17`，校验 SHA-256） | 栅格图标处理 |
 | defusedxml | 0.7.1 | SVG XML 安全解析 |
 | resvg-py | 0.5.0 | SVG 栅格化（不返回 SVG 原文） |
 | redis | 8.2.0 | 可选预留 |
 
 ### 前端
 Vue 3.5.46（^3.5.46） │ Element Plus 2.14.9（^2.14.9） │ Pinia 4.1.0（^4.1.0）
-Vue Router 5.5.3（^5.5.3） │ Axios 1.21.1（^1.21.1） │ dayjs 1.11.23（^1.11.23） │ Vite 8.4.0（^8.4.0）
+Vue Router 5.5.3（^5.5.3） │ Axios 1.23.0（^1.23.0） │ dayjs 1.11.23（^1.11.23） │ Vite 8.4.0（^8.4.0）
 
-> 锁定版本取自 `frontend/pnpm-lock.yaml` / `package-lock.json`；括号内为 `package.json` 声明范围。
+> 锁定版本取自 `frontend/package-lock.json`，括号内为 `package.json` 声明范围。
 
 ### 基础设施
 Docker 多阶段构建（Node 22 → Python 3.13-slim）

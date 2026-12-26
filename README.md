@@ -184,7 +184,7 @@ async def run(params: dict) -> dict:
 
 后端使用 FastAPI、异步 SQLAlchemy 和 APScheduler，前端使用 Vue、Pinia、Element Plus 和 Vite。准备符合 [`pyproject.toml`](pyproject.toml) 中 `requires-python` 和 [`frontend/package.json`](frontend/package.json) 中 `engines` 要求的 Python、Node.js 和 npm。前端使用 npm 和仓库中的锁文件，详见[构建说明](docs/BUILD.md)。
 
-在项目根目录创建虚拟环境并启动后端。
+本地安装会从源码编译 Pillow。请先按[后端构建说明](docs/BUILD.md#后端构建)准备编译器和图像处理库，再在项目根目录创建虚拟环境并启动后端。
 
 ```bash
 python3 -m venv .venv

@@ -14,7 +14,18 @@ COPY frontend/ ./
 RUN npm run build
 
 # ---------------------------------------------------------------------------
-# 2. Runtime image: FastAPI + APScheduler + SQLite
+# 2. Build Python dependencies, including the pinned Pillow source archive
+# ---------------------------------------------------------------------------
+FROM python:3.13-slim AS backend-builder
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential libjpeg-dev zlib1g-dev libwebp-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY backend/requirements.txt /build/requirements.txt
+RUN python -m pip install --no-cache-dir --prefix=/install -r /build/requirements.txt
+
+# ---------------------------------------------------------------------------
+# 3. Runtime image: FastAPI + APScheduler + SQLite
 # ---------------------------------------------------------------------------
 FROM python:3.13-slim AS runtime
 
@@ -43,13 +54,16 @@ WORKDIR /app
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tzdata passwd \
+       libjpeg62-turbo zlib1g libwebp7 libwebpdemux2 libwebpmux3 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --system --gid "${APP_GID}" app \
     && useradd --system --uid "${APP_UID}" --gid app --home-dir /app --shell /usr/sbin/nologin app
 
-COPY backend/requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+COPY --from=backend-builder /build/requirements.txt ./
+COPY --from=backend-builder /install/ /usr/local/
+RUN python -m pip check \
+    && python -c "from PIL import features; assert all(features.check(c) for c in ('jpg', 'zlib', 'webp'))"
 
 COPY LICENSE /app/LICENSE
 COPY backend/app ./app

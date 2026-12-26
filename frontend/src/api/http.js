@@ -5,6 +5,8 @@ import { extractErrorMessage } from '@/api/errorMessage'
 
 const http = axios.create({
   baseURL: import.meta.env.VITE_API_BASE || '/api',
+  // Requests carrying session cookies or CSRF headers must use the configured API base.
+  allowAbsoluteUrls: false,
   timeout: 30000,
   withCredentials: true,
 })
