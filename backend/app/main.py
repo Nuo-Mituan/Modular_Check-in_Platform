@@ -34,7 +34,7 @@ from .services.redaction import install_redaction
 from .services.ring_log import ring_log
 from .services.schedules import mark_stale_running_schedules
 from .services.scheduler import scheduler_service
-from .services.push_pool import ensure_batch
+from .services.push_pool import refresh_after_schedule_change
 from .services.push_outbox import drain as drain_push_outbox
 
 logging.basicConfig(
@@ -101,13 +101,8 @@ async def lifespan(app: FastAPI):
     await discard_interrupted_retries()
     await mark_stale_running_schedules()
 
-    scheduler_service.start()
-    await scheduler_service.reconcile_groups()
     try:
         sync_result = await initialize_modules()
-        await ensure_batch()
-        await scheduler_service.plan_unified_batch()
-        await drain_push_outbox()
         logger.info(
             "模块同步完成：新增 %s，更新 %s，异常 %s",
             sync_result.added,
@@ -124,9 +119,24 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("启动时清理过期日志失败")
 
+    try:
+        await drain_push_outbox()
+    except Exception:
+        logger.exception("启动时恢复推送审计失败，将在下一次检查时重试")
+
+    # A due job must not see yesterday's expectations while today's module and
+    # group plans are still being recovered. Queue jobs but delay dispatch.
     all_modules = await load_all_modules()
-    scheduled_count = await scheduler_service.reconcile(all_modules)
-    await scheduler_service.recover_retries()
+    scheduler_service.start(paused=True)
+    try:
+        await scheduler_service.reconcile_groups()
+        scheduled_count = await scheduler_service.reconcile(all_modules)
+        await refresh_after_schedule_change()
+        if scheduler_service.scheduler is not None:
+            scheduler_service.scheduler.resume()
+    except BaseException:
+        scheduler_service.shutdown()
+        raise
     logger.info(
         "%s v%s 启动完成 | 模块 %s | 已排程 %s | 时区 %s",
         settings.app_name,

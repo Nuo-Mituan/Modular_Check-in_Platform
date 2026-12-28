@@ -26,7 +26,7 @@
 | ✅ | TD-22 | P1 | `frontend/src/utils/moduleIcon.js` + icon endpoint | 远程图标真实内容类型未校验；仅扩展名拦截 | 服务端可返回 SVG/GIF 伪装成 `.png`；前端无法判断 | 同源代理 + 魔数校验 | 前端/平台维护者 |
 | ✅ | TD-20 | P3 | `docs` | 系统/应用环形日志无独立 Web 查询页 | 运维排查需查 DB | 增加系统日志只读页 | 运维维护者 |
 | ✅ | TD-01 | P2 | `services/push_pool.py:90/175/321` | `ensure_batch` / `record_unified_result` / `_flush_locked` 超过 80 行、圈复杂度高 | 维护成本高，修改易引入批次状态回归 | 拆为 `_load_expected`、`_sync_skips`、`_record_probe`、`_apply_result`、`_send_summary`、`_persist_flush` | 平台维护者 |
-| ✅ | TD-02 | P2 | `routers/logs.py:123/140` | `stream_log` / `event_stream` 圈复杂度约 50 | SSE 分支难测试，异常路径易遗漏 | 抽出 `_replay_ring`、`_drain_live`、`_close_stale_log`、`_sse_payload` | 平台维护者 |
+| ✅ | TD-02 | P2 | `routers/logs.py` | 日志回放、实时消费与退出清理相互交织 | SSE 分支难测试，异常路径易遗漏 | 分离 `_replay_ring`、`_drain_live` 和 `_completed_frames`，由 `_event_stream` 统一退订，发送中断时主动关闭生成器 | 平台维护者 |
 | ✅ | TD-03 | P2 | `services/execution.py:330` | `_perform` 211 行、圈复杂度约 34 | 执行器职责过多，异常分支复杂 | 拆为 `load_inputs`、`run_accounts`、`aggregate_outcome`、`emit_header` | 执行器维护者 |
 | ✅ | TD-04 | P2 | `routers/modules.py:594` | `update_module` 133 行、圈复杂度约 31 | Router 内含业务编排，分层不纯 | 迁移到 `services/module_config.py`，Router 仅调用 service | 模块维护者 |
 | ✅ | TD-05 | P2 | `services/push.py`、`push_pool.py`、`ring_log.py` | 核心服务仍使用 52 处 `Any` | 契约弱化，重构时缺少静态保护 | 引入 `TypedDict`/dataclass：`PushConfigData`、`PushSendResult`、`RingRow` | 平台维护者 |
@@ -37,7 +37,7 @@
 | ✅ | TD-10 | P2 | `push_pool._locks`、`execution._module_locks`、`schedules._schedule_locks`、`auth_guard._sensitive_locks` | 按 key 增长的锁字典不回收 | 长时间运行内存缓慢增长 | 引用计数或 LRU 锁池 | 平台维护者 |
 | ✅ | TD-11 | P2 | `push_drivers/registry.py` | 删除驱动前未检查全局推送配置是否仍引用 | 删除后测试/推送失败 | 删除前扫描 `push_config.channel`，或强制切换渠道 | 驱动维护者 |
 | ✅ | TD-12 | P2 | `push_drivers/registry.py` | 版本排序使用字符串排序 | `1.0.10` 可能排在 `1.0.9` 前 | 使用 `packaging.version.Version` 或数字元组 | 驱动维护者 |
-| ✅ | TD-13 | P2 | `services/capture.py` / `hub.py` | SSE 队列满时丢弃最旧事件 | 浏览器短暂断流，依赖 `last_seq` 重连补齐 | 记录 drop 指标；提高队列或转环形轮询 | 日志维护者 |
+| ✅ | TD-13 | P2 | `services/hub.py` / `routers/logs.py` | SSE 队列满时丢弃最旧片段 | 慢客户端可能越过尚未收到的正文 | 每个订阅独立记录溢出，推进游标前补读仍保留的片段。`dropped_chunks` 统计队列实际丢弃数，成功补读后仍保留该计数 | 日志维护者 |
 | ✅ | TD-14 | P3 | `services/ring_log.py` | `15s` busy timeout、`6` retries、`10000` loop 等魔法值 | 调优需改代码 | 提取模块常量/配置 | 平台维护者 |
 | ✅ | TD-15 | P3 | `services/push.py` | HTTP 超时 `10/5`、响应截断 `4000`、重试 `0.8` 等硬编码 | 不同渠道无法独立调优 | 提取 `PUSH_HTTP_TIMEOUT` / `PUSH_RESPONSE_MAX_CHARS` | 推送维护者 |
 | ✅ | TD-16 | P3 | `routers/logs.py` | SSE keep-alive 固定 15 秒 | 不适合特殊代理 | 配置化 | 日志维护者 |

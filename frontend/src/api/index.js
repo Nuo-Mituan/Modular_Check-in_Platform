@@ -40,6 +40,10 @@ export const groupsApi = {
   removeModule: (id, moduleId) => http.delete(`/groups/${id}/modules/${moduleId}`),
   reorder: (id, moduleIds) => http.put(`/groups/${id}/order`, { module_ids: moduleIds }),
   run: (id) => http.post(`/groups/${id}/run`),
+  startRun: (id) => http.post(`/groups/${id}/run`, null, { params: { background: true } }),
+  runProgress: (id, runId, signal) => http.get(`/groups/${id}/run`, {
+    params: { run_id: runId }, signal, silent: true,
+  }),
   regenerateSchedule: (id) => http.post(`/groups/${id}/schedule/regenerate`),
 }
 
@@ -62,7 +66,7 @@ export const pushApi = {
 
 export const logsApi = {
   list: (params) => http.get('/logs', { params }),
-  get: (id) => http.get(`/logs/${id}`),
+  get: (id, { signal } = {}) => http.get(`/logs/${id}`, { signal, silent: true }),
   clear: (moduleId) =>
     http.delete('/logs', {
       params: moduleId ? { module_id: moduleId } : {},
@@ -89,6 +93,29 @@ export const systemApi = {
 
 export function apiBase() {
   return String(http.defaults.baseURL || '/api').replace(/\/+$/, '')
+}
+
+export function isExecutionFinished(status) {
+  return status === 'success' || status === 'failed'
+}
+
+function parseLogEvent(raw) {
+  let event = ''
+  const lines = []
+  for (const line of raw.split(/\r?\n/)) {
+    if (line.startsWith('event:')) event = line.slice(6).trim()
+    if (line.startsWith('data:')) lines.push(line.slice(5).trimStart())
+  }
+  if (event !== 'chunk' && event !== 'done') return null
+  // A damaged frame must not be skipped in favour of a later cursor.
+  const payload = JSON.parse(lines.join('\n'))
+  if (event === 'done' && !isExecutionFinished(payload?.status)) {
+    throw new Error('尚未确认执行结果')
+  }
+  if (event === 'chunk' && (typeof payload?.text !== 'string' || !Number.isSafeInteger(payload.seq) || payload.seq < 0)) {
+    throw new Error('日志片段不完整')
+  }
+  return { event, payload }
 }
 
 export async function streamExecutionLog(
@@ -126,56 +153,35 @@ export async function streamExecutionLog(
     const reader = response.body.getReader()
     const decoder = new TextDecoder('utf-8')
     let buffer = ''
-    let doneCalled = false
 
-    const processBlock = (raw) => {
-      let event = 'message'
-      const dataLines = []
-      for (const line of raw.split(/\r?\n/)) {
-        if (line.startsWith('event:')) {
-          event = line.slice(6).trim()
-        } else if (line.startsWith('data:')) {
-          dataLines.push(line.slice(5).trimStart())
+    try {
+      while (!signal?.aborted) {
+        const { done, value } = await reader.read()
+        if (signal?.aborted) return
+        buffer += decoder.decode(value, { stream: !done })
+        const blocks = buffer.split(/\r?\n\r?\n/)
+        buffer = done ? '' : blocks.pop()
+        for (const raw of blocks) {
+          if (signal?.aborted) return
+          const frame = parseLogEvent(raw)
+          if (!frame) continue
+          const { event, payload } = frame
+          if (event === 'done') {
+            onDone?.(payload)
+            return
+          }
+          onChunk?.(payload.text, payload.seq)
+          if (payload.seq) onSeq?.(payload.seq)
         }
+        if (done) throw new Error('日志流已中断，尚未确认执行结果')
       }
-      if (!dataLines.length) return false
-      let payload
-      try {
-        payload = JSON.parse(dataLines.join('\n'))
-      } catch {
-        return false
-      }
-      if (event === 'chunk') {
-        const seq = Number(payload.seq) || 0
-        onChunk?.(payload.text || '', seq)
-        if (seq) onSeq?.(seq)
-      } else if (event === 'done') {
-        doneCalled = true
-        onDone?.(payload)
-        return true
-      }
-      return false
-    }
-
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      let boundary = buffer.indexOf('\n\n')
-      while (boundary !== -1) {
-        const raw = buffer.slice(0, boundary)
-        buffer = buffer.slice(boundary + 2)
-        if (processBlock(raw)) return
-        boundary = buffer.indexOf('\n\n')
-      }
-    }
-
-    if (buffer.trim()) processBlock(buffer)
-    if (!doneCalled) {
-      onDone?.({ status: 'unknown', message: '日志流已结束' })
+    } finally {
+      // A terminal frame may arrive while the HTTP response is still open.
+      reader.cancel().catch(() => {})
+      reader.releaseLock()
     }
   } catch (error) {
-    if (error?.name === 'AbortError') return
+    if (signal?.aborted) return
     onError?.(error)
   }
 }

@@ -84,12 +84,14 @@ push_config（单例） │ ring_logs │ ring_state（单例） │ app_setting
 | users | password_must_change, developer_mode_enabled | 强制改密、开发者模式 |
 | auth_sessions | session_hash, expires_at, revoked_at | 服务端白名单会话 |
 | modules | key, params_encrypted, accounts_encrypted, push_independent/unified | 加密参数、双推送开关 |
-| module_schedules | period_start, scheduled_at, status | 每周期一条随机执行时间 |
+| module_schedules / module_group_schedules | period_start, scheduled_at, generated_at, status | 每个模块或执行分组每个执行日一条计划，回调核对生成时间 |
+| module_retries | module_id, cycle_id, retry_group_id, retry_at, accounts | 每个模块至多一条重试，认领时保留原链和账号结果 |
+| module_groups / module_group_members | type, group_id, module_id, position | 普通分组可多选，每个模块最多归属一个执行分组。SQLite 触发器约束成员写入与分组类型变更 |
 | ring_logs | seq(单调递增), scope_type, scope_key, ref_type, ref_id | 统一环形日志，断点续读 |
-| push_pool | cycle_id, module_id, status | 统一推送等待池；按 cycle_id 逻辑关联批次 |
-| push_batches | cycle_id, idempotency_key, status | 批次幂等控制 |
+| push_pool | cycle_id, module_id, group_id, status | 按业务日关联批次，分组单独占一行 |
+| push_batches | cycle_id, idempotency_key, status, trigger_at, timeout_at, delivery_started_at, delivery_claim_token, timeout_attempted_at | 主触发和兜底共用投递租约，按业务日保存摘要与计数 |
 | push_records | batch_id, idempotency_key, status | 推送发送记录；batch_id → push_batches |
-| push_outbox | idempotency_key, status, attempts | 事务性审计 outbox |
+| push_outbox | idempotency_key, status, attempts, level, batch_id, claim_token, claimed_at, audit_seq | 审计事件、认领和正文提交回执 |
 
 ## 完整启动流程
 
@@ -103,11 +105,11 @@ Docker 容器启动
 │   → patch_schema（仅 users.password_must_change 历史补丁）
 │   → ring_log.initialize → install_stdout_router
 │   → wash_legacy_admin_credentials → seed_admin
-│   → mark_stale_running_logs → mark_stale_running_schedules
-│   → scheduler_service.start
-│   → initialize_modules → ensure_batch → scheduler_service.plan_unified_batch
-│   → drain_push_outbox → purge_old_logs → load_all_modules
-│   → scheduler_service.reconcile → yield
+│   → mark_stale_running_logs → discard_interrupted_retries → mark_stale_running_schedules
+│   → initialize_modules → purge_old_logs → drain_push_outbox → load_all_modules
+│   → scheduler_service.start(paused=True) → scheduler_service.reconcile_groups
+│   → scheduler_service.reconcile → refresh_after_schedule_change
+│   → scheduler.resume → yield
 └─ 请求就绪: /api/health → 200
 ```
 
@@ -125,20 +127,27 @@ Docker 容器启动
 ### 状态机
 ```
 执行记录：running → success / failed（无 pending）
-调度记录：pending / fallback → running → executed；另有 missed / cancelled
+模块计划  pending / fallback → running → executed 或 missed
+分组计划  pending → running → executed 或 missed
+配置变更  尚未认领的旧计划 → cancelled
+后台手动分组  running → completed / failed / cancelled
 推送池明细：pending → success / failed / skipped / timeout
 统一推送批次：pending → sent / failed / timeout / noop / expired
-              failed 可转 timeout / expired / noop；noop 可重开为 pending
+              主发送 failed 可转 timeout / expired / noop，兜底确认失败保留 failed 至跨日
+              noop 有新任务时可重开为 pending
 ```
+
+模块与分组的定时回调保存归属编号、计划编号、业务日、原定时间和生成时间。认领时复核执行日和 300 秒启动宽限，按上述字段和可执行状态原子更新。只有相同计划的运行记录可以结束。重启后中断的计划转为 `missed`，中点兜底不重放。
+
+通常在模块执行日 00:00、分组执行日 00:05 规划。固定时间等于或早于对应规划时刻时，先为下个执行日生成计划。模块执行结果、模块摘要和重试时间在同一事务提交，提交确认后才发布终态、推送或清理重试。
+
+后台手动分组启动时先取得原分组锁。工作任务只接收分组身份与进度数据，成员执行和结果写入各自使用短会话。页面刷新按 `active_run` 恢复轮询。进度由单进程保管，完成后只缓存最近 256 条终态，服务重启不重放。分组统计在成员执行完成后写入数据库。`completed` 也可以包含成员失败，`failed` 表示任务本身异常中断。
 
 ## 统一推送批次流程
 
-```
-每日 00:05 → ensure_batch() 创建 cycle_id
-→ 每日 01:00 → plan_unified_batch() 取当天最晚 scheduled_at + 1 分钟
-→ 写 push_batches.trigger_at，并注册 system:unified-main:<cycle> 的 DateTrigger
-→ 每分钟 sweep：flush_due_batches() 检查主触发 / 超时兜底（DateTrigger 丢失时补偿）
-→ 主触发失败且开启 timeout → 超时兜底；主触发 sent 后禁止兜底
-→ flush 后手动执行 → PUSH_AFTER_FLUSH_MODE=single 补发
-→ 应用启动时也会调用一次 plan_unified_batch()
-```
+1. 启动时先恢复执行计划，每日 00:05、01:00 及调度变更后重新规划。`configure_daily_batch` 在同一业务日锁和事务中同步预期集合、状态计数、主触发和兜底。SQLite 在读取计划前取得写锁，避免旧计算覆盖并发改期。已投递、兜底确认失败和仍待接管的批次保留原计划。
+2. 按每个账号的时限和相邻账号的最大间隔计算预算，串行分组累计各成员预算。零时限取已知预算结束时间与配置截止时间的较晚者。分组跨午夜仍按 `period_start` 入池。详见[统一推送说明](../UNIFIED_PUSH.md)。
+3. `plan_unified_batch` 替换当日主任务和动态检查。规划异常传给设置接口，后台检查先重试规划再执行到期任务，空闲时最长间隔 5 分钟。提前汇总和定时回调都要在认领时复核当前批次。
+4. 主发送与兜底通过条件更新原子认领。令牌、未完成项和摘要一起提交，随后在锁外发送。每次重试和最终提交均核验令牌。成功时保留投递快照，失败时保留明细。`flush_batch` 的布尔值表示是否完成一次实际尝试，`FlushStats.sent` 只统计已送达的批次。
+5. 最终状态、`push_records`、审计事件和明细清理在一个事务内提交。消费者将事件从 `pending` 认领为 `processing`。写线程按事件键和令牌在同一个 SQLite 事务写正文并登记 `audit_seq`，确认回执后才标记 `processed`。超过 5 分钟的认领可接管，已有回执可立即恢复确认，连续失败 10 次进入 `dead`。环形日志滚动保留事件回执，避免重复写正文。
+6. 维护任务按 `processed_at` 清理已确认且无认领的回执。保留窗口取 30 天与日志保留期的较大值，每批最多 500 条。详情见[审计和升级](../UNIFIED_PUSH.md#审计和升级)。

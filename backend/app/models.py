@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 from typing import Any
 
 from sqlalchemy import (
+    DDL,
     JSON,
     Boolean,
     CheckConstraint,
@@ -18,6 +19,7 @@ from sqlalchemy import (
     Text,
     TypeDecorator,
     UniqueConstraint,
+    event,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -182,6 +184,8 @@ class ExecutionLog(Base):
     __table_args__ = (
         Index("ix_execution_logs_module_started", "module_id", "started_at"),
         Index("ix_execution_logs_started", "started_at"),
+        # Ring references and live subscriptions can outlive history rows.
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -342,6 +346,45 @@ class ModuleGroupMember(Base):
     group: Mapped[ModuleGroup] = relationship(back_populates="members")
 
 
+# Group type belongs to the parent table, so a partial index on the member
+# table cannot express this invariant. SQLite serializes writers. An AFTER
+# trigger checks the resulting membership and ABORT undoes the whole statement.
+EXECUTION_OWNER_CONSTRAINT = "uq_module_execution_group"
+SQLITE_EXECUTION_OWNER_GUARDS = tuple(
+    f"""CREATE TRIGGER IF NOT EXISTS trg_execution_owner_{name}
+        AFTER {change}
+        WHEN EXISTS (
+            SELECT m.module_id FROM module_group_members AS m
+            JOIN module_groups AS g ON g.id = m.group_id
+            WHERE g.type = 'execution' AND m.module_id {affected}
+            GROUP BY m.module_id HAVING COUNT(*) > 1
+        )
+        BEGIN SELECT RAISE(ABORT, '{EXECUTION_OWNER_CONSTRAINT}'); END"""
+    for name, change, affected in (
+        ("member_insert", "INSERT ON module_group_members", "= NEW.module_id"),
+        (
+            "member_update",
+            "UPDATE OF group_id, module_id ON module_group_members",
+            "= NEW.module_id",
+        ),
+        (
+            "group_insert",
+            "INSERT ON module_groups",
+            "IN (SELECT module_id FROM module_group_members WHERE group_id = NEW.id)",
+        ),
+        (
+            "group_update",
+            "UPDATE OF type, id ON module_groups",
+            "IN (SELECT module_id FROM module_group_members WHERE group_id = NEW.id)",
+        ),
+    )
+)
+for _guard in SQLITE_EXECUTION_OWNER_GUARDS:
+    event.listen(
+        ModuleGroupMember.__table__, "after_create", DDL(_guard).execute_if(dialect="sqlite")
+    )
+
+
 class PushConfig(Base):
     """Singleton global push-notification configuration."""
 
@@ -417,8 +460,8 @@ class AppSetting(Base):
 class PushPool(Base):
     """One terminal result per module per business cycle.
 
-    The textual details are deleted immediately after the batch is flushed;
-    the durable summary lives in :class:`PushBatch` and :class:`PushRecord`.
+    Successful deliveries clear the reported rows. Failed deliveries retain
+    their details until a successful fallback or cross-day cleanup.
     """
 
     __tablename__ = "push_pool"
@@ -521,6 +564,9 @@ class PushOutbox(Base):
     """
 
     __tablename__ = "push_outbox"
+    __table_args__ = (
+        Index("ix_push_outbox_retention", "status", "processed_at", "id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     idempotency_key: Mapped[str] = mapped_column(
@@ -528,6 +574,12 @@ class PushOutbox(Base):
     )
     kind: Mapped[str] = mapped_column(String(24), default="audit")
     message: Mapped[str] = mapped_column(Text, default="")
+    level: Mapped[str] = mapped_column(String(16), default="INFO", server_default="INFO")
+    batch_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    # Durable receipt keyed by idempotency_key. Ring eviction must not erase it.
+    audit_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

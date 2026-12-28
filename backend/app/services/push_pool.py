@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 
-from sqlalchemy import delete, select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .push_delivery import (
     FLUSH_MAIN,
     FLUSH_TIMEOUT,
+    _flush_result,
     _supplement_after_flush,
     flush_batch,
     flush_due_batches,
@@ -23,7 +24,8 @@ from .push_plan import (
     cycle_id_for,
     latest_trigger,
 )
-from ..database import SessionLocal
+from ..database import SessionLocal, begin_sqlite_write
+from ..models import PushBatch, PushPool
 from .push import load_unified_settings
 from .push_outbox import enqueue as enqueue_outbox, make_idempotency_key
 from .push_lock import get_cycle_lock as _lock
@@ -39,12 +41,14 @@ from .push_state import (
     POOL_SKIPPED,
     POOL_SUCCESS,
     POOL_TIMEOUT,
-    _mark_noop,
     _refresh_batch_counts,
+    fallback_finished,
+    plan_is_frozen,
     ensure_batch,
     get_scheduled_deadlines,
     list_batches,
-    persist_schedule,
+    scheduled_deadlines,
+    sync_expected,
     apply_or_probe,
     list_records,
 )
@@ -59,59 +63,51 @@ async def _remove_unified_job(cycle_id: str) -> None:
     scheduler_service.remove_unified_main_job(cycle_id)
 
 
-async def _get_timeout_settings() -> dict[str, object]:
-    async with SessionLocal() as db:
-        return await load_unified_settings(db)
-
-
 async def calculate_unified_trigger_at(cycle_id: str) -> datetime | None:
     deadlines = await get_scheduled_deadlines(cycle_id)
     return latest_trigger(deadlines)
 
 
-async def configure_daily_batch(cycle_id: str | None = None):
+async def configure_daily_batch(cycle_id: str | None = None) -> PushBatch | None:
+    """Publish one consistent set of expectations and deadlines before replacing jobs."""
     cycle_id = cycle_id or cycle_id_for()
-    batch = await ensure_batch(cycle_id)
-    if batch is None:
-        return None
-    times = await get_scheduled_deadlines(cycle_id)
-    settings_data = await _get_timeout_settings()
-    plan = _configure_daily_batch(cycle_id, times, settings_data)
-    batch = await persist_schedule(
-        cycle_id, plan["trigger_at"], plan["timeout_at"]
-    )
-    await _remove_unified_job(cycle_id)
-    return batch
+    async with _lock(cycle_id):
+        async with SessionLocal.begin() as db:
+            batch = await sync_expected(db, cycle_id, planning=True)
+            if (batch is not None and batch.status in {BATCH_PENDING, BATCH_FAILED}
+                    and not plan_is_frozen(batch)):
+                settings_data = await load_unified_settings(db)
+                times = await scheduled_deadlines(db, cycle_id, settings_data)
+                if batch.status == BATCH_PENDING and not batch.pending_count and (
+                    batch.success_count or batch.failed_count
+                ):
+                    # Restart or a membership edit may leave all results ready.
+                    times = [datetime.now(timezone.utc)]
+                if batch.status == BATCH_FAILED and batch.trigger_at is not None:
+                    # The primary already ran. Settings may still move its fallback.
+                    times = [batch.trigger_at]
+                plan = _configure_daily_batch(cycle_id, times, settings_data)
+                batch.trigger_at = plan["trigger_at"]
+                batch.timeout_at = plan["timeout_at"]
+        await _remove_unified_job(cycle_id)
+        return batch
 
 
 async def _flush_early_if_complete(cycle_id: str, *, defer: bool = False) -> None:
     """Flush as soon as every expected module has a terminal pool result."""
-    from sqlalchemy import func, select
-
-    from ..models import PushBatch, PushPool
-
-    async with SessionLocal() as db:
-        batch = await db.scalar(
-            select(PushBatch).where(PushBatch.cycle_id == cycle_id)
+    async with _lock(cycle_id), SessionLocal.begin() as db:
+        eligible = update(PushBatch).where(
+            PushBatch.cycle_id == cycle_id, PushBatch.status == BATCH_PENDING,
+            PushBatch.delivery_started_at.is_(None), PushBatch.expected_count > 0,
+            ~select(PushPool.id).where(
+                PushPool.cycle_id == cycle_id, PushPool.status == POOL_PENDING,
+            ).exists(),
         )
-        if batch is None or batch.status != BATCH_PENDING or batch.expected_count <= 0:
-            return
-        pending = await db.scalar(
-            select(func.count())
-            .select_from(PushPool)
-            .where(
-                PushPool.cycle_id == cycle_id,
-                PushPool.status == POOL_PENDING,
-            )
-        )
-        if pending or (defer and batch.trigger_at is not None):
-            return
-        # Make the normal main-trigger guard eligible without waiting for the
-        # per-module execution timeout deadline.
-        batch.trigger_at = datetime.now(timezone.utc)
-        await db.commit()
-    if not defer:
-        await flush_batch(cycle_id, mode=FLUSH_MAIN, wait_for_retries=True)
+        if defer:
+            eligible = eligible.where(PushBatch.trigger_at.is_(None))
+        ready = await db.scalar(eligible.values(trigger_at=datetime.now(timezone.utc)).returning(PushBatch.id))
+    if ready is not None and not defer:
+        await _flush_result(cycle_id, FLUSH_MAIN, wait_for_retries=True, selection="early")
 
 
 async def record_unified_result(
@@ -192,53 +188,6 @@ async def record_unified_result(
             logger.exception("刷新统一推送 sweep 计划失败")
 
 
-async def _remove_group_from_unified(group_id: int) -> bool:
-    """Remove current-batch group rows after disabling push_unified/delete."""
-    from sqlalchemy import delete, select
-
-    from ..models import PushBatch, PushPool
-
-    cycle_id = cycle_id_for()
-    changed = False
-    async with _lock(cycle_id):
-        async with SessionLocal() as db:
-            batch = await db.scalar(
-                select(PushBatch).where(PushBatch.cycle_id == cycle_id)
-            )
-            if batch is None or batch.status not in {BATCH_PENDING, BATCH_FAILED}:
-                return False
-            rows = list(
-                (
-                    await db.execute(
-                        select(PushPool).where(
-                            PushPool.cycle_id == cycle_id,
-                            PushPool.group_id == group_id,
-                        )
-                    )
-                ).scalars()
-            )
-            if rows:
-                for row in rows:
-                    await db.delete(row)
-                batch.expected_count = max(
-                    0, batch.expected_count - len(rows)
-                )
-                await db.flush()
-                await _refresh_batch_counts(db, batch)
-                changed = True
-            if batch.expected_count <= 0 and batch.status == BATCH_PENDING:
-                await db.execute(
-                    delete(PushPool).where(PushPool.cycle_id == cycle_id)
-                )
-                await db.delete(batch)
-                await db.commit()
-                return True
-            await db.commit()
-    if changed:
-        await _flush_early_if_complete(cycle_id)
-    return changed
-
-
 async def detach_group_placeholders_for_module(
     db: AsyncSession, module_id: int
 ) -> int:
@@ -314,59 +263,21 @@ async def detach_group_placeholders_for_module(
     return moved
 
 
-async def _discard_empty_batch(cycle_id: str) -> bool:
-    """Drop a pending batch or terminalize a failed batch left with no entries."""
-    from ..models import PushBatch, PushPool
-
-    async with _lock(cycle_id):
-        async with SessionLocal() as db:
-            batch = await db.scalar(
-                select(PushBatch).where(PushBatch.cycle_id == cycle_id)
-            )
-            if batch is None:
-                return False
-            if batch.status == BATCH_PENDING:
-                await db.execute(delete(PushPool).where(PushPool.cycle_id == cycle_id))
-                await db.delete(batch)
-                await db.commit()
-            elif batch.status == BATCH_FAILED:
-                await _mark_noop(db, batch, [])
-                batch.expected_count = 0
-                batch.timeout_count = 0
-                batch.summary = f"预期项已清空，批次无需推送 cycle={batch.cycle_id}"
-                await db.commit()
-            else:
-                return False
-    await _remove_unified_job(cycle_id)
-    return True
+async def refresh_after_schedule_change() -> None:
+    """A committed module/group edit remains successful if replanning needs a retry."""
+    try:
+        await refresh_unified_plan()
+    except Exception:
+        logger.exception("调度变更已保存，统一推送计划待刷新")
 
 
 async def reconcile_unified_after_module_delete() -> None:
-    """Recompute today's unified plan after a module is hard-deleted."""
-    try:
-        cycle_id = cycle_id_for()
-        batch = await ensure_batch(cycle_id)
-        if batch is None:
-            await _discard_empty_batch(cycle_id)
-        await refresh_unified_plan()
-    except Exception:
-        logger.exception("模块删除后同步统一推送批次失败")
+    await refresh_after_schedule_change()
 
 
 async def reconcile_group_after_update(group_id: int) -> None:
-    """Sync group push flags/schedule with today's unified batch plan."""
-    from ..models import ModuleGroup
-
-    async with SessionLocal() as db:
-        group = await db.get(ModuleGroup, group_id)
-    if group is not None and bool(group.push_unified):
-        batch = await ensure_batch()
-        if batch is None:
-            await _remove_group_from_unified(group_id)
-        await refresh_unified_plan()
-        return
-    await _remove_group_from_unified(group_id)
-    await refresh_unified_plan()
+    # Moving one group member also changes the independent module set.
+    await refresh_after_schedule_change()
 
 
 async def _enqueue_group_supplement_outbox(
@@ -423,6 +334,7 @@ async def _send_group_supplement(
             details=f"{details}\n批次 {cycle_id} 已汇总，补发本次组级结果",
             trigger="schedule",
             status=status,
+            cycle_id=cycle_id,
         )
     except Exception:
         logger.exception("组级迟到结果补发失败：group=%s", group_id)
@@ -445,14 +357,15 @@ async def _send_group_supplement(
 
 
 async def _upsert_group_pool_row(
-    db, *, group_id: int, group_name: str, status: str,
+    db, *, cycle_id: str, delivery_started_at: datetime | None,
+    group_id: int, group_name: str, status: str,
     trigger: str, message: str, details: str,
 ) -> bool:
     from ..models import ModuleGroupMember, PushPool
 
     row = await db.scalar(
         select(PushPool).where(
-            PushPool.cycle_id == cycle_id_for(),
+            PushPool.cycle_id == cycle_id,
             PushPool.group_id == group_id,
         )
     )
@@ -466,7 +379,7 @@ async def _upsert_group_pool_row(
         if member_id is None:
             return False
         row = PushPool(
-            cycle_id=cycle_id_for(),
+            cycle_id=cycle_id,
             module_id=member_id,
             group_id=group_id,
             module_key=f"group:{group_id}",
@@ -477,6 +390,9 @@ async def _upsert_group_pool_row(
     row.trigger = trigger
     row.message = message
     row.details = details
+    if delivery_started_at is not None:
+        # The summary was already captured, even if the clock has not advanced.
+        row.updated_at = max(datetime.now(timezone.utc), delivery_started_at + timedelta(microseconds=1))
     return True
 
 
@@ -500,17 +416,20 @@ async def record_group_unified_result(
     message: str,
     details: str,
     trigger: str = "schedule",
+    cycle_id: str | None = None,
 ) -> None:
     """Record one serial execution-group result in the daily unified pool."""
     from sqlalchemy import select
 
     from ..models import ModuleGroup, PushBatch
 
-    cycle_id = cycle_id_for()
+    cycle_id = cycle_id or cycle_id_for()
     state = await _unified_group_state(group_id, cycle_id)
     if state is None:
         return
     group_name, existing_batch = state
+    if existing_batch is not None and existing_batch.status == BATCH_EXPIRED:
+        return
     if existing_batch is not None and existing_batch.status in {
         BATCH_SENT,
         BATCH_TIMEOUT,
@@ -525,6 +444,7 @@ async def record_group_unified_result(
     supplement: tuple[str, str, str, str] | None = None
     async with _lock(cycle_id):
         async with SessionLocal() as db:
+            await begin_sqlite_write(db)
             group = await db.get(ModuleGroup, group_id)
             if group is None or not bool(group.push_unified):
                 return
@@ -536,9 +456,11 @@ async def record_group_unified_result(
                 return
             if batch.status in {BATCH_SENT, BATCH_TIMEOUT}:
                 supplement = (group_name, status, message, details)
-            elif batch.status in {BATCH_PENDING, BATCH_FAILED}:
+            elif batch.status in {BATCH_PENDING, BATCH_FAILED} and not fallback_finished(batch):
                 if not await _upsert_group_pool_row(
                     db,
+                    cycle_id=cycle_id,
+                    delivery_started_at=batch.delivery_started_at,
                     group_id=group_id,
                     group_name=group.name,
                     status=status,
@@ -547,9 +469,10 @@ async def record_group_unified_result(
                     details=details,
                 ):
                     return
-                await db.flush()
                 await _refresh_batch_counts(db, batch)
                 await db.commit()
+            else:
+                return
     if supplement is not None:
         await _send_group_supplement(
             group_id, supplement[0], cycle_id, supplement[1], supplement[2], supplement[3]
@@ -578,7 +501,7 @@ __all__ = [
     "POOL_TIMEOUT", "_timeout_at_for_cycle", "business_date",
     "calculate_unified_trigger_at", "configure_daily_batch", "cycle_id_for",
     "ensure_batch", "flush_batch", "flush_due_batches", "list_batches",
-    "refresh_unified_plan",
+    "refresh_unified_plan", "refresh_after_schedule_change",
     "list_records", "maybe_flush_batch", "record_unified_result",
     "record_group_unified_result", "reconcile_group_after_update",
     "reconcile_unified_after_module_delete",

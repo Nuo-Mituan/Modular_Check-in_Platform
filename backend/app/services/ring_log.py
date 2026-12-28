@@ -18,7 +18,9 @@ import logging
 import queue
 import asyncio
 import sqlite3
+from concurrent.futures import Future
 from contextlib import closing
+from dataclasses import dataclass, field
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -44,12 +46,25 @@ class RingLogError(RuntimeError):
     pass
 
 
+@dataclass
+class _AuditReceipt:
+    event_key: str
+    claim_token: str
+    committed: Future[None] = field(default_factory=Future)
+
+
+@dataclass
+class _QueuedWrite:
+    values: tuple
+    receipt: _AuditReceipt | None
+
+
 class RingLogStore:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._db_lock = threading.RLock()
         self._seq_lock = threading.Lock()
-        self._queue: queue.Queue = queue.Queue(maxsize=settings.ring_queue_max)
+        self._queue: queue.Queue[_QueuedWrite | None] = queue.Queue(maxsize=settings.ring_queue_max)
         self._writer: threading.Thread | None = None
         self._next_seq = 1
         self._writer_failed = False
@@ -150,7 +165,7 @@ class RingLogStore:
         self._queue = queue.Queue(maxsize=settings.ring_queue_max)
 
     def flush(self) -> None:
-        """Wait until every record enqueued before this call is persisted."""
+        """Wait for queued attempts to finish. Only an audit receipt proves commit."""
         if self._writer is not None:
             self._queue.join()
 
@@ -204,8 +219,10 @@ class RingLogStore:
         ref_id: int | None = None,
         created_at: datetime | None = None,
         block: bool = True,
+        _receipt: _AuditReceipt | None = None,
     ) -> int:
-        if not self._initialized or self._writer_failed:
+        # A durable audit can probe recovery after a transient writer failure.
+        if not self._initialized or (self._writer_failed and _receipt is None):
             return 0
         if getattr(_WRITING, "active", False):
             return 0
@@ -226,7 +243,7 @@ class RingLogStore:
         with self._seq_lock:
             seq = self._next_seq
             self._next_seq += 1
-            item = (
+            values = (
                 seq,
                 scope_type,
                 scope_key,
@@ -239,6 +256,7 @@ class RingLogStore:
                 ref_type,
                 ref_id,
             )
+            item = _QueuedWrite(values, _receipt)
             if block:
                 self._queue.put(item)
             else:
@@ -248,6 +266,9 @@ class RingLogStore:
                     self._next_seq -= 1
                     self._dropped += 1
                     return 0
+        if _receipt is not None:
+            # Called from a worker thread. Never hold the producer lock here.
+            _receipt.committed.result(timeout=settings.ring_busy_timeout_seconds + 30)
         return seq
 
     async def append_async(self, **kwargs: object) -> int:
@@ -255,14 +276,18 @@ class RingLogStore:
         return await asyncio.to_thread(self.append, block=False, **kwargs)  # type: ignore[arg-type]
 
     def _writer_loop(self) -> None:
+        buffered: _QueuedWrite | None = None
         while True:
-            item = self._queue.get()
+            item = buffered if buffered is not None else self._queue.get()
+            buffered = None
             if item is None:
                 self._queue.task_done()
                 return
             batch = [item]
             stop_after = False
-            while len(batch) < 256:
+            # Keep each acknowledged audit in its own transaction. Its quota or
+            # claim failure must not roll back unrelated module and system logs.
+            while item.receipt is None and len(batch) < 256:
                 try:
                     extra = self._queue.get_nowait()
                 except queue.Empty:
@@ -271,28 +296,52 @@ class RingLogStore:
                     self._queue.task_done()
                     stop_after = True
                     break
+                if extra.receipt is not None:
+                    buffered = extra
+                    break
                 batch.append(extra)
             try:
                 self._write_batch(batch)
-            except Exception:
-                self._writer_failed = True
-                logger.exception("环形日志写线程异常，已进入降级模式")
+            except Exception as exc:
+                if not isinstance(exc, RingLogError):
+                    self._writer_failed = True
+                for entry in batch:
+                    if entry.receipt is not None:
+                        entry.receipt.committed.set_exception(exc)
+                logger.exception("环形日志写入失败，降级状态=%s", self._writer_failed)
+            else:
+                self._writer_failed = False
+                for entry in batch:
+                    if entry.receipt is not None:
+                        entry.receipt.committed.set_result(None)
             finally:
                 for _ in batch:
                     self._queue.task_done()
             if stop_after:
                 return
 
-    def _write_batch(self, items: list[tuple]) -> None:
+    def _write_batch(self, items: list[_QueuedWrite]) -> None:
         with self._db_lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 scopes: set[tuple[str, str]] = set()
+                audit_seq: int | None = None
                 max_seq = self._next_seq
                 for item in items:
                     (seq, scope_type, scope_key, category, level, text,
-                     byte_size, created_at, epoch, ref_type, ref_id) = item
+                     byte_size, created_at, epoch, ref_type, ref_id) = item.values
                     max_seq = max(max_seq, seq + 1)
+                    if item.receipt is not None:
+                        # The unique outbox event key outlives ring retention. Both
+                        # the receipt and its body roll back on any write failure.
+                        recorded = conn.execute(
+                            "UPDATE push_outbox SET audit_seq=? WHERE idempotency_key=? "
+                            "AND claim_token=? AND status='processing' AND audit_seq IS NULL",
+                            (seq, item.receipt.event_key, item.receipt.claim_token),
+                        )
+                        if not recorded.rowcount:
+                            continue  # replay or expired consumer, no duplicate body
+                        audit_seq = seq
                     conn.execute(
                         "INSERT INTO ring_logs("
                         "seq, scope_type, scope_key, category, level, text, byte_size, "
@@ -309,6 +358,10 @@ class RingLogStore:
                 for scope_type, scope_key in scopes:
                     self._trim_scope(conn, scope_type, scope_key)
                 self._trim_global(conn)
+                if audit_seq is not None and not conn.execute(
+                    "SELECT 1 FROM ring_logs WHERE seq=?", (audit_seq,),
+                ).fetchone():
+                    raise RingLogError("推送审计正文超出环形日志配额")
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -648,7 +701,11 @@ class RingLogStore:
             block=block,
         )
 
-    def append_push(self, text: str, level: str = "INFO", ref_id: int | None = None, *, block: bool = True) -> int:
+    def append_push(
+        self, text: str, level: str = "INFO", ref_id: int | None = None, *,
+        block: bool = True, audit_event: tuple[str, str] | None = None,
+    ) -> int:
+        """With an outbox event and claim, wait for this write's transaction."""
         return self.append(
             scope_type=_SCOPE_PUSH,
             scope_key=_SCOPE_PUSH,
@@ -658,6 +715,7 @@ class RingLogStore:
             ref_type="push" if ref_id is not None else None,
             ref_id=ref_id,
             block=block,
+            _receipt=_AuditReceipt(*audit_event) if audit_event is not None else None,
         )
 
     def append_execution(

@@ -12,9 +12,9 @@
     >
       <span>
         <el-switch
-          v-model="enabled"
+          :model-value="enabled"
           :disabled="!supported || loading"
-          :loading="loading || saving"
+          :loading="loading"
           @change="handleChange"
         />
       </span>
@@ -35,71 +35,69 @@ const emit = defineEmits(['version', 'update:enabled', 'sync-error'])
 const chrome = useChromeStore()
 const enabled = ref(false)
 const loading = ref(false)
-const saving = ref(false)
+let requestId = 0
 
-async function load() {
+async function syncSwitch(moduleId, value) {
+  const request = ++requestId
+  const initialVersion = chrome.chromeMajorVersion
   loading.value = true
-  enabled.value = false
-  emit('update:enabled', false)
   try {
-    const data = await modulesApi.getChromeSync(props.moduleId)
+    const data = value === undefined
+      ? await modulesApi.getChromeSync(moduleId)
+      : await modulesApi.updateChromeSync(moduleId, { enabled: value })
+    if (request !== requestId) return
     enabled.value = Boolean(data.enabled)
     emit('update:enabled', enabled.value)
     if (data.chrome_version != null) emit('version', Number(data.chrome_version))
   } catch {
-    // HTTP layer reports the error; leave the switch in a safe disabled state.
+    // Keep the last confirmed switch value. The HTTP layer reports the error.
   } finally {
-    loading.value = false
+    if (request === requestId) {
+      loading.value = false
+      if (initialVersion !== chrome.chromeMajorVersion) verifyVersion()
+    }
   }
 }
 
-async function handleChange(value) {
-  saving.value = true
+function handleChange(value) {
+  if (!props.supported || loading.value) return
+  return syncSwitch(props.moduleId, Boolean(value))
+}
+
+async function verifyVersion() {
+  if (!enabled.value || loading.value) return
+  const request = ++requestId
+  const moduleId = props.moduleId
   try {
-    const data = await modulesApi.updateChromeSync(props.moduleId, { enabled: Boolean(value) })
-    enabled.value = Boolean(data.enabled)
-    emit('update:enabled', enabled.value)
-    if (data.chrome_version != null) emit('version', Number(data.chrome_version))
-  } catch {
-    enabled.value = !value
-    emit('update:enabled', enabled.value)
-  } finally {
-    saving.value = false
-  }
-}
-
-watch(
-  () => chrome.chromeMajorVersion,
-  async () => {
-    if (!enabled.value) return
-    try {
-      const detail = await modulesApi.get(props.moduleId)
-      const value = detail?.params?.chrome_version
-      if (value != null) {
-        emit('version', Number(value))
-        if (Number(value) !== Number(chrome.chromeMajorVersion)) {
-          emit('sync-error', {
-            moduleId: props.moduleId,
-            code: 'VERSION_MISMATCH',
-            message: '模块 Chrome 版本与全局值不一致，请检查同步状态',
-          })
-        }
-      }
-    } catch {
+    const detail = await modulesApi.get(moduleId)
+    if (request !== requestId) return
+    const value = detail?.params?.chrome_version
+    if (value == null) return
+    emit('version', Number(value))
+    if (Number(value) !== chrome.chromeMajorVersion) {
       emit('sync-error', {
-        moduleId: props.moduleId,
-        code: 'READ_FAILED',
-        message: '读取 Chrome 同步状态失败，请重试',
+        moduleId,
+        code: 'VERSION_MISMATCH',
+        message: '模块 Chrome 版本与全局值不一致，请检查同步状态',
       })
     }
-  },
-)
+  } catch {
+    if (request !== requestId) return
+    emit('sync-error', {
+      moduleId,
+      code: 'READ_FAILED',
+      message: '读取 Chrome 同步状态失败，请重试',
+    })
+  }
+}
 
-watch(
-  () => props.moduleId,
-  () => load(),
-  { immediate: true },
-)
+watch(() => chrome.chromeMajorVersion, verifyVersion)
+watch(() => props.moduleId, (moduleId, _, onCleanup) => {
+  onCleanup(() => { requestId++ })
+  enabled.value = false
+  emit('update:enabled', false)
+  syncSwitch(moduleId)
+}, { immediate: true })
 
 onMounted(async () => {
   await chrome.load().catch(() => {})

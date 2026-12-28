@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date, datetime, timedelta, timezone
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -17,11 +18,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..database import SessionLocal
-from ..models import Module, ModuleSchedule
+from ..models import (
+    GROUP_TYPE_EXECUTION, Module, ModuleGroup, ModuleGroupMember, ModuleGroupSchedule, ModuleSchedule,
+)
 from ..scheduling import (
+    GROUP_PLAN_TIME,
+    SCHEDULE_MISFIRE_GRACE_SECONDS as SCHEDULE_MISFIRE_GRACE_SECONDS,
     ScheduleError,
     current_period_start,
+    dispatch_periods,
+    execution_day_status,
     midpoint_scheduled_at,
+    occurrence_expired,
     period_start_for,
     random_scheduled_at,
     schedule_window,
@@ -29,6 +37,7 @@ from ..scheduling import (
 )
 from ..timeutils import utcnow
 from .lock_registry import KeyLockRegistry
+from .push_lock import get_cycle_lock
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +47,52 @@ SCHEDULE_RUNNING = "running"
 SCHEDULE_EXECUTED = "executed"
 SCHEDULE_MISSED = "missed"
 SCHEDULE_CANCELLED = "cancelled"
-SCHEDULE_MISFIRE_GRACE_SECONDS = 300
 
 _schedule_locks = KeyLockRegistry[int](max_unlocked=256)
+_group_plan_locks = KeyLockRegistry[int](max_unlocked=256)
+
+
+def group_plan_lock(group_id: int) -> asyncio.Lock:
+    """Held only for planning or a short plan write, never during member execution."""
+    return _group_plan_locks.get(group_id)
+
+
+def next_generation(previous: datetime) -> datetime:
+    """Keep generations distinct even under a frozen or corrected clock."""
+    return max(utcnow(), previous + timedelta(microseconds=1))
+
+
+@dataclass(frozen=True)
+class ScheduleIdentity:
+    owner_id: int
+    schedule_id: int
+    period_start: date
+    scheduled_at: datetime
+    generated_at: datetime
+    is_group: bool
+
+    @classmethod
+    def of(cls, row: ModuleSchedule | ModuleGroupSchedule) -> ScheduleIdentity:
+        is_group = isinstance(row, ModuleGroupSchedule)
+        owner_id = row.group_id if isinstance(row, ModuleGroupSchedule) else row.module_id
+        return cls(owner_id, row.id, row.period_start, row.scheduled_at, row.generated_at, is_group)
+
+    def is_due(self, now: datetime) -> bool:
+        tz = settings.timezone_info
+        return (
+            self.period_start == self.scheduled_at.astimezone(tz).date() == now.astimezone(tz).date()
+            and self.scheduled_at <= now.astimezone(timezone.utc)
+            and not occurrence_expired(self.period_start, self.scheduled_at, now, tz)
+        )
+
+    def conditions(self) -> tuple:
+        model = ModuleGroupSchedule if self.is_group else ModuleSchedule
+        owner = ModuleGroupSchedule.group_id if self.is_group else ModuleSchedule.module_id
+        return (
+            model.id == self.schedule_id, owner == self.owner_id,
+            model.period_start == self.period_start, model.scheduled_at == self.scheduled_at,
+            model.generated_at == self.generated_at,
+        )
 
 
 def _lock_for(module_id: int) -> asyncio.Lock:
@@ -71,15 +123,21 @@ async def get_schedule_for_period(
     )
 
 
+def module_schedule_period(module: Module, now: datetime | None = None) -> date | None:
+    """Single-item and catalog reads must use the same recurrence and local date."""
+    try:
+        _, _, cycle, sub_value = _validate_module_schedule(module)
+        return period_start_for(cycle, _local_now(now).date(), sub_value)
+    except ScheduleError:
+        return None
+
+
 async def current_schedule(
     db: AsyncSession, module: Module, now: datetime | None = None
 ) -> ModuleSchedule | None:
-    try:
-        start, _end, cycle, sub_value = _validate_module_schedule(module)
-    except ScheduleError:
+    period = module_schedule_period(module, now)
+    if period is None:
         return None
-    _ = start
-    period = period_start_for(cycle, _local_now(now).date(), sub_value)
     return await get_schedule_for_period(db, module.id, period)
 
 
@@ -117,11 +175,6 @@ async def _settle_existing_schedule(
     if row.status in {SCHEDULE_EXECUTED, SCHEDULE_RUNNING, SCHEDULE_MISSED}:
         return row
     if row.status == SCHEDULE_CANCELLED:
-        end_dt = schedule_window(
-            period, start_time, end_time, settings.timezone_info
-        )[1]
-        if current_local.date() != period or current_local >= end_dt:
-            return row
         scheduled_at = random_scheduled_at(
             period, start_time, end_time, settings.timezone_info,
             now=current_local,
@@ -133,19 +186,14 @@ async def _settle_existing_schedule(
         row.status = SCHEDULE_PENDING
         row.source = "auto"
         row.fallback_used = False
-        row.generated_at = utcnow()
+        row.generated_at = next_generation(row.generated_at)
         row.executed_at = None
         row.note = "配置变更后重新生成"
         await db.commit()
         await db.refresh(row)
         return row
     if row.status in {SCHEDULE_PENDING, SCHEDULE_FALLBACK}:
-        now_utc = datetime.now(timezone.utc)
-        if row.scheduled_at > now_utc:
-            return row
-        if (
-            now_utc - row.scheduled_at
-        ).total_seconds() <= SCHEDULE_MISFIRE_GRACE_SECONDS:
+        if not occurrence_expired(period, row.scheduled_at, current_local, settings.timezone_info):
             return row
         row.status = SCHEDULE_MISSED
         row.note = "执行时间已过，未触发执行"
@@ -162,13 +210,6 @@ async def _create_schedule_for_period(
     start_time: str,
     end_time: str,
 ) -> ModuleSchedule | None:
-    if current_local.date() != period:
-        return None
-    end_dt = schedule_window(
-        period, start_time, end_time, settings.timezone_info
-    )[1]
-    if current_local >= end_dt:
-        return None
     scheduled_at = random_scheduled_at(
         period, start_time, end_time, settings.timezone_info,
         now=current_local,
@@ -208,15 +249,22 @@ async def _ensure_current_locked(
         except ScheduleError as exc:
             logger.warning("模块 %s 的随机时间配置无效：%s", module.key, exc)
             return None
-        period = period_start_for(cycle, current_local.date(), sub_value)
-        row = await get_schedule_for_period(db, module_id, period)
-        if row is not None:
-            return await _settle_existing_schedule(
-                db, module, row, current_local, period, start_time, end_time
-            )
-        return await _create_schedule_for_period(
-            db, module, current_local, period, start_time, end_time
-        )
+        row = None
+        for period in dispatch_periods(
+            current_local.date(), start_time, end_time, cycle, sub_value, time.min,
+        ):
+            row = await get_schedule_for_period(db, module_id, period)
+            if row is not None:
+                row = await _settle_existing_schedule(
+                    db, module, row, current_local, period, start_time, end_time
+                )
+            else:
+                row = await _create_schedule_for_period(
+                    db, module, current_local, period, start_time, end_time
+                )
+            if row is not None and row.status in {SCHEDULE_PENDING, SCHEDULE_FALLBACK}:
+                break
+        return row
 
 
 async def ensure_current_schedule(
@@ -256,7 +304,7 @@ async def regenerate_current_schedule(
             _start_dt, end_dt = schedule_window(
                 period, start_time, end_time, settings.timezone_info
             )
-            if current_local >= end_dt:
+            if start_time != end_time and current_local >= end_dt:
                 raise ScheduleError("本期随机时间窗口已结束，无法重新生成")
 
             row = await get_schedule_for_period(db, module.id, period)
@@ -292,9 +340,12 @@ async def regenerate_current_schedule(
                 row.status = SCHEDULE_PENDING
                 row.source = "manual"
                 row.fallback_used = False
-                row.generated_at = utcnow()
+                row.generated_at = next_generation(row.generated_at)
                 row.executed_at = None
                 row.note = "手动重新生成"
+            from .push_state import invalidate_report_time
+
+            await invalidate_report_time(db, period.isoformat())
             await db.commit()
             await db.refresh(row)
             return row
@@ -327,19 +378,19 @@ async def apply_fallback(
                 period, start_time, end_time, settings.timezone_info
             )
             existing = await get_schedule_for_period(db, module.id, period)
-            if existing is not None and existing.status not in {
-                SCHEDULE_CANCELLED,
-                SCHEDULE_MISSED,
-            }:
+            if existing is not None and existing.status != SCHEDULE_CANCELLED:
                 return existing, False
 
             _start_dt, end_dt = schedule_window(
                 period, start_time, end_time, settings.timezone_info
             )
-            if current_local >= end_dt:
-                return existing, False
             effective_at = fallback_at
-            if effective_at <= current_local:
+            if start_time == end_time:
+                if occurrence_expired(period, fallback_at, current_local, settings.timezone_info):
+                    return existing, False
+            elif current_local >= end_dt:
+                return existing, False
+            elif effective_at <= current_local:
                 effective_at = current_local + timedelta(
                     seconds=max(1, settings.schedule_min_lead_seconds)
                 )
@@ -361,7 +412,7 @@ async def apply_fallback(
                 row.status = SCHEDULE_FALLBACK
                 row.source = "fallback"
                 row.fallback_used = True
-                row.generated_at = utcnow()
+                row.generated_at = next_generation(row.generated_at)
                 row.executed_at = None
                 row.note = "随机时间生成失败，使用时间窗中点兜底"
             try:
@@ -373,39 +424,139 @@ async def apply_fallback(
             return row, True
 
 
-async def claim_schedule_for_execution(schedule_id: int) -> bool:
-    """Atomically claim a pending/fallback row.
+def _independent_modules():
+    managed = (
+        select(ModuleGroupMember.module_id)
+        .join(ModuleGroup, ModuleGroup.id == ModuleGroupMember.group_id)
+        .where(ModuleGroup.type == GROUP_TYPE_EXECUTION)
+    )
+    return select(Module.id).where(
+        Module.enabled.is_(True), Module.load_error.is_(None), Module.id.not_in(managed),
+    )
 
-    Two APScheduler jobs may race after a reschedule (or an hourly recovery).
-    Only the caller that flips the row to ``running`` is allowed to execute.
-    """
-    async with SessionLocal() as db:
+
+async def owns_running_schedule(db: AsyncSession, plan: ScheduleIdentity) -> bool:
+    """Recheck the claim under the launch lock after membership changes or deletion."""
+    if plan.is_group:
+        return False
+    return await db.scalar(select(ModuleSchedule.id).where(
+        *plan.conditions(), ModuleSchedule.status == SCHEDULE_RUNNING,
+        ModuleSchedule.module_id.in_(_independent_modules()),
+    )) is not None
+
+
+async def _claim(plan: ScheduleIdentity, now: datetime | None) -> bool:
+    model = ModuleGroupSchedule if plan.is_group else ModuleSchedule
+    owner = ModuleGroup if plan.is_group else Module
+    if plan.is_group:
+        eligible = select(ModuleGroup.id).where(ModuleGroup.type == GROUP_TYPE_EXECUTION)
+        owner_id = ModuleGroupSchedule.group_id
+        available = [SCHEDULE_PENDING]
+        lock = group_plan_lock(plan.owner_id)
+    else:
+        eligible = _independent_modules()
+        owner_id = ModuleSchedule.module_id
+        available = [SCHEDULE_PENDING, SCHEDULE_FALLBACK]
+        lock = _lock_for(plan.owner_id)
+    async with lock, SessionLocal() as db:
+        recurrence = (await db.execute(
+            select(owner.repeat_cycle, owner.repeat_sub_value).where(owner.id == plan.owner_id)
+        )).one_or_none()
+        if recurrence is None:
+            return False
+        cycle, sub = recurrence
+        try:
+            if not execution_day_status(cycle, plan.period_start, sub)[0]:
+                return False
+        except ScheduleError:
+            return False
+        eligible = eligible.where(owner.repeat_cycle == cycle, owner.repeat_sub_value == sub)
+        if not plan.is_due(now or utcnow()):
+            return False
         result = await db.execute(
-            update(ModuleSchedule)
-            .where(
-                ModuleSchedule.id == schedule_id,
-                ModuleSchedule.status.in_([SCHEDULE_PENDING, SCHEDULE_FALLBACK]),
-            )
+            update(model).where(*plan.conditions(), model.status.in_(available), owner_id.in_(eligible))
             .values(status=SCHEDULE_RUNNING)
         )
         await db.commit()
         return result.rowcount == 1
 
 
+async def claim_schedule_for_execution(plan: ScheduleIdentity, *, now: datetime | None = None) -> bool:
+    return not plan.is_group and await _claim(plan, now)
+
+
+async def claim_group_for_execution(plan: ScheduleIdentity, *, now: datetime | None = None) -> bool:
+    if not plan.is_group:
+        return False
+    async with get_cycle_lock(plan.period_start.isoformat()):
+        return await _claim(plan, now)
 
 
 async def mark_schedule_finished(
-    schedule_id: int, *, status: str = SCHEDULE_EXECUTED, note: str | None = None
-) -> None:
+    plan: ScheduleIdentity, *, status: str = SCHEDULE_EXECUTED, note: str | None = None,
+) -> bool:
+    if status not in {SCHEDULE_EXECUTED, SCHEDULE_MISSED}:
+        raise ValueError("无效的计划终态")
+    model = ModuleGroupSchedule if plan.is_group else ModuleSchedule
+    statement = (
+        update(model).where(*plan.conditions(), model.status == SCHEDULE_RUNNING)
+        .values(status=status, executed_at=utcnow())
+    )
+    if note and not plan.is_group:
+        statement = statement.values(note=note[:1000])
     async with SessionLocal() as db:
-        row = await db.get(ModuleSchedule, schedule_id)
-        if row is None:
-            return
-        row.status = status
-        row.executed_at = utcnow()
-        if note:
-            row.note = note[:1000]
+        result = await db.execute(statement)
         await db.commit()
+        return result.rowcount == 1
+
+
+async def ensure_group_schedule(
+    db: AsyncSession, group: ModuleGroup, *, now: datetime | None = None,
+) -> ModuleGroupSchedule | None:
+    """Caller holds the group plan lock. Only pending occurrences can expire here."""
+    local = _local_now(now)
+    start, end, cycle, sub = validate_schedule(
+        group.start_time, group.end_time, group.repeat_cycle, group.repeat_sub_value,
+    )
+    periods = dispatch_periods(local.date(), start, end, cycle, sub, GROUP_PLAN_TIME)
+    plans = list(await db.scalars(select(ModuleGroupSchedule).where(
+        ModuleGroupSchedule.group_id == group.id,
+        (ModuleGroupSchedule.period_start.in_(periods))
+        | (ModuleGroupSchedule.status == SCHEDULE_PENDING),
+    )))
+    existing = {row.period_start: row for row in plans}
+    for row in plans:
+        if row.status == SCHEDULE_PENDING and occurrence_expired(
+            row.period_start, row.scheduled_at, local, settings.timezone_info,
+        ):
+            row.status = SCHEDULE_MISSED
+    selected = None
+    for period in periods:
+        row = existing.get(period)
+        if row is not None and row.status == SCHEDULE_PENDING:
+            selected = row
+            break
+        if row is not None and row.status != SCHEDULE_CANCELLED:
+            continue
+        at = random_scheduled_at(
+            period, start, end, settings.timezone_info, now=local,
+            min_lead_seconds=settings.schedule_min_lead_seconds,
+        )
+        if at is None:
+            continue
+        if row is None:
+            row = ModuleGroupSchedule(group_id=group.id, period_start=period, generated_at=utcnow())
+            db.add(row)
+        else:
+            row.generated_at = next_generation(row.generated_at)
+        row.scheduled_at = at
+        row.status = SCHEDULE_PENDING
+        row.executed_at = None
+        selected = row
+        break
+    if db.dirty or db.new:
+        await db.commit()
+    return selected
 
 
 async def cancel_current_pending(module_id: int, note: str = "配置变更") -> None:
@@ -430,6 +581,40 @@ async def cancel_current_pending(module_id: int, note: str = "配置变更") -> 
                 await db.commit()
 
 
+async def _cancel_pending_in_session(db: AsyncSession, module_id: int, note: str) -> int:
+    """Cancel unclaimed plans in the caller's transaction, preserving running/history rows."""
+    result = await db.execute(
+        update(ModuleSchedule)
+        .where(
+            ModuleSchedule.module_id == module_id,
+            ModuleSchedule.status.in_([SCHEDULE_PENDING, SCHEDULE_FALLBACK]),
+        )
+        .values(status=SCHEDULE_CANCELLED, note=note[:1000])
+    )
+    return result.rowcount
+
+
+async def commit_module_settings(
+    db: AsyncSession, module: Module, *, schedule_changed: bool = False,
+) -> None:
+    """Invalidate unclaimed plans in the same transaction as their setting change."""
+    from .push_state import sync_changed_expectations
+
+    if module.enabled and not schedule_changed:
+        await sync_changed_expectations(db)
+        await db.commit()
+        return
+    from .module_retries import cancel_retry
+
+    async with _lock_for(module.id):
+        if not module.enabled:
+            await cancel_retry(db, module.id)
+        note = "调度配置变更，旧计划已取消" if module.enabled else "模块已暂停"
+        await _cancel_pending_in_session(db, module.id, note)
+        await sync_changed_expectations(db)
+        await db.commit()
+
+
 async def cancel_pending_for_module(
     module_id: int, note: str = "调度配置变更，旧计划已取消"
 ) -> int:
@@ -437,48 +622,25 @@ async def cancel_pending_for_module(
     lock = _lock_for(module_id)
     async with lock:
         async with SessionLocal() as db:
-            rows = (
-                (
-                    await db.execute(
-                        select(ModuleSchedule).where(
-                            ModuleSchedule.module_id == module_id,
-                            ModuleSchedule.status.in_(
-                                [SCHEDULE_PENDING, SCHEDULE_FALLBACK]
-                            ),
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            for row in rows:
-                row.status = SCHEDULE_CANCELLED
-                row.note = note[:1000]
-            if rows:
+            count = await _cancel_pending_in_session(db, module_id, note)
+            if count:
                 await db.commit()
-            return len(rows)
+            return count
 
 
 async def mark_stale_running_schedules() -> int:
-    """A service restart orphaned any 'running' schedule rows."""
+    """An interrupted plan must never be replayed on startup."""
     async with SessionLocal() as db:
-        rows = (
-            (
-                await db.execute(
-                    select(ModuleSchedule).where(
-                        ModuleSchedule.status == SCHEDULE_RUNNING
-                    )
-                )
-            )
-            .scalars()
-            .all()
+        modules = await db.execute(
+            update(ModuleSchedule).where(ModuleSchedule.status == SCHEDULE_RUNNING)
+            .values(status=SCHEDULE_MISSED, note="服务重启，执行状态丢失")
         )
-        for row in rows:
-            row.status = SCHEDULE_MISSED
-            row.note = "服务重启，执行状态丢失"
-        if rows:
-            await db.commit()
-        return len(rows)
+        groups = await db.execute(
+            update(ModuleGroupSchedule).where(ModuleGroupSchedule.status == SCHEDULE_RUNNING)
+            .values(status=SCHEDULE_MISSED)
+        )
+        await db.commit()
+        return modules.rowcount + groups.rowcount
 
 
 def schedule_to_dict(row: ModuleSchedule | None) -> dict[str, object] | None:

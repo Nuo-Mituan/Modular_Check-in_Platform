@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from pathlib import Path
 from typing import Any
+
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Module
 from ..module_loader import (
@@ -22,6 +24,32 @@ class ModuleConfigReadError(RuntimeError):
     """config.json exists but cannot be read or parsed."""
 
 
+async def persist_cipher_upgrade(
+    db: AsyncSession, module: Module, *, params: str | None, accounts: str | None,
+) -> None:
+    """Upgrade a legacy snapshot only if a newer configuration hasn't replaced it."""
+    changes = {}
+    if params is not None:
+        changes["params_encrypted"] = params
+    if accounts is not None:
+        changes["accounts_encrypted"] = accounts
+    if not changes:
+        return
+    # Reads and execution setup can overlap a save. A missed update is safe:
+    # the next read can upgrade any remaining legacy fields in the new data.
+    await db.execute(
+        update(Module)
+        .where(
+            Module.id == module.id, Module.key == module.key, Module.created_at == module.created_at,
+            Module.params_encrypted == module.params_encrypted,
+            Module.accounts_encrypted == module.accounts_encrypted,
+        )
+        .values(**changes)
+        .execution_options(synchronize_session="fetch")
+    )
+    await db.commit()
+
+
 def _cached_config(module: Module) -> ModuleConfig:
     return ModuleConfig(
         name=module.name or module.key,
@@ -29,8 +57,9 @@ def _cached_config(module: Module) -> ModuleConfig:
     )
 
 
-def _read_runtime_config(path: Path) -> ModuleConfig | None:
+def _read_runtime_config(module: Module) -> ModuleConfig | None:
     """Worker-thread helper: stat, read and parse without blocking the loop."""
+    path = get_module_physical_path(module) / "config.json"
     if not path.is_file():
         return None
     return parse_config_file(path)
@@ -42,9 +71,8 @@ async def load_module_config(module: Module, *, persist_schema: bool = True) -> 
     A present but broken config.json is not silently replaced by stale data:
     callers must surface it so the user can repair the module.
     """
-    path = get_module_physical_path(module) / "config.json"
     try:
-        runtime = await asyncio.to_thread(_read_runtime_config, path)
+        runtime = await asyncio.to_thread(_read_runtime_config, module)
     except Exception as exc:
         logger.error("模块 %s 的 config.json 解析失败: %s", module.key, exc)
         raise ModuleConfigReadError(

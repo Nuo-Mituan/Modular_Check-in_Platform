@@ -4,19 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+import sqlite3
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Iterable
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
+from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ..database import SessionLocal
 from ..models import (
+    EXECUTION_OWNER_CONSTRAINT,
     GROUP_TYPE_EXECUTION,
     GROUP_TYPE_NORMAL,
+    TRIGGER_MANUAL,
+    TRIGGER_SCHEDULE,
     ExecutionLog,
     Module,
     ModuleGroup,
@@ -33,11 +42,45 @@ from ..scheduling import (
     validate_schedule,
 )
 from ..timeutils import utcnow
+from .lock_registry import KeyLockRegistry
+from .module_query_service import GroupContents, group_contents, member_modules
+from .schedules import (
+    SCHEDULE_CANCELLED, SCHEDULE_EXECUTED, SCHEDULE_MISSED, SCHEDULE_PENDING, SCHEDULE_RUNNING,
+    ScheduleIdentity, claim_group_for_execution, group_plan_lock, mark_schedule_finished,
+    next_generation,
+)
 
 logger = logging.getLogger(__name__)
 GROUP_TYPES = {GROUP_TYPE_NORMAL, GROUP_TYPE_EXECUTION}
-_group_locks: dict[int, asyncio.Lock] = {}
+_group_locks = KeyLockRegistry[int](max_unlocked=256)
 _executing_groups: set[int] = set()
+
+
+@dataclass
+class GroupRun:
+    group_id: int
+    group_created_at: datetime
+    run_id: str
+    total: int
+    status: Literal["running", "completed", "failed", "cancelled"] = "running"
+    success: int = 0
+    failed: int = 0
+    result_confirmed: bool = False
+
+
+_active_runs: dict[int, GroupRun] = {}
+_finished_runs: OrderedDict[str, GroupRun] = OrderedDict()
+_FINISHED_RUN_LIMIT = 256
+
+
+def group_run(group: ModuleGroup, run_id: str | None = None) -> GroupRun | None:
+    """Without a run ID, only expose work a page should resume polling."""
+    run = _active_runs.get(group.id)
+    if run_id is not None and (run is None or run.run_id != run_id):
+        run = _finished_runs.get(run_id)
+    if run and run.group_id == group.id and run.group_created_at == group.created_at:
+        return run
+    return None
 
 
 class GroupExecutionBusyError(RuntimeError):
@@ -45,11 +88,7 @@ class GroupExecutionBusyError(RuntimeError):
 
 
 def _group_lock(group_id: int) -> asyncio.Lock:
-    lock = _group_locks.get(group_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _group_locks[group_id] = lock
-    return lock
+    return _group_locks.get(group_id)
 
 
 def is_group_executing(group_id: int) -> bool:
@@ -67,6 +106,25 @@ async def group_operation_guard(group_id: int):
         yield
     finally:
         lock.release()
+
+
+@asynccontextmanager
+async def _member_locks(module_ids: Iterable[int]) -> AsyncIterator[None]:
+    """Take module locks in ID order after locking the group, releasing on partial failure."""
+    from .execution import ExecutionBusyError, module_operation_guard
+
+    async with AsyncExitStack() as stack:
+        for module_id in sorted(set(module_ids)):
+            try:
+                await stack.enter_async_context(
+                    module_operation_guard(
+                        module_id,
+                        busy_message="模块正在执行或变更，请稍后再调整分组",
+                    )
+                )
+            except ExecutionBusyError as exc:
+                raise GroupExecutionBusyError(str(exc)) from exc
+        yield
 
 
 def _validate_name(name: str) -> str:
@@ -99,23 +157,6 @@ async def _load_group(
     )
 
 
-async def _member_modules(db: AsyncSession, group: ModuleGroup) -> list[tuple[ModuleGroupMember, Module]]:
-    if not group.members:
-        return []
-    ids = [member.module_id for member in group.members]
-    modules = {
-        row.id: row
-        for row in (
-            (await db.execute(select(Module).where(Module.id.in_(ids)))).scalars().all()
-        )
-    }
-    return [
-        (member, modules[member.module_id])
-        for member in sorted(group.members, key=lambda item: (item.position, item.id))
-        if member.module_id in modules
-    ]
-
-
 def _icon_payload(module: Module | None) -> dict[str, Any] | None:
     if module is None:
         return None
@@ -143,38 +184,21 @@ def _executed_today(group: ModuleGroup) -> bool:
     return False
 
 
-async def group_summary(db: AsyncSession, group: ModuleGroup) -> dict[str, Any]:
-    members = await _member_modules(db, group)
-    modules = [module for _, module in members]
-    icon_module = None
-    if group.icon_module_id is not None:
-        icon_module = next(
-            (module for module in modules if module.id == group.icon_module_id),
-            None,
-        )
-        if icon_module is None:
-            icon_module = await db.get(Module, group.icon_module_id)
+def summarize_group(group: ModuleGroup, contents: GroupContents) -> dict[str, Any]:
+    modules = contents.modules
     if group.type == GROUP_TYPE_EXECUTION:
         success_count = int(group.last_success_count or 0)
         failed_count = int(group.last_failed_count or 0)
     else:
         success_count = sum(1 for module in modules if module.last_status == "success")
         failed_count = sum(1 for module in modules if module.last_status == "failed")
-    next_schedule = await db.scalar(
-        select(ModuleGroupSchedule)
-        .where(
-            ModuleGroupSchedule.group_id == group.id,
-            ModuleGroupSchedule.status == "pending",
-        )
-        .order_by(ModuleGroupSchedule.scheduled_at.asc())
-    )
     return {
         "id": group.id,
         "name": group.name,
         "description": group.description or "",
         "type": group.type,
         "icon_module_id": group.icon_module_id,
-        "icon_module": _icon_payload(icon_module),
+        "icon_module": _icon_payload(contents.icon),
         "execute_time": group.execute_time,
         "start_time": group.start_time,
         "end_time": group.end_time,
@@ -182,9 +206,9 @@ async def group_summary(db: AsyncSession, group: ModuleGroup) -> dict[str, Any]:
         "repeat_sub_value": group.repeat_sub_value,
         "push_unified": bool(group.push_unified),
         "push_independent": bool(group.push_independent),
-        "module_count": len(members),
-        "module_ids": [module.id for _, module in members],
-        "next_scheduled_at": next_schedule.scheduled_at if next_schedule else None,
+        "module_count": len(modules),
+        "module_ids": [module.id for module in modules],
+        "next_scheduled_at": contents.next_scheduled_at,
         "success_count": success_count,
         "failed_count": failed_count,
         "last_run_at": group.last_run_at,
@@ -193,6 +217,11 @@ async def group_summary(db: AsyncSession, group: ModuleGroup) -> dict[str, Any]:
         "created_at": group.created_at,
         "updated_at": group.updated_at,
     }
+
+
+async def group_summary(db: AsyncSession, group: ModuleGroup) -> dict[str, Any]:
+    contents = await group_contents(db, [group])
+    return summarize_group(group, contents[group.id])
 
 
 async def list_groups(db: AsyncSession) -> list[dict[str, Any]]:
@@ -205,7 +234,8 @@ async def list_groups(db: AsyncSession) -> list[dict[str, Any]]:
             )
         ).scalars().all()
     )
-    return [await group_summary(db, group) for group in groups]
+    contents = await group_contents(db, groups)
+    return [summarize_group(group, contents[group.id]) for group in groups]
 
 
 async def get_group(db: AsyncSession, group_id: int) -> ModuleGroup:
@@ -215,9 +245,16 @@ async def get_group(db: AsyncSession, group_id: int) -> ModuleGroup:
     return group
 
 
-async def group_member_modules(db: AsyncSession, group_id: int) -> list[Module]:
+async def group_with_progress(
+    db: AsyncSession, group_id: int,
+) -> tuple[ModuleGroup, GroupRun | None]:
+    reading = _active_runs.get(group_id)
     group = await get_group(db, group_id)
-    return [module for _, module in await _member_modules(db, group)]
+    # The first SELECT may have seen the old statistics, then yielded during
+    # the membership read. Without an active ID the client will not poll again.
+    if reading is not None and reading.status == "completed":
+        group = await get_group(db, group_id)
+    return group, group_run(group)
 
 
 def _resolve_schedule(
@@ -343,6 +380,7 @@ async def update_group(
         group.name = value
     if description is not None:
         group.description = description.strip()
+    schedule_changed = False
     if clear_icon:
         group.icon_module_id = None
     elif icon_module_id is not None:
@@ -380,38 +418,50 @@ async def update_group(
         group.repeat_cycle = cycle
         group.repeat_sub_value = sub_value
         group.execute_time = start if start == end else None
-        if schedule_changed:
-            await db.execute(
-                delete(ModuleGroupSchedule).where(
-                    ModuleGroupSchedule.group_id == group_id,
-                    ModuleGroupSchedule.status == "pending",
-                )
-            )
     if push_unified is not None:
         group.push_unified = push_unified
     if push_independent is not None:
         group.push_independent = push_independent
-    await db.commit()
+    async with group_plan_lock(group_id):
+        if schedule_changed:
+            await db.execute(
+                update(ModuleGroupSchedule).where(
+                    ModuleGroupSchedule.group_id == group_id,
+                    ModuleGroupSchedule.status == SCHEDULE_PENDING,
+                ).values(status=SCHEDULE_CANCELLED)
+            )
+        if group.type == GROUP_TYPE_EXECUTION and (push_unified is not None or schedule_changed):
+            from .push_state import sync_changed_expectations
+
+            await sync_changed_expectations(db)
+        await db.commit()
     return await _load_group(db, group_id) or group
 
 
-async def delete_group(db: AsyncSession, group_id: int) -> None:
-    """Delete a group, rejecting deletion while its execution is active."""
-    lock = _group_lock(group_id)
-    if lock.locked():
-        raise GroupExecutionBusyError("执行分组正在运行，请等待本次执行结束后再删除")
-    await lock.acquire()
-    try:
-        await _delete_group_locked(db, group_id)
-    finally:
-        lock.release()
+async def delete_group(db: AsyncSession, group_id: int) -> list[int]:
+    """Return only the actual execution members whose own schedules should resume."""
+    async with group_operation_guard(group_id):
+        group = await get_group(db, group_id)
+        module_ids = [member.module_id for member in group.members]
+        resume = module_ids if group.type == GROUP_TYPE_EXECUTION else []
+        async with _member_locks(module_ids), group_plan_lock(group_id):
+            cycle_ids = await _delete_group_locked(db, group)
+    if cycle_ids:
+        from .push_pool import _flush_early_if_complete
+
+        for cycle_id in cycle_ids:
+            try:
+                await _flush_early_if_complete(cycle_id)
+            except Exception:
+                logger.exception("分组删除后刷新统一批次失败：%s", cycle_id)
+    return resume
 
 
-async def _delete_group_locked(db: AsyncSession, group_id: int) -> None:
+async def _delete_group_locked(db: AsyncSession, group: ModuleGroup) -> list[str]:
     from ..models import PushBatch, PushPool
-    from .push_state import _refresh_batch_counts
+    from .push_state import _refresh_batch_counts, sync_changed_expectations
 
-    group = await get_group(db, group_id)
+    group_id = group.id
     pool_rows = list(
         (
             await db.execute(
@@ -419,96 +469,81 @@ async def _delete_group_locked(db: AsyncSession, group_id: int) -> None:
             )
         ).scalars()
     )
-    cycle_counts: dict[str, int] = {}
+    cycles = {row.cycle_id for row in pool_rows}
     for row in pool_rows:
-        cycle_counts[row.cycle_id] = cycle_counts.get(row.cycle_id, 0) + 1
         await db.delete(row)
-    for cycle_id, removed_count in cycle_counts.items():
+    for cycle_id in cycles:
         batch = await db.scalar(
             select(PushBatch).where(PushBatch.cycle_id == cycle_id)
         )
         if batch is not None:
-            batch.expected_count = max(
-                0, batch.expected_count - removed_count
-            )
-            await db.flush()
             await _refresh_batch_counts(db, batch)
     await db.execute(
         delete(ModuleGroupSchedule).where(ModuleGroupSchedule.group_id == group_id)
     )
     await db.delete(group)
-    await db.commit()
-    if cycle_counts:
-        from .push_pool import _flush_early_if_complete
-
-        for cycle_id in cycle_counts:
-            try:
-                await _flush_early_if_complete(cycle_id)
-            except Exception:
-                logger.exception("分组删除后刷新统一批次失败：%s", cycle_id)
-
-
-async def add_module(
-    db: AsyncSession, group_id: int, module_id: int
-) -> ModuleGroup:
-    group = await get_group(db, group_id)
-    module = await db.get(Module, module_id)
-    if module is None:
-        raise HTTPException(status_code=404, detail="模块不存在")
-    existing = next(
-        (member for member in group.members if member.module_id == module_id),
-        None,
-    )
-    if existing is not None:
-        return group
     if group.type == GROUP_TYPE_EXECUTION:
-        other = await db.scalar(
-            select(ModuleGroupMember)
-            .join(ModuleGroup, ModuleGroup.id == ModuleGroupMember.group_id)
-            .where(
-                ModuleGroup.type == GROUP_TYPE_EXECUTION,
-                ModuleGroupMember.module_id == module_id,
-                ModuleGroupMember.group_id != group_id,
-            )
-        )
-        if other is not None:
-            raise ValueError("该模块已在其他执行分组中")
-    position = max((member.position for member in group.members), default=-1) + 1
-    db.add(
-        ModuleGroupMember(
-            group_id=group_id, module_id=module_id, position=position
-        )
-    )
-    _reset_execution_stats(group)
+        await sync_changed_expectations(db)
     await db.commit()
-    return await _load_group(db, group_id) or group
+    return list(cycles)
 
 
-async def remove_module(
-    db: AsyncSession, group_id: int, module_id: int
-) -> ModuleGroup:
-    group = await get_group(db, group_id)
-    member = next(
-        (item for item in group.members if item.module_id == module_id), None
-    )
-    if member is None:
-        return group
-    _reset_execution_stats(group)
-    if group.icon_module_id == module_id:
-        group.icon_module_id = None
-    await db.delete(member)
-    await db.flush()
-    remaining = [
-        item
-        for item in group.members
-        if item.module_id != module_id
-    ]
-    for index, item in enumerate(
-        sorted(remaining, key=lambda value: (value.position, value.id))
-    ):
-        item.position = index
-    await db.commit()
-    return await _load_group(db, group_id) or group
+async def add_module(db: AsyncSession, group_id: int, module_id: int) -> ModuleGroup:
+    async with group_operation_guard(group_id), _member_locks([module_id]):
+        group = await get_group(db, group_id)
+        module = await db.get(Module, module_id, populate_existing=True, with_for_update=True)
+        if module is None:
+            raise HTTPException(status_code=404, detail="模块不存在")
+        if any(member.module_id == module_id for member in group.members):
+            return group
+        if group.type == GROUP_TYPE_EXECUTION:
+            owner = await execution_group_for_module(db, module_id)
+            if owner is not None and owner != group_id:
+                raise ValueError("该模块已在其他执行分组中")
+        position = max((member.position for member in group.members), default=-1) + 1
+        db.add(ModuleGroupMember(group_id=group_id, module_id=module_id, position=position))
+        _reset_execution_stats(group)
+        try:
+            if group.type == GROUP_TYPE_EXECUTION:
+                from .push_state import sync_changed_expectations
+
+                await sync_changed_expectations(db)
+            await db.commit()
+        except IntegrityError as exc:
+            await db.rollback()
+            if str(exc.orig) == EXECUTION_OWNER_CONSTRAINT:
+                raise ValueError("该模块已在其他执行分组中") from exc
+            if getattr(exc.orig, "sqlite_errorcode", None) == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                # Another writer may have added this exact pair after our read.
+                current = await _load_group(db, group_id)
+                if current and any(item.module_id == module_id for item in current.members):
+                    return current
+            raise
+        return await _load_group(db, group_id) or group
+
+
+async def remove_module(db: AsyncSession, group_id: int, module_id: int) -> ModuleGroup:
+    async with group_operation_guard(group_id), _member_locks([module_id]):
+        group = await get_group(db, group_id)
+        member = next((item for item in group.members if item.module_id == module_id), None)
+        if member is None:
+            return group
+        _reset_execution_stats(group)
+        if group.icon_module_id == module_id:
+            group.icon_module_id = None
+        await db.delete(member)
+        await db.flush()
+        remaining = [item for item in group.members if item.module_id != module_id]
+        for index, item in enumerate(
+            sorted(remaining, key=lambda value: (value.position, value.id))
+        ):
+            item.position = index
+        if group.type == GROUP_TYPE_EXECUTION:
+            from .push_state import sync_changed_expectations
+
+            await sync_changed_expectations(db)
+        await db.commit()
+        return await _load_group(db, group_id) or group
 
 
 async def reorder_modules(
@@ -547,26 +582,10 @@ async def execution_group_module_ids(db: AsyncSession) -> set[int]:
     )
 
 
-async def _mark_unified_failed(module: Module | None, message: str) -> None:
-    if module is None or not bool(module.push_unified):
-        return
-    from .push_pool import record_unified_result
-
-    try:
-        await record_unified_result(
-            module.id,
-            status="failed",
-            message=message,
-            details=message,
-            trigger="schedule",
-        )
-    except Exception:
-        logger.exception("执行分组写入统一推送失败（模块 %s）", module.id)
-
-
 async def _send_group_push(
     group_id: int,
     *,
+    cycle_id: str,
     group_name: str,
     status: str,
     message: str,
@@ -581,6 +600,7 @@ async def _send_group_push(
         if push_unified:
             await record_group_unified_result(
                 group_id,
+                cycle_id=cycle_id,
                 status=status,
                 message=message,
                 details=details,
@@ -589,6 +609,7 @@ async def _send_group_push(
         elif push_independent:
             await send_independent_group(
                 group_id,
+                cycle_id=cycle_id,
                 group_name=group_name,
                 message=message,
                 details=details,
@@ -603,8 +624,8 @@ async def _regenerate_group_schedule_locked(
     group_id: int, *, now: datetime | None = None
 ) -> ModuleGroupSchedule:
     """Replace the current execution period's persisted random time."""
-    current_local = now or datetime.now(settings.timezone_info)
-    async with SessionLocal() as db:
+    current_local = (now or utcnow()).astimezone(settings.timezone_info)
+    async with group_plan_lock(group_id), SessionLocal() as db:
         group = await get_group(db, group_id)
         if group.type != GROUP_TYPE_EXECUTION:
             raise ScheduleError("只有执行分组可以重新生成执行时间")
@@ -623,7 +644,7 @@ async def _regenerate_group_schedule_locked(
         _start_dt, end_dt = schedule_window(
             period, start, end, settings.timezone_info
         )
-        if current_local >= end_dt:
+        if start != end and current_local >= end_dt:
             raise ScheduleError("本期时间窗口已结束，无法重新生成")
         row = await db.scalar(
             select(ModuleGroupSchedule).where(
@@ -631,7 +652,9 @@ async def _regenerate_group_schedule_locked(
                 ModuleGroupSchedule.period_start == period,
             )
         )
-        if row is not None and row.status == "executed":
+        if row is not None and row.status == SCHEDULE_RUNNING:
+            raise ScheduleError("本期任务正在执行，不能重新生成")
+        if row is not None and row.status == SCHEDULE_EXECUTED:
             raise ScheduleError("本期任务已执行，不能重新生成")
         scheduled_at = random_scheduled_at(
             period,
@@ -655,8 +678,11 @@ async def _regenerate_group_schedule_locked(
         else:
             row.scheduled_at = scheduled_at
             row.status = "pending"
-            row.generated_at = utcnow()
+            row.generated_at = next_generation(row.generated_at)
             row.executed_at = None
+        from .push_state import invalidate_report_time
+
+        await invalidate_report_time(db, period.isoformat())
         await db.commit()
         await db.refresh(row)
         return row
@@ -694,135 +720,182 @@ async def regenerate_and_refresh_group_schedule(
         lock.release()
 
 
-async def _mark_failed_tail(members, start: int, message: str) -> None:
-    for _, tail in members[start:]:
-        await _mark_unified_failed(tail, message)
-
-
-async def _run_group_members(members) -> int:
-    """Execute members in order and return the number of successful modules."""
+async def _run_group_members(
+    members: list[tuple[ModuleGroupMember, Module]], *, scheduled: bool,
+    progress: GroupRun | None = None,
+) -> int:
+    """Members run silently. The group alone reports failures and the skipped tail."""
     from .execution import run_scheduled
 
     success = 0
-    for index, (_, module) in enumerate(members):
+    trigger = TRIGGER_SCHEDULE if scheduled else TRIGGER_MANUAL
+    for _, module in members:
         if not module.enabled or module.load_error:
-            await _mark_unified_failed(module, "执行分组模块不可用，已停止")
-            await _mark_failed_tail(members, index + 1, "执行分组前序模块失败，未执行")
             break
-        log_id = await run_scheduled(module.id, suppress_push=True)
+        log_id = await run_scheduled(module.id, suppress_push=True, trigger=trigger)
         if log_id is None:
-            await _mark_unified_failed(module, "执行分组模块无法启动，已停止")
-            await _mark_failed_tail(members, index + 1, "执行分组前序模块失败，未执行")
             break
         async with SessionLocal() as db:
             log = await db.get(ExecutionLog, log_id)
-            status = log.status if log is not None else "failed"
-        if status == "success":
-            success += 1
-            continue
-        await _mark_failed_tail(members, index + 1, "执行分组前序模块失败，未执行")
-        break
+            if log is None or log.status != "success":
+                break
+        success += 1
+        if progress is not None:
+            progress.success = success
     return success
 
 
 async def _execute_group_locked(
-    group_id: int, *, notify: bool, scheduled: bool
+    group_id: int, *, notify: bool, plan: ScheduleIdentity | None,
+    progress: GroupRun | None = None,
 ) -> dict[str, int]:
-    """Run an execution group sequentially; stop at the first failure."""
+    """A claimed plan stays running until its group-level result is recorded."""
+    started_at = utcnow()
     async with SessionLocal() as db:
         group = await _load_group(db, group_id)
+        if progress is not None:
+            _check_run_group(group, progress)
         if group is None or group.type != GROUP_TYPE_EXECUTION:
             return {"success": 0, "failed": 0}
-        group_name = group.name
-        members = await _member_modules(db, group)
-        schedule_id = (
-            await db.scalar(
-                select(ModuleGroupSchedule.id)
-                .where(
-                    ModuleGroupSchedule.group_id == group_id,
-                    ModuleGroupSchedule.status == "pending",
-                )
-                .order_by(ModuleGroupSchedule.scheduled_at.desc())
-            )
-            if scheduled
-            else None
-        )
+        members = await member_modules(db, group)
+    if progress is not None:
+        progress.total = len(members)
     if not members:
-        logger.info("执行分组 %s 没有成员，跳过本次执行", group_name)
-        if scheduled and schedule_id is not None:
-            async with SessionLocal() as db:
-                schedule = await db.get(ModuleGroupSchedule, schedule_id)
-                if schedule is not None and schedule.status == "pending":
-                    schedule.status = "missed"
-                    await db.commit()
+        logger.info("执行分组 %s 没有成员，跳过本次执行", group.name)
         return {"success": 0, "failed": 0}
-    success = await _run_group_members(members)
+    success = await _run_group_members(members, scheduled=plan is not None, progress=progress)
     total = len(members)
     failed = total - success
-    rate = round(success * 100 / total) if total else 0
-    group_message = (
-        f"{group_name}执行成功"
-        if failed == 0 and success == total
-        else f"{group_name}执行失败，成功率{rate}%"
-    )
-    group_status = "success" if failed == 0 and success == total else "failed"
-    details = (
-        f"{group_name}：成功 {success}/{total}，失败 {total - success}/{total}"
-    )
-    push_unified = False
-    push_independent = False
     async with SessionLocal() as db:
-        group = await _load_group(db, group_id)
-        if group is not None:
-            now = utcnow()
-            group.last_run_at = now
-            if scheduled:
-                group.last_scheduled_run_at = now
-            group.last_success_count = success
-            group.last_failed_count = failed
-            await db.commit()
-            group_name = group.name
-            push_unified = bool(group.push_unified)
-            push_independent = bool(group.push_independent)
-    if notify:
+        current = await db.get(ModuleGroup, group_id)
+        if progress is not None:
+            _check_run_group(current, progress)
+        if current is None:
+            return {"success": 0, "failed": 0}
+        current.last_run_at = started_at
+        if plan is not None:
+            current.last_scheduled_run_at = started_at
+        current.last_success_count = success
+        current.last_failed_count = failed
+        await db.commit()
+    if plan is not None and notify:
+        name = current.name
+        rate = round(success * 100 / total)
         await _send_group_push(
             group_id,
-            group_name=group_name,
-            status=group_status,
-            message=group_message,
-            details=details,
-            push_unified=push_unified,
-            push_independent=push_independent,
+            cycle_id=plan.period_start.isoformat(),
+            group_name=name,
+            status="failed" if failed else "success",
+            message=f"{name}执行失败，成功率{rate}%" if failed else f"{name}执行成功",
+            details=f"{name}：成功 {success}/{total}，失败 {failed}/{total}",
+            push_unified=bool(current.push_unified),
+            push_independent=bool(current.push_independent),
         )
-    if scheduled and schedule_id is not None:
-        async with SessionLocal() as db:
-            schedule = await db.get(ModuleGroupSchedule, schedule_id)
-            if schedule is not None and schedule.status == "pending":
-                schedule.status = "executed"
-                schedule.executed_at = utcnow()
-                await db.commit()
     return {"success": success, "failed": failed}
 
 
-async def execute_execution_group(
-    group_id: int, *, notify: bool = True, scheduled: bool = True
-) -> dict[str, int]:
-    """Serialize group runs and delegate to the locked implementation."""
-    lock = _group_lock(group_id)
+def _check_run_group(group: ModuleGroup | None, run: GroupRun) -> None:
+    if group is None or group.created_at != run.group_created_at or group.type != GROUP_TYPE_EXECUTION:
+        raise GroupExecutionBusyError("分组已变更，请刷新后再执行")
+
+
+async def _refresh_after_run(group_id: int) -> None:
+    from .scheduler import scheduler_service
+
+    try:
+        await scheduler_service.refresh_group(group_id)
+    except Exception:
+        logger.exception("执行分组结束后刷新调度失败：%s", group_id)
+
+
+async def _run_in_background(run: GroupRun) -> None:
+    try:
+        result = await _execute_group_locked(run.group_id, notify=False, plan=None, progress=run)
+        run.success, run.failed = result["success"], result["failed"]
+        run.result_confirmed = True
+    finally:
+        _executing_groups.discard(run.group_id)
+        await _refresh_after_run(run.group_id)
+
+
+async def start_group_run(group: ModuleGroup) -> GroupRun:
+    """Reserve the existing group lock before handing off only scalar identity and counts."""
+    from .execution import track_background_task
+
+    active = group_run(group)
+    if active is not None:
+        return active
+    lock = _group_lock(group.id)
     if lock.locked():
         raise GroupExecutionBusyError("执行分组正在运行，请等待本次执行结束")
-    await lock.acquire()
-    _executing_groups.add(group_id)
-    try:
-        return await _execute_group_locked(
-            group_id, notify=notify, scheduled=scheduled
-        )
-    finally:
-        _executing_groups.discard(group_id)
-        lock.release()
-        try:
-            from .scheduler import scheduler_service
+    run = GroupRun(group.id, group.created_at, uuid4().hex, len(group.members))
 
-            await scheduler_service.refresh_group(group_id)
-        except Exception:
-            logger.exception("执行分组结束后刷新调度失败：%s", group_id)
+    def finish(task: asyncio.Task[None]) -> None:
+        # Also runs when shutdown cancels a worker before its first instruction.
+        _executing_groups.discard(run.group_id)
+        _active_runs.pop(run.group_id, None)
+        # Cancelling the subsequent scheduler refresh cannot undo the commit.
+        if run.result_confirmed:
+            run.status = "completed"
+        else:
+            run.status = "cancelled" if task.cancelled() else "failed"
+        _finished_runs[run.run_id] = run
+        if len(_finished_runs) > _FINISHED_RUN_LIMIT:
+            _finished_runs.popitem(last=False)
+
+    await lock.acquire()
+    _executing_groups.add(run.group_id)
+    _active_runs[run.group_id] = run
+    worker = _run_in_background(run)
+    try:
+        task = asyncio.create_task(worker, name=f"group-run:{run.group_id}")
+    except BaseException:
+        worker.close()
+        _active_runs.pop(run.group_id, None)
+        _executing_groups.discard(run.group_id)
+        lock.release()
+        raise
+    task.add_done_callback(finish)
+    track_background_task(task, lock)
+    return run
+
+
+async def execute_execution_group(
+    group_id: int, *, notify: bool = True, scheduled: bool = True,
+    plan: ScheduleIdentity | None = None,
+) -> dict[str, int]:
+    """Only the exact due callback can consume a plan. Manual runs are independent."""
+    if scheduled and (plan is None or plan.owner_id != group_id or not plan.is_group):
+        return {"success": 0, "failed": 0}
+    if not scheduled:
+        plan = None
+    lock = _group_lock(group_id)
+    if lock.locked():
+        if not scheduled:
+            raise GroupExecutionBusyError("执行分组正在运行，请等待本次执行结束")
+        if is_group_executing(group_id):
+            return {"success": 0, "failed": 0}
+        # An editor can register an already-due one-shot job before it releases
+        # the guard. Wait for the edit, then revalidate its version and deadline.
+    refresh = False
+    try:
+        async with lock:
+            if plan is not None and not await claim_group_for_execution(plan):
+                return {"success": 0, "failed": 0}
+            refresh = True
+            _executing_groups.add(group_id)
+            status = SCHEDULE_MISSED
+            try:
+                result = await _execute_group_locked(group_id, notify=notify, plan=plan)
+                if result["success"] or result["failed"]:
+                    status = SCHEDULE_EXECUTED
+                return result
+            finally:
+                try:
+                    if plan is not None:
+                        await mark_schedule_finished(plan, status=status)
+                finally:
+                    _executing_groups.discard(group_id)
+    finally:
+        if refresh:
+            await _refresh_after_run(group_id)

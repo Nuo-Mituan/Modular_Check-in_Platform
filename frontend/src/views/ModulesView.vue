@@ -201,7 +201,7 @@
             <el-switch
               :model-value="module.enabled"
               :loading="Boolean(toggling[module.id])"
-              :disabled="Boolean(module.load_error)"
+              :disabled="!module.enabled && Boolean(module.load_error)"
               :before-change="() => toggleModule(module)"
               :aria-label="`启用或禁用 ${module.name}`"
             />
@@ -315,6 +315,7 @@
     <RunLogDrawer
       v-model="logDrawerOpen"
       :log-id="selectedLogId"
+      follow-run
       :title="activeLogTitle"
       @finished="handleRunFinished"
     />
@@ -389,7 +390,9 @@
           拖拽 ZIP 压缩包到此处，或 <em>点击选择文件</em>
         </div>
         <template #tip>
-          <div class="el-upload__tip">仅支持 .zip 格式，最大 10 MB；压缩包内只能包含一个模块。</div>
+          <div class="el-upload__tip">
+            仅支持 .zip 格式，{{ uploadMaxMb ? `最大 ${uploadMaxMb} MB` : '大小由服务端校验' }}。压缩包内只能包含一个模块。
+          </div>
         </template>
       </el-upload>
 
@@ -466,10 +469,16 @@ import RandomScheduleField from '@/components/RandomScheduleField.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import RunLogDrawer from '@/components/RunLogDrawer.vue'
 import { groupsApi, modulesApi } from '@/api'
+import { useAppStore } from '@/stores/app'
 import { cycleDayLabel, describeSchedule, scheduleStatusMeta } from '@/utils/schedule'
 import { formatDateTime, timeFromNow } from '@/utils/format'
 
 const router = useRouter()
+const appStore = useAppStore()
+const uploadMaxMb = computed(() => {
+  const limit = appStore.meta?.upload_max_mb
+  return Number.isSafeInteger(limit) && limit > 0 ? limit : null
+})
 
 const modules = ref([])
 const groups = ref([])
@@ -572,7 +581,7 @@ async function scan() {
 }
 
 async function toggleModule(module) {
-  if (toggling[module.id]) return false
+  if (toggling[module.id] || (!module.enabled && module.load_error)) return false
   toggling[module.id] = true
   try {
     const updated = await modulesApi.toggle(module.id, !module.enabled)
@@ -703,6 +712,7 @@ function goGroup(group) {
 }
 
 function openUpload() {
+  appStore.fetchMeta()
   uploadDialogOpen.value = true
 }
 
@@ -714,6 +724,15 @@ function resetUploadForm() {
   uploadRef.value?.clearFiles()
 }
 
+function checkUploadSize(raw) {
+  const limit = uploadMaxMb.value
+  if (limit === null || raw.size <= limit * 1024 * 1024) return true
+  ElMessage.error(`压缩包不能超过 ${limit} MB`)
+  uploadRef.value?.clearFiles()
+  uploadFile.value = null
+  return false
+}
+
 function handleUploadChange(file) {
   const raw = file.raw
   if (!raw) return
@@ -723,13 +742,7 @@ function handleUploadChange(file) {
     uploadFile.value = null
     return
   }
-  if (raw.size > 10 * 1024 * 1024) {
-    ElMessage.error('压缩包不能超过 10 MB')
-    uploadRef.value?.clearFiles()
-    uploadFile.value = null
-    return
-  }
-  uploadFile.value = raw
+  if (checkUploadSize(raw)) uploadFile.value = raw
 }
 
 function handleUploadRemove() {
@@ -745,6 +758,7 @@ async function submitUpload() {
     ElMessage.warning('请先选择一个 ZIP 模块包')
     return
   }
+  if (!checkUploadSize(uploadFile.value)) return
   const name = uploadName.value.trim()
   if (name && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(name)) {
     ElMessage.error('模块标识只能包含字母、数字、下划线和短横线，且以字母或数字开头')

@@ -18,6 +18,7 @@ daily maintenance job prunes old logs.  There are no per-module CronTriggers.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import date, datetime, time, timedelta, timezone
 
@@ -30,22 +31,24 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from ..config import settings
 from ..database import SessionLocal
-from ..models import GROUP_TYPE_EXECUTION, Module, ModuleGroup, ModuleGroupSchedule, ModuleRetry
+from ..models import GROUP_TYPE_EXECUTION, Module, ModuleGroup, ModuleRetry
 from ..scheduling import (
+    GROUP_PLAN_TIME,
     ScheduleError,
     midpoint_scheduled_at,
+    needs_advance_plan,
     next_plan_at,
     next_occurrence,
     period_start_for,
     repeat_sub_label,
-    random_scheduled_at,
+    occurrence_expired,
     validate_schedule,
 )
 from .execution import run_scheduled
 from .maintenance import purge_old_logs
 from .push import notify_module
 from .push_delivery import recover_pending_supplements
-from .push_pool import configure_daily_batch, ensure_batch, flush_due_batches
+from .push_pool import configure_daily_batch, flush_due_batches
 from .schedules import (
     SCHEDULE_CANCELLED,
     SCHEDULE_EXECUTED,
@@ -53,8 +56,11 @@ from .schedules import (
     SCHEDULE_MISFIRE_GRACE_SECONDS,
     SCHEDULE_MISSED,
     SCHEDULE_PENDING,
+    ScheduleIdentity,
     apply_fallback,
     ensure_current_schedule,
+    ensure_group_schedule,
+    group_plan_lock,
     mark_schedule_finished,
     claim_schedule_for_execution,
 )
@@ -67,7 +73,6 @@ MAINTENANCE_JOB_ID = "system:log-retention"
 RETRY_JOB_ID = "system:schedule-retry"
 UNIFIED_SWEEP_JOB_ID = "system:unified-batch-sweep"
 UNIFIED_SWEEP_MAX_IDLE = timedelta(minutes=5)
-GROUP_PLAN_TIME = time(0, 5)
 
 
 class SchedulerService:
@@ -79,6 +84,13 @@ class SchedulerService:
 
     def __init__(self) -> None:
         self._scheduler: AsyncIOScheduler | None = None
+        self._unified_plan_lock = asyncio.Lock()
+        self._unified_sweep_lock = asyncio.Lock()
+        self._unified_plan_pending = False
+        # Only in-flight refreshes have a token. Unscheduling invalidates a
+        # pending result before it can re-register any of the three jobs.
+        self._module_refreshes: dict[int, object] = {}
+        self._retry_reads: dict[object, set[int]] = {}
         # Per-process only; intentionally not persisted to the business DB.
         self._schedule_log_keys: dict[int, tuple[object, datetime]] = {}
 
@@ -90,7 +102,7 @@ class SchedulerService:
     def running(self) -> bool:
         return bool(self._scheduler and self._scheduler.running)
 
-    def start(self) -> None:
+    def start(self, *, paused: bool = False) -> None:
         if self._scheduler is not None:
             return
         scheduler = AsyncIOScheduler(
@@ -101,7 +113,7 @@ class SchedulerService:
                 "misfire_grace_time": 300,
             },
         )
-        scheduler.start()
+        scheduler.start(paused=paused)
         self._scheduler = scheduler
         self._scheduler.add_job(
             self._cleanup_logs,
@@ -158,6 +170,7 @@ class SchedulerService:
         logger.info("调度器已启动，时区=%s（随机时间调度）", settings.timezone)
 
     def shutdown(self) -> None:
+        self._module_refreshes.clear()
         if self._scheduler is not None and self._scheduler.running:
             self._scheduler.shutdown(wait=False)
             logger.info("调度器已停止")
@@ -181,6 +194,9 @@ class SchedulerService:
         )
 
     def unschedule_module(self, module_id: int, *, include_retry: bool = True) -> None:
+        self._module_refreshes.pop(module_id, None)
+        if include_retry:
+            self._invalidate_retry_reads(module_id)
         if self._scheduler is None:
             return
         ids = self._module_job_ids(module_id)
@@ -211,22 +227,46 @@ class SchedulerService:
         )
 
     def unschedule_retry(self, module_id: int) -> None:
+        self._invalidate_retry_reads(module_id)
         if self._scheduler is None:
             return
         job_id = self._retry_id(module_id)
         if self._scheduler.get_job(job_id) is not None:
             self._scheduler.remove_job(job_id)
 
+    def _invalidate_retry_reads(self, module_id: int) -> None:
+        for invalidated in self._retry_reads.values():
+            invalidated.add(module_id)
+
+    async def _runnable_retries(self, module_id: int | None = None) -> list[tuple[int, datetime]]:
+        """Keep a delayed database read from reinstating a withdrawn retry."""
+        query = (
+            select(ModuleRetry.module_id, ModuleRetry.retry_at)
+            .join(Module, Module.id == ModuleRetry.module_id)
+            .where(
+                ModuleRetry.retry_at.is_not(None),
+                Module.enabled.is_(True),
+                Module.load_error.is_(None),
+            )
+        )
+        if module_id is not None:
+            query = query.where(ModuleRetry.module_id == module_id)
+        token = object()
+        invalidated: set[int] = set()
+        self._retry_reads[token] = invalidated
+        try:
+            async with SessionLocal() as db:
+                rows = (await db.execute(query)).all()
+            return [(mid, due) for mid, due in rows if mid not in invalidated and due is not None]
+        finally:
+            del self._retry_reads[token]
+
     async def recover_retries(self) -> None:
         """Restore one-shot jobs from the DB after startup or scheduler errors."""
         if not self.running:
             return
-        async with SessionLocal() as db:
-            queued = (await db.execute(
-                select(ModuleRetry.module_id, ModuleRetry.retry_at).where(ModuleRetry.retry_at.is_not(None))
-            )).all()
-        for module_id, due in queued:
-            if due is not None and self._scheduler and self._scheduler.get_job(self._retry_id(module_id)) is None:
+        for module_id, due in await self._runnable_retries():
+            if self._scheduler and self._scheduler.get_job(self._retry_id(module_id)) is None:
                 self.schedule_retry(module_id, due)
 
     async def _run_timeout_retry(self, module_id: int) -> int | None:
@@ -236,12 +276,10 @@ class SchedulerService:
         except Exception:
             logger.exception("模块 %s 超时重试失败", module_id)
         if self.running:
-            async with SessionLocal() as db:
-                row = await db.get(ModuleRetry, module_id)
-            if row is not None and row.retry_at is not None:
+            for _, due in await self._runnable_retries(module_id):
                 # If a test or group holds the execution lock, check again shortly.
                 earliest = datetime.now(timezone.utc) + timedelta(minutes=1) if log_id is None else None
-                self.schedule_retry(module_id, row.retry_at, not_before=earliest)
+                self.schedule_retry(module_id, due, not_before=earliest)
         return log_id
 
     def _add_job(self, func, trigger, job_id: str, name: str) -> None:
@@ -266,7 +304,7 @@ class SchedulerService:
     async def _next_unified_sweep_at(self) -> datetime:
         """Return the next meaningful push activity, bounded by a safety idle."""
         from ..models import PushBatch
-        from .push_state import BATCH_FAILED, BATCH_PENDING
+        from .push_state import BATCH_FAILED, BATCH_PENDING, fallback_finished
 
         now = datetime.now(timezone.utc)
         local_now = now.astimezone(settings.timezone_info)
@@ -283,6 +321,8 @@ class SchedulerService:
                 ).scalars()
             )
         for batch in batches:
+            if fallback_finished(batch):
+                continue
             values = (
                 (batch.trigger_at, batch.timeout_at)
                 if batch.status == BATCH_PENDING
@@ -306,15 +346,24 @@ class SchedulerService:
         due = min(candidates)
         return min(due, now + UNIFIED_SWEEP_MAX_IDLE)
 
-    async def refresh_unified_sweep(self) -> None:
-        """Replace the one-shot sweep with the next activity deadline."""
+    async def refresh_unified_sweep(self, *, strict: bool = False) -> None:
+        """Keep a safety wakeup on failure, reporting failed planning to foreground callers."""
+        async with self._unified_sweep_lock:
+            if self._scheduler is None or not self._scheduler.running:
+                return
+            try:
+                run_at = await self._next_unified_sweep_at()
+            except Exception:
+                self._install_sweep(datetime.now(timezone.utc) + UNIFIED_SWEEP_MAX_IDLE)
+                if strict:
+                    raise
+                logger.exception("计算下一次统一推送检查时间失败，使用安全间隔")
+                return
+            self._install_sweep(run_at)
+
+    def _install_sweep(self, run_at: datetime) -> None:
         if self._scheduler is None or not self._scheduler.running:
             return
-        try:
-            run_at = await self._next_unified_sweep_at()
-        except Exception:
-            logger.exception("计算下一次统一推送检查时间失败，使用安全间隔")
-            run_at = datetime.now(timezone.utc) + UNIFIED_SWEEP_MAX_IDLE
         self._scheduler.add_job(
             self._sweep_unified_batches,
             trigger=DateTrigger(run_date=run_at),
@@ -365,17 +414,16 @@ class SchedulerService:
             schedule is None
             or schedule.status not in {SCHEDULE_PENDING, SCHEDULE_FALLBACK}
             or not schedule.scheduled_at
-            or schedule.scheduled_at
-            <= now - timedelta(seconds=SCHEDULE_MISFIRE_GRACE_SECONDS)
+            or occurrence_expired(schedule.period_start, schedule.scheduled_at, now, settings.timezone_info)
         ):
             return
         try:
-            run_at = schedule.scheduled_at
-            if run_at <= now:
-                run_at = now + timedelta(seconds=1)
+            plan = ScheduleIdentity.of(schedule)
+            if plan.owner_id != module.id:
+                return
             self._add_job(
-                self._make_execution_job(module.id, schedule.id),
-                DateTrigger(run_date=run_at),
+                self._make_execution_job(plan),
+                DateTrigger(run_date=plan.scheduled_at),
                 self._exec_id(module.id),
                 f"{module.name} 随机执行",
             )
@@ -410,10 +458,7 @@ class SchedulerService:
             end_time,
             settings.timezone_info,
         )
-        needs_watchdog = (
-            schedule is None
-            or schedule.status in {SCHEDULE_CANCELLED, SCHEDULE_MISSED}
-        )
+        needs_watchdog = schedule is None or schedule.status == SCHEDULE_CANCELLED
         if not needs_watchdog or midpoint <= now:
             return
         try:
@@ -429,6 +474,15 @@ class SchedulerService:
     async def refresh_module(self, module_id: int) -> bool:
         """Recompute module plan/execution/fallback jobs."""
         self.unschedule_module(module_id, include_retry=False)
+        token = object()
+        self._module_refreshes[module_id] = token
+        try:
+            return await self._refresh_module(module_id, token)
+        finally:
+            if self._module_refreshes.get(module_id) is token:
+                del self._module_refreshes[module_id]
+
+    async def _refresh_module(self, module_id: int, token: object) -> bool:
         from .module_groups import execution_group_for_module
 
         async with SessionLocal() as db:
@@ -439,20 +493,20 @@ class SchedulerService:
             return False
         module, start_time, end_time, cycle, sub_value = loaded
 
-        if self._scheduler is None:
-            try:
-                await ensure_current_schedule(module_id)
-            except Exception:
-                logger.exception("模块 %s 生成本期随机时间失败", module.key)
-                return False
-            return True
-
+        if self._module_refreshes.get(module_id) is not token:
+            return False
         try:
             schedule = await ensure_current_schedule(module_id)
         except Exception:
             logger.exception("模块 %s 生成本期随机时间失败", module.key)
+            if self._scheduler is None:
+                return False
             schedule = None
 
+        if self._module_refreshes.get(module_id) is not token:
+            return False
+        if self._scheduler is None:
+            return True
         now = datetime.now(timezone.utc)
         today = now.astimezone(settings.timezone_info).date()
         self._schedule_plan_job(module, cycle, sub_value)
@@ -468,14 +522,15 @@ class SchedulerService:
         async def job() -> None:
             try:
                 await self.refresh_module(module_id)
+                await self._plan_unified_batch()
             except Exception:
                 logger.exception("模块 %s 周期随机时间生成任务失败", module_id)
 
         return job
 
-    def _make_execution_job(self, module_id: int, schedule_id: int):
+    def _make_execution_job(self, plan: ScheduleIdentity):
         async def job() -> None:
-            await self._execute_schedule(module_id, schedule_id)
+            await self._execute_schedule(plan)
 
         return job
 
@@ -522,29 +577,26 @@ class SchedulerService:
 
         # Register the fallback execution and repair any missing plan job.
         await self.refresh_module(module_id)
+        await self._plan_unified_batch()
 
-    async def _execute_schedule(self, module_id: int, schedule_id: int) -> None:
-        if not await claim_schedule_for_execution(schedule_id):
+    async def _execute_schedule(self, plan: ScheduleIdentity) -> None:
+        if not await claim_schedule_for_execution(plan):
             return
+        module_id = plan.owner_id
+        status, note = SCHEDULE_MISSED, "调度执行被中断"
         try:
-            log_id = await run_scheduled(module_id)
+            log_id = await run_scheduled(module_id, plan=plan)
             if log_id is None:
-                await mark_schedule_finished(
-                    schedule_id,
-                    status=SCHEDULE_MISSED,
-                    note="模块被禁用、加载异常或正在执行，跳过了本次计划",
-                )
-                return
-            await mark_schedule_finished(
-                schedule_id, status=SCHEDULE_EXECUTED, note="定时执行已完成"
-            )
+                note = "模块已变更、不可用或正在执行，跳过了本次计划"
+            else:
+                status, note = SCHEDULE_EXECUTED, "定时执行已完成"
         except Exception as exc:
             logger.exception("模块 %s 定时执行失败", module_id)
-            await mark_schedule_finished(
-                schedule_id,
-                status=SCHEDULE_MISSED,
-                note=f"调度执行异常：{type(exc).__name__}: {exc}"[:1000],
-            )
+            note = f"调度执行异常：{type(exc).__name__}"
+        finally:
+            completed = await mark_schedule_finished(plan, status=status, note=note)
+            if completed and plan.scheduled_at.astimezone(settings.timezone_info).time() == time.min:
+                await self._make_plan_job(module_id)()
 
     async def _hourly_retry(self) -> None:
         """At each hour, repair missing module and execution-group schedules."""
@@ -571,14 +623,13 @@ class SchedulerService:
                 logger.exception("整点调度补偿失败（模块 %s）", module.key)
         await self._retry_groups()
         await self.recover_retries()
+        await self._plan_unified_batch()
 
     async def _retry_groups(self) -> None:
-        """Repair missing group plans only after the 00:05 plan boundary."""
+        """Repair early fixed plans before the normal 00:05 boundary as well."""
         if self._scheduler is None:
             return
         local_now = datetime.now(timezone.utc).astimezone(settings.timezone_info)
-        if (local_now.hour, local_now.minute) < (0, 5):
-            return
         async with SessionLocal() as db:
             groups = list(
                 (
@@ -590,7 +641,11 @@ class SchedulerService:
                 ).scalars()
             )
         for group in groups:
-            await self._plan_group(group.id)
+            if local_now.time() < GROUP_PLAN_TIME and not needs_advance_plan(
+                group.start_time, group.end_time, GROUP_PLAN_TIME,
+            ):
+                continue
+            await self._plan_group(group.id, refresh_report=False)
 
     async def reconcile(self, modules: list[Module]) -> int:
         if self._scheduler is None:
@@ -614,6 +669,8 @@ class SchedulerService:
                     count += 1
             else:
                 self.unschedule_module(module.id)
+        # A repaired module can still have a valid persisted timeout retry.
+        await self.recover_retries()
         return count
 
     def _group_id(self, group_id: int) -> str:
@@ -632,70 +689,6 @@ class SchedulerService:
                 self._scheduler.remove_job(job_id)
             except Exception:
                 logger.debug("移除分组调度任务失败：%s", job_id, exc_info=True)
-
-    async def _next_group_run_at(self, group: ModuleGroup) -> datetime | None:
-        """Return the current occurrence schedule; future days wait for plan."""
-        now = datetime.now(timezone.utc)
-        async with SessionLocal() as db:
-            rows = list(
-                (
-                    await db.execute(
-                        select(ModuleGroupSchedule).where(
-                            ModuleGroupSchedule.group_id == group.id
-                        )
-                    )
-                ).scalars()
-            )
-            pending = next(
-                (
-                    row
-                    for row in sorted(rows, key=lambda item: item.scheduled_at)
-                    if row.status == "pending"
-                ),
-                None,
-            )
-            if pending is not None:
-                if pending.scheduled_at >= now - timedelta(
-                    seconds=SCHEDULE_MISFIRE_GRACE_SECONDS
-                ):
-                    run_at = max(pending.scheduled_at, now + timedelta(seconds=1))
-                    if run_at != pending.scheduled_at:
-                        pending.scheduled_at = run_at
-                        await db.commit()
-                    return run_at
-                pending.status = "missed"
-                await db.commit()
-            local_today = now.astimezone(settings.timezone_info).date()
-            cycle = group.repeat_cycle or "daily"
-            sub_value = group.repeat_sub_value or ""
-            try:
-                period = period_start_for(cycle, local_today, sub_value)
-                if period != local_today:
-                    return None
-                if any(row.period_start == local_today for row in rows):
-                    return None
-                at = random_scheduled_at(
-                    period,
-                    group.start_time or "08:00",
-                    group.end_time or "09:00",
-                    settings.timezone_info,
-                    now=now,
-                )
-            except ScheduleError as exc:
-                logger.warning("执行分组 %s 时间无效：%s", group.name, exc)
-                return None
-            if at is None:
-                return None
-            db.add(
-                ModuleGroupSchedule(
-                    group_id=group.id,
-                    period_start=period,
-                    scheduled_at=at,
-                    status="pending",
-                )
-            )
-            await db.commit()
-            return at
 
     def _next_group_plan_at(self, group: ModuleGroup) -> datetime | None:
         local_now = datetime.now(timezone.utc).astimezone(settings.timezone_info)
@@ -736,35 +729,38 @@ class SchedulerService:
             return False
 
     async def refresh_group(self, group_id: int) -> bool:
-        """Refresh current execution and the next-day 00:05 plan job."""
+        """Register a snapshot, keeping the original time for late and early plans."""
         from .module_groups import is_group_executing
 
-        if is_group_executing(group_id):
-            logger.info("执行分组 %s 正在运行，跳过本轮调度刷新", group_id)
-            return False
-        self.unschedule_group(group_id)
-        async with SessionLocal() as db:
-            group = await db.get(ModuleGroup, group_id)
-        if group is None or group.type != GROUP_TYPE_EXECUTION:
-            return False
-        run_at = await self._next_group_run_at(group)
-        plan_scheduled = self._schedule_group_plan_job(group)
-        if self._scheduler is None:
-            return False
-        if run_at is None:
-            return plan_scheduled
-        self._scheduler.add_job(
-            self._run_group,
-            trigger=DateTrigger(run_date=run_at),
-            args=[group_id],
-            id=self._group_id(group_id),
-            name=f"执行分组 {group.name}",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-            misfire_grace_time=300,
-        )
-        return True
+        async with group_plan_lock(group_id):
+            if is_group_executing(group_id):
+                return False
+            self.unschedule_group(group_id)
+            async with SessionLocal() as db:
+                group = await db.get(ModuleGroup, group_id)
+                if group is None or group.type != GROUP_TYPE_EXECUTION:
+                    return False
+                try:
+                    row = await ensure_group_schedule(db, group)
+                except ScheduleError as exc:
+                    logger.warning("执行分组 %s 时间无效：%s", group.name, exc)
+                    return False
+            plan_scheduled = self._schedule_group_plan_job(group)
+            if row is None or self._scheduler is None:
+                return plan_scheduled
+            plan = ScheduleIdentity.of(row)
+            self._scheduler.add_job(
+                self._run_group,
+                trigger=DateTrigger(run_date=plan.scheduled_at),
+                args=[group_id, plan],
+                id=self._group_id(group_id),
+                name=f"执行分组 {group.name}",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=SCHEDULE_MISFIRE_GRACE_SECONDS,
+            )
+            return True
 
     async def reconcile_groups(self) -> int:
         if self._scheduler is None:
@@ -780,21 +776,21 @@ class SchedulerService:
                 self.unschedule_group(group.id)
         return count
 
-    async def _run_group(self, group_id: int) -> None:
+    async def _run_group(self, group_id: int, plan: ScheduleIdentity) -> None:
         try:
             from .module_groups import GroupExecutionBusyError, execute_execution_group
 
-            await execute_execution_group(group_id, scheduled=True)
+            await execute_execution_group(group_id, scheduled=True, plan=plan)
         except GroupExecutionBusyError:
             logger.info("执行分组 %s 正在运行，本轮定时触发跳过", group_id)
         except Exception:
             logger.exception("执行分组运行失败：%s", group_id)
-        finally:
-            await self.refresh_group(group_id)
 
-    async def _plan_group(self, group_id: int) -> None:
+    async def _plan_group(self, group_id: int, *, refresh_report: bool = True) -> None:
         try:
             await self.refresh_group(group_id)
+            if refresh_report:
+                await self._plan_unified_batch()
         except Exception:
             logger.exception("执行分组 %s 下期计划失败", group_id)
             self._schedule_group_plan_retry(group_id)
@@ -828,58 +824,55 @@ class SchedulerService:
             self._scheduler.remove_job(job_id)
 
     async def plan_unified_batch(self) -> None:
-        try:
-            batch = await configure_daily_batch()
-            if (
-                batch is None
-                or batch.trigger_at is None
-                or batch.status != "pending"
-                or self._scheduler is None
-            ):
-                return
-            run_date = batch.trigger_at.astimezone(settings.timezone_info)
-            if run_date <= datetime.now(settings.timezone_info):
-                return
-            self._scheduler.add_job(
-                self._run_unified_main,
-                trigger=DateTrigger(run_date=run_date),
-                args=[batch.cycle_id],
-                id=f"system:unified-main:{batch.cycle_id}",
-                name=f"统一推送主触发 {batch.cycle_id}",
-                replace_existing=True,
-                max_instances=1,
-                coalesce=True,
-                misfire_grace_time=300,
-            )
-            logger.info("已注册统一推送主触发 %s → %s", batch.cycle_id, run_date)
-        except Exception:
-            logger.exception("计算统一推送时间失败")
-        finally:
-            await self.refresh_unified_sweep()
+        """Foreground callers must be able to distinguish failure from an empty plan."""
+        async with self._unified_plan_lock:
+            self._unified_plan_pending = True
+            try:
+                batch = await configure_daily_batch()
+                if (batch is not None and batch.status == "pending" and batch.trigger_at is not None
+                        and batch.delivery_started_at is None and self._scheduler is not None
+                        and batch.trigger_at > datetime.now(timezone.utc)):
+                    run_date = batch.trigger_at.astimezone(settings.timezone_info)
+                    self._scheduler.add_job(
+                        self._run_unified_main,
+                        trigger=DateTrigger(run_date=run_date), args=[batch.cycle_id],
+                        id=f"system:unified-main:{batch.cycle_id}",
+                        name=f"统一推送主触发 {batch.cycle_id}", replace_existing=True,
+                        max_instances=1, coalesce=True, misfire_grace_time=300,
+                    )
+                    logger.info("已注册统一推送主触发 %s → %s", batch.cycle_id, run_date)
+                await self.refresh_unified_sweep(strict=True)
+            except Exception:
+                # A failed registration must not remove the only path to recovery.
+                if self.running and self._scheduler is not None and not self._scheduler.get_job(UNIFIED_SWEEP_JOB_ID):
+                    self._install_sweep(datetime.now(timezone.utc) + UNIFIED_SWEEP_MAX_IDLE)
+                raise
+            self._unified_plan_pending = False
 
     async def _run_unified_main(self, cycle_id: str) -> None:
         try:
             from .push_pool import FLUSH_MAIN, flush_batch
 
-            await flush_batch(cycle_id, mode=FLUSH_MAIN, wait_for_retries=True)
+            if not self._unified_plan_pending:
+                await flush_batch(cycle_id, mode=FLUSH_MAIN, wait_for_retries=True, scheduled=True)
         except Exception:
             logger.exception("统一推送主触发失败：%s", cycle_id)
         finally:
             await self.refresh_unified_sweep()
 
     async def _plan_unified_batch(self) -> None:
-        await self.plan_unified_batch()
+        try:
+            await self.plan_unified_batch()
+        except Exception:
+            logger.exception("计算统一推送时间失败，下一次检查将重试")
 
     async def _ensure_unified_batch(self) -> None:
-        try:
-            await ensure_batch()
-        except Exception:
-            logger.exception("初始化统一推送批次失败")
-        finally:
-            await self.refresh_unified_sweep()
+        await self._plan_unified_batch()
 
     async def _sweep_unified_batches(self) -> None:
         try:
+            if self._unified_plan_pending:
+                await self.plan_unified_batch()
             await flush_due_batches()
         except Exception:
             logger.exception("统一推送批次超时检查失败")

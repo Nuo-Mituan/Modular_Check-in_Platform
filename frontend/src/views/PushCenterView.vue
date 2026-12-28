@@ -22,24 +22,21 @@
           <div class="panel-head">
             <div>
               <div class="panel-title">发送历史</div>
-              <div class="panel-desc">独立推送、统一汇总与 flush 后补发记录，按时间倒序。</div>
+              <div class="panel-desc">模块与分组的独立推送、统一汇总及补发记录，按时间倒序。</div>
             </div>
             <div class="record-filters">
-              <el-select v-model="recordKind" clearable placeholder="全部类型" size="small" @change="loadRecords">
-                <el-option label="独立推送" value="independent" />
-                <el-option label="统一汇总" value="unified" />
-                <el-option label="flush 后补发" value="supplement" />
+              <el-select v-model="recordKind" clearable placeholder="全部类型" size="small" @change="filterRecords">
+                <el-option v-for="(label, value) in recordKinds" :key="value" :label="label" :value="value" />
               </el-select>
-              <el-select v-model="recordStatus" clearable placeholder="全部状态" size="small" @change="loadRecords">
-                <el-option label="成功" value="success" />
-                <el-option label="失败" value="failed" />
+              <el-select v-model="recordStatus" clearable placeholder="全部状态" size="small" @change="filterRecords">
+                <el-option v-for="(label, value) in recordStatuses" :key="value" :label="label" :value="value" />
               </el-select>
             </div>
           </div>
           <div class="panel-body">
             <el-table :data="records" class="push-table">
               <el-table-column label="类型" width="112">
-                <template #default="{ row }">{{ kindLabel(row.kind) }}</template>
+                <template #default="{ row }">{{ recordLabel(recordKinds, row.kind) }}</template>
               </el-table-column>
               <el-table-column label="模块" min-width="140">
                 <template #default="{ row }">{{ row.module_name || '—' }}</template>
@@ -49,7 +46,9 @@
               </el-table-column>
               <el-table-column label="状态" width="88">
                 <template #default="{ row }">
-                  <span class="push-status" :class="row.status">{{ row.status === 'success' ? '成功' : '失败' }}</span>
+                  <span class="push-status" :class="Object.hasOwn(recordStatuses, row.status) ? row.status : ''">
+                    {{ recordLabel(recordStatuses, row.status) }}
+                  </span>
                 </template>
               </el-table-column>
               <el-table-column label="周期" width="108">
@@ -215,21 +214,34 @@ const timeoutEnabled = ref(false)
 const timeoutTime = ref('23:30')
 const savingTimeout = ref(false)
 
-function kindLabel(kind) {
-  return { independent: '独立推送', unified: '统一汇总', supplement: '补发单条' }[kind] || kind
+const recordKinds = {
+  independent: '独立推送', group_independent: '分组独立推送', unified: '统一汇总', supplement: '补发单条',
+}
+const recordStatuses = { pending: '等待中', success: '成功', failed: '失败' }
+
+function recordLabel(labels, value) {
+  return Object.hasOwn(labels, value) ? labels[value] : value || '未知'
 }
 
 function batchLabel(status) {
   return { pending: '等待中', sent: '已发送', failed: '发送失败', timeout: '推送超时', noop: '无需推送', expired: '已过期' }[status] || status
 }
 
+function filterRecords() {
+  recordPage.value = 1
+  return loadRecords()
+}
+
+let recordsRequest = 0
 async function loadRecords() {
+  const request = ++recordsRequest
   const data = await pushApi.listRecords({
     page: recordPage.value,
     page_size: recordPageSize,
     kind: recordKind.value || undefined,
     status: recordStatus.value || undefined,
   })
+  if (request !== recordsRequest) return
   records.value = data.items
   recordsTotal.value = data.total
 }

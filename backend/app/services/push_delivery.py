@@ -19,9 +19,10 @@ import secrets
 import time as clock
 import logging
 from dataclasses import dataclass
-from typing import cast
+from enum import Enum
+from typing import Literal, cast
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
 from ..database import SessionLocal
@@ -47,7 +48,25 @@ from .push import (
 )
 from .redaction import redact_text
 from .module_retries import batch_waiting_for_retries
+from .push_state import (
+    BatchStatus,
+    set_batch_status,
+    POOL_PENDING,
+    POOL_SUCCESS,
+    POOL_FAILED,
+    POOL_SKIPPED,
+    POOL_TIMEOUT,
+    BATCH_PENDING,
+    BATCH_FAILED,
+    get_due_and_expire_batches,
+    has_running_group,
+    has_active_delivery,
+    can_deliver,
+    fallback_finished,
+    details_cleared,
+)
 from .ring_log import ring_log
+
 logger = logging.getLogger(__name__)
 
 
@@ -59,24 +78,11 @@ class SendOutcome:
     error: str | None = None
     reason: str | None = None
 
+
 FLUSH_MAIN = "main"
 FLUSH_TIMEOUT = "timeout"
-from .push_state import (  # noqa: E402
-    BatchStatus,
-    set_batch_status,
-    POOL_PENDING,
-    POOL_SUCCESS,
-    POOL_FAILED,
-    POOL_SKIPPED,
-    POOL_TIMEOUT,
-    BATCH_PENDING,
-    BATCH_NOOP,
-    BATCH_SENT,
-    BATCH_FAILED,
-    BATCH_TIMEOUT,
-    BATCH_EXPIRED,
-    get_due_and_expire_batches,
-)
+
+
 # ---------------------------------------------------------------------------
 # Post-flush supplement delivery
 # ---------------------------------------------------------------------------
@@ -212,21 +218,21 @@ async def recover_pending_supplements() -> int:
                 if result.get("sent"):
                     row.status = "success"
                     row.error = None
-                    await db.execute(
-                        delete(PushPool).where(
-                            PushPool.cycle_id == row.cycle_id,
-                            PushPool.module_id == row.module_id,
-                        )
-                    )
                 elif datetime.now(timezone.utc) - created_at > timedelta(hours=24):
                     row.status = "failed"
                     row.error = redact_text(str(result.get("error") or "重发超过 24 小时"))
+                if row.status != "pending" and row.cycle_id is not None:
                     await db.execute(
                         delete(PushPool).where(
                             PushPool.cycle_id == row.cycle_id,
                             PushPool.module_id == row.module_id,
+                            PushPool.group_id.is_(None),
                         )
                     )
+                    if await details_cleared(db, row.cycle_id):
+                        await db.execute(update(PushBatch).where(
+                            PushBatch.cycle_id == row.cycle_id,
+                        ).values(details_cleared=True))
                 await db.commit()
             retried += 1
         except Exception:
@@ -274,57 +280,39 @@ async def _load_push_config() -> dict[str, object]:
         return {"channel": "none", "config": {}}
 
 
-async def _complete_noop(db, batch, rows) -> bool:
-    """Return True when the batch is empty/all-skipped and already finalized."""
+async def _drain_committed_audits() -> None:
+    """Failure to acknowledge a durable event must not change the delivery result."""
+    try:
+        await drain_outbox()
+    except Exception:
+        logger.exception("推送审计确认失败，将在后续检查中恢复")
+
+
+async def _complete_noop(db: AsyncSession, batch: PushBatch, rows: list[PushPool]) -> bool:
+    """Finalize an empty or all-skipped batch without contacting the provider."""
     from .push_state import _mark_noop
 
-    if not rows:
-        noop_event = await _mark_noop(db, batch, [])
-        batch.summary = render_summary(batch.cycle_id, [], {
-            "success": 0, "failed": 0, "skipped": 0, "pending": 0, "timeout": 0,
-        })
-        enqueue_outbox(
-            db,
-            idempotency_key=make_idempotency_key("outbox-noop", noop_event["cycle_id"]),
-            kind="noop",
-            message=f"空批次无需推送 cycle={noop_event['cycle_id']}",
-        )
-    elif not any(row.status != POOL_SKIPPED for row in rows):
-        summary = render_summary(batch.cycle_id, rows, {
-            "success": 0, "failed": 0, "skipped": len(rows), "pending": 0, "timeout": 0,
-        })
-        noop_event = await _mark_noop(db, batch, rows)
-        batch.summary = summary
-        enqueue_outbox(
-            db,
-            idempotency_key=make_idempotency_key("outbox-noop", noop_event["cycle_id"]),
-            kind="noop",
-            message=(
-                f"全 skip 批次无需推送 cycle={noop_event['cycle_id']} "
-                f"skipped={noop_event['skipped']}"
-            ),
-        )
-    else:
+    if any(row.status != POOL_SKIPPED for row in rows):
         return False
+    summary = render_summary(batch.cycle_id, rows, _pool_counts(rows))
+    await _mark_noop(db, batch, rows)
+    batch.summary = summary
+    enqueue_outbox(
+        db,
+        idempotency_key=make_idempotency_key("outbox-noop", batch.cycle_id, batch.delivery_claim_token),
+        kind="noop", batch_id=batch.id,
+        message=(
+            f"全 skip 批次无需推送 cycle={batch.cycle_id} skipped={len(rows)}"
+            if rows else f"空批次无需推送 cycle={batch.cycle_id}"
+        ),
+    )
+    batch.delivery_started_at = None
+    batch.delivery_claim_token = None
     await db.commit()
-    await drain_outbox()
     return True
 
 
-def _delivery_lease_seconds() -> float:
-    attempts = max(1, int(settings.push_retry_attempts))
-    return float(settings.push_http_timeout_seconds * attempts + 120)
-
-
-def _is_stale_claim(value: datetime | None, now: datetime) -> bool:
-    if value is None:
-        return False
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return (now - value).total_seconds() > _delivery_lease_seconds()
-
-
-def _pool_counts(rows) -> dict[str, int]:
+def _pool_counts(rows: list[PushPool]) -> dict[str, int]:
     return {
         "success": sum(1 for row in rows if row.status == POOL_SUCCESS),
         "failed": sum(1 for row in rows if row.status == POOL_FAILED),
@@ -333,221 +321,237 @@ def _pool_counts(rows) -> dict[str, int]:
     }
 
 
+_Selection = Literal["direct", "scheduled", "early", "skipped"]
+
+
+class _FlushResult(Enum):
+    SENT = "sent"
+    FAILED = "failed"
+    NOOP = "noop"
+    CONTENDED = "contended"
+    SKIPPED = "skipped"
+
+
+@dataclass(frozen=True)
+class _Claim:
+    batch_id: int
+    token: str
+    counts: dict[str, int]
+    summary: str
+
+
+async def _claim_batch(db: AsyncSession, batch: PushBatch, now: datetime, timeout: bool) -> str | None:
+    """Compare the plan and owner that passed the guards before taking the write lock."""
+    token = secrets.token_hex(16)
+    claimed = await db.scalar(
+        update(PushBatch).where(
+            PushBatch.id == batch.id,
+            PushBatch.cycle_id == batch.cycle_id,
+            PushBatch.status == batch.status,
+            PushBatch.delivery_claim_token == batch.delivery_claim_token,
+            PushBatch.delivery_started_at == batch.delivery_started_at,
+            PushBatch.trigger_at == batch.trigger_at,
+            PushBatch.timeout_at == batch.timeout_at,
+            PushBatch.timeout_attempted_at == batch.timeout_attempted_at,
+        ).values(
+            delivery_claim_token=token, delivery_started_at=now,
+            timeout_attempted_at=now if timeout else None,
+        ).returning(PushBatch.id)
+    )
+    return token if claimed is not None else None
+
+
 async def _prepare_flush(
     cycle_id: str, mode: str, config: dict[str, object], *, wait_for_retries: bool = False,
-) -> tuple[int, dict[str, int], str, str] | None:
-    """Locked phase: validate, mark pending rows, persist summary and claim."""
-    async with _lock(cycle_id):
-        async with SessionLocal() as db:
-            batch = await db.scalar(
-                select(PushBatch).where(PushBatch.cycle_id == cycle_id)
-            )
-            if batch is None:
+    selection: _Selection = "direct",
+) -> _Claim | _FlushResult | None:
+    """Claim, snapshot pending rows and persist the summary in one transaction."""
+    timeout = mode == FLUSH_TIMEOUT
+    async with _lock(cycle_id), SessionLocal() as db:
+        batch = await db.scalar(select(PushBatch).where(PushBatch.cycle_id == cycle_id))
+        if batch is None:
+            return None
+        now = utcnow()
+        if has_active_delivery(batch, now):
+            return _FlushResult.CONTENDED
+        if selection == "skipped":
+            if batch.status != BATCH_PENDING or batch.timeout_attempted_at is not None:
                 return None
-            now = datetime.now(timezone.utc)
-            if mode == FLUSH_MAIN:
-                if batch.status != BATCH_PENDING:
-                    return None
-                if batch.trigger_at is not None and now < batch.trigger_at.astimezone(timezone.utc):
-                    return None
-                if wait_for_retries and await batch_waiting_for_retries(db, cycle_id, now):
-                    return None
-                if batch.delivery_started_at is not None:
-                    if not _is_stale_claim(batch.delivery_started_at, now):
-                        return None
-                    logger.warning("接管过期发送占用 cycle=%s age_claim=%s", cycle_id, batch.delivery_started_at)
-                    batch.delivery_started_at = None
-                    batch.delivery_claim_token = None
-            else:
-                if batch.status in {BATCH_SENT, BATCH_TIMEOUT, BATCH_EXPIRED}:
-                    return None
-                if batch.timeout_attempted_at is not None:
-                    if not _is_stale_claim(batch.timeout_attempted_at, now):
-                        return None
-                    logger.warning("接管过期兜底占用 cycle=%s age_claim=%s", cycle_id, batch.timeout_attempted_at)
-                    batch.timeout_attempted_at = None
-                if batch.timeout_at is None or now < batch.timeout_at.astimezone(timezone.utc):
-                    return None
-            rows = (
-                (
-                    await db.execute(
-                        select(PushPool)
-                        .where(PushPool.cycle_id == cycle_id)
-                        .order_by(PushPool.id.asc())
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            if await _complete_noop(db, batch, rows):
+        elif not can_deliver(batch, now, timeout=timeout):
+            return None
+        elif selection == "scheduled" and not timeout and (
+            batch.trigger_at is None or (batch.timeout_at is not None and batch.timeout_at <= now)
+        ):
+            return None
+        token = await _claim_batch(db, batch, now, timeout)
+        if token is None:
+            return _FlushResult.CONTENDED
+        rows = list(await db.scalars(
+            select(PushPool).where(PushPool.cycle_id == cycle_id).order_by(PushPool.id)
+        ))
+        pending = [row for row in rows if row.status == POOL_PENDING]
+        # An edit can invalidate the early trigger while the channel is loading.
+        if selection == "early" and (batch.trigger_at is None or not rows or pending):
+            return None
+        if await _complete_noop(db, batch, rows):
+            return _FlushResult.NOOP
+        if selection == "skipped":
+            return None
+        if not timeout:
+            if wait_for_retries and await batch_waiting_for_retries(db, cycle_id, now):
                 return None
-            pending = [row for row in rows if row.status == POOL_PENDING]
-            if pending:
-                for row in pending:
-                    if mode == FLUSH_TIMEOUT:
-                        row.status = POOL_TIMEOUT
-                        row.message = "推送超时（兜底触发）"
-                        row.details = "到达用户配置的超时时间，模块仍未完成"
-                    else:
-                        row.status = POOL_FAILED
-                        row.message = "主触发时仍未完成"
-                        row.details = "到达统一推送计划时间，模块仍未完成"
-                await db.commit()
-                rows = (
-                    (
-                        await db.execute(
-                            select(PushPool)
-                            .where(PushPool.cycle_id == cycle_id)
-                            .order_by(PushPool.id.asc())
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-            counts = _pool_counts(rows)
-            summary = render_summary(batch.cycle_id, rows, counts, timeout=mode == FLUSH_TIMEOUT)
-            await _persist_summary(db, batch, counts, summary)
-            claim_token = secrets.token_hex(16)
-            batch.delivery_started_at = utcnow()
-            batch.delivery_claim_token = claim_token
-            if mode == FLUSH_TIMEOUT:
-                batch.timeout_attempted_at = utcnow()
-            await db.commit()
-            return batch.id, counts, summary, claim_token
+            groups = {row.group_id for row in pending if row.group_id is not None}
+            if groups and await has_running_group(db, cycle_id, groups):
+                return None
+        for row in pending:
+            row.status = POOL_TIMEOUT if timeout else POOL_FAILED
+            row.message = "推送超时（兜底触发）" if timeout else "主触发时仍未完成"
+            row.details = "到达用户配置的超时时间，模块仍未完成" if timeout else "到达统一推送计划时间，模块仍未完成"
+            # Claim-time conversions are part of the snapshot, never late results.
+            row.updated_at = now
+        counts = _pool_counts(rows)
+        summary = render_summary(cycle_id, rows, counts, timeout=timeout)
+        _set_snapshot(batch, counts, summary)
+        await db.commit()
+        return _Claim(batch.id, token, counts, summary)
 
 
 async def flush_batch(
     cycle_id: str | None = None, *, mode: str = FLUSH_MAIN, wait_for_retries: bool = False,
+    scheduled: bool = False,
 ) -> bool:
-    """Prepare under the cycle lock, send HTTP outside it, then finalize under lock."""
-    cycle_id = cycle_id or cycle_id_for()
+    """Compatibility: True when an actual attempt was finalized, even on failure."""
+    outcome = await _flush_result(
+        cycle_id or cycle_id_for(), mode, wait_for_retries=wait_for_retries,
+        selection="scheduled" if scheduled else "direct",
+    )
+    return outcome in {_FlushResult.SENT, _FlushResult.FAILED}
+
+
+async def _flush_result(
+    cycle_id: str, mode: str, *, wait_for_retries: bool = False, selection: _Selection = "direct",
+) -> _FlushResult:
     config = await _load_push_config()
-    prepared = await _prepare_flush(cycle_id, mode, config, wait_for_retries=wait_for_retries)
+    prepared = await _prepare_flush(
+        cycle_id, mode, config, wait_for_retries=wait_for_retries,
+        selection=selection,
+    )
     if prepared is None:
-        return False
-    batch_id, counts, summary, claim_token = prepared
+        return _FlushResult.SKIPPED
+    if isinstance(prepared, _FlushResult):
+        if prepared is _FlushResult.NOOP:
+            await _drain_committed_audits()
+        return prepared
     async with SessionLocal() as db:
-        batch = await db.get(PushBatch, batch_id)
-        if batch is None or batch.status not in {BATCH_PENDING, BATCH_FAILED}:
-            return False
-        _config, result = await _send_summary(
-            db, batch, summary, config=config, timeout=mode == FLUSH_TIMEOUT
+        batch = await db.get(PushBatch, prepared.batch_id)
+        if batch is None or batch.delivery_claim_token != prepared.token:
+            return _FlushResult.CONTENDED
+        config, result = await _send_summary(
+            db, batch, prepared.summary, config=config, timeout=mode == FLUSH_TIMEOUT,
         )
-    late_rows: list[tuple[int, int, str, str, str, str]] = []
-    async with _lock(cycle_id):
-        async with SessionLocal() as db:
-            batch = await db.get(PushBatch, batch_id)
-            if batch is None or batch.delivery_claim_token != claim_token:
-                logger.warning("忽略失去发送租约的批次 cycle=%s", cycle_id)
-                return False
-            claim_at = batch.delivery_started_at
-            await _finalize_flush(
-                db, batch, counts, summary, _config, result, mode=mode
-            )
-            if claim_at is not None:
-                late = (
-                    await db.execute(
-                        select(PushPool).where(
-                            PushPool.cycle_id == cycle_id,
-                            PushPool.updated_at > claim_at,
-                            PushPool.trigger != TRIGGER_RETRY,
-                        )
-                    )
-                ).scalars().all()
-                late_rows = [
-                    (row.id, row.module_id, row.module_key, row.module_name,
-                     row.status, row.message or row.details or "")
-                    for row in late
-                ]
+    async with _lock(cycle_id), SessionLocal() as db:
+        # Fence the result with the same token used before the network call.
+        batch = await db.scalar(
+            update(PushBatch).where(
+                PushBatch.id == prepared.batch_id,
+                PushBatch.delivery_claim_token == prepared.token,
+                PushBatch.status.in_((BATCH_PENDING, BATCH_FAILED)),
+            ).values(delivery_claim_token=prepared.token).returning(PushBatch)
+        )
+        if batch is None:
+            logger.warning("忽略失去发送租约的批次 cycle=%s", cycle_id)
+            return _FlushResult.CONTENDED
+        claim_at = batch.delivery_started_at
+        await _finalize_flush(db, batch, prepared.counts, prepared.summary, config, result, mode=mode)
+    await _drain_committed_audits()
+    if not result.sent:
+        return _FlushResult.FAILED
+    if claim_at is not None and not batch.details_cleared:
+        try:
+            await _deliver_late_rows(cycle_id, prepared.batch_id, claim_at)
+        except Exception:
+            logger.exception("汇总已送达，补发处理未完成 cycle=%s", cycle_id)
+    return _FlushResult.SENT
+
+
+async def _deliver_late_row(row: PushPool) -> bool:
+    message = row.message or row.details or ""
+    if row.group_id is not None:
+        from .push_pool import _send_group_supplement
+
+        return await _send_group_supplement(
+            row.group_id, row.module_name, row.cycle_id, row.status, message, row.details or "",
+        )
+    return await _supplement_after_flush(
+        row.module_id, row.module_key, row.module_name, row.cycle_id, "schedule", row.status, message,
+    )
+
+
+async def _deliver_late_rows(cycle_id: str, batch_id: int, claim_at: datetime) -> None:
+    async with SessionLocal() as db:
+        late_rows = list(await db.scalars(select(PushPool).where(
+            PushPool.cycle_id == cycle_id,
+            PushPool.updated_at > claim_at,
+            PushPool.trigger != TRIGGER_RETRY,
+        )))
     sent_ids: list[int] = []
-    for row_id, module_id, module_key, module_name, status, message in late_rows:
-        handled = await _supplement_after_flush(
-            module_id, module_key, module_name, cycle_id,
-            "schedule", status, message,
-        )
+    for row in late_rows:
+        try:
+            handled = await _deliver_late_row(row)
+        except Exception:
+            logger.exception("迟到结果补发异常 id=%s cycle=%s", row.id, cycle_id)
+            handled = False
         if handled:
-            sent_ids.append(row_id)
+            sent_ids.append(row.id)
         else:
-            logger.error("迟到结果补发失败，保留池明细 id=%s cycle=%s", row_id, cycle_id)
-            async with SessionLocal() as outbox_db:
+            logger.error("迟到结果补发失败，保留池明细 id=%s cycle=%s", row.id, cycle_id)
+            async with SessionLocal.begin() as db:
                 enqueue_outbox(
-                    outbox_db,
-                    idempotency_key=make_idempotency_key(
-                        "late-supplement-failed", cycle_id, row_id
-                    ),
-                    kind="supplement_failed",
-                    message=f"迟到结果补发失败 cycle={cycle_id} pool_id={row_id}",
+                    db, idempotency_key=make_idempotency_key("late-supplement-failed", cycle_id, row.id),
+                    kind="supplement_failed", message=f"迟到结果补发失败 cycle={cycle_id} pool_id={row.id}",
+                    level="ERROR", batch_id=batch_id,
                 )
-                await outbox_db.commit()
     if sent_ids:
-        async with SessionLocal() as db:
-            await db.execute(
-                delete(PushPool).where(PushPool.id.in_(sent_ids))
-            )
-            await db.commit()
-    return True
+        async with _lock(cycle_id), SessionLocal.begin() as db:
+            await db.execute(delete(PushPool).where(
+                PushPool.cycle_id == cycle_id, PushPool.id.in_(sent_ids),
+            ))
+            if await details_cleared(db, cycle_id):
+                await db.execute(update(PushBatch).where(PushBatch.id == batch_id).values(details_cleared=True))
 
 
 async def maybe_flush_batch(cycle_id: str | None = None) -> bool:
     """Backward-compatible main flush; only runs after trigger_at."""
     return await flush_batch(cycle_id, mode=FLUSH_MAIN)
-# The caller has already selected and validated pending rows.
-# This function only renders and sends the summary, then delegates terminal
-# persistence to _finalize_flush.
 
 
-async def _flush_locked(
-    db: AsyncSession,
-    batch: PushBatch,
-    rows: list[PushPool],
-    counts: dict[str, int],
-    mode: str,
-    config: dict[str, object],
-) -> None:
-    if batch.status not in {BATCH_PENDING, BATCH_FAILED}:
-        return
-    timeout = mode == FLUSH_TIMEOUT
-    summary = render_summary(batch.cycle_id, rows, counts, timeout=timeout)
-    await _persist_summary(db, batch, counts, summary)
-    _config, result = await _send_summary(
-        db, batch, summary, config=config, timeout=timeout
-    )
-    await _finalize_flush(
-        db, batch, counts, summary, _config, result, mode=mode
-    )
-# Persist counts and summary before the external HTTP call so operators can
-# inspect what was attempted even if the process crashes mid-send.
-
-
-async def _persist_summary(
-    db: AsyncSession,
-    batch: PushBatch,
-    counts: dict[str, int],
-    summary: str,
-) -> None:
+def _set_snapshot(batch: PushBatch, counts: dict[str, int], summary: str) -> None:
+    batch.expected_count = sum(counts.values())
     batch.success_count = counts["success"]
     batch.failed_count = counts["failed"]
     batch.skipped_count = counts["skipped"]
     batch.pending_count = 0
     batch.timeout_count = counts["timeout"]
     batch.summary = summary
-    await db.commit()
+
+
 # ---------------------------------------------------------------------------
 # Summary transmission with bounded retry
 # ---------------------------------------------------------------------------
 
 
-# Delivery invariants:
-# 1. Never mutate batch status directly; use push_state.set_batch_status.
-# 2. Never delete push_pool rows before the outbox audit is committed.
-# 3. Retries reuse the stable idempotency key to avoid duplicate provider sends.
-# 4. The main trigger is terminal once sent; timeout is only a fallback.
-# 5. Exceptions are logged with stack traces; they are never silently swallowed.
-# 6. Every external send leaves a durable PushRecord for operators.
-# 7. Pool cleanup is intentionally last to preserve retryable data on failure.
-# 8. Timeout fallback must never run after a successful main trigger.
-# 9. Delivery reads batches selected by state; it does not scan raw tables.
-# 10. All time comparisons use timezone-aware UTC datetimes.
+async def _log_attempt(batch: PushBatch, result: SendOutcome, number: int, attempts: int) -> None:
+    """Diagnostic logging must not turn a provider success into another delivery."""
+    try:
+        await asyncio.to_thread(
+            ring_log.append_push,
+            f"统一汇总 attempt={number}/{attempts} cycle={batch.cycle_id} sent={result.sent} "
+            f"error={result.error or result.reason or ''}",
+            "INFO" if result.sent else "WARNING", batch.id, block=False,
+        )
+    except Exception:
+        logger.exception("记录投递尝试失败 cycle=%s", batch.cycle_id)
+
 
 async def _send_summary(
     db: AsyncSession, batch: PushBatch, summary: str, *,
@@ -559,15 +563,17 @@ async def _send_summary(
     try:
         if config["channel"] == "none":
             raise PushConfigError("未配置全局推送渠道")
-        title = (
-            f"⚠️ 部分模块推送超时（兜底触发）｜{batch.cycle_id}"
-            if timeout
-            else f"签到日报｜{batch.cycle_id}"
-        )
+        title = _flush_title(batch.cycle_id, timeout)
         for attempt in range(attempts):
-            batch.retry_count = attempt
-            batch.last_attempt_at = utcnow()
+            owned = await db.scalar(
+                update(PushBatch).where(
+                    PushBatch.id == batch.id,
+                    PushBatch.delivery_claim_token == batch.delivery_claim_token,
+                ).values(retry_count=attempt, last_attempt_at=utcnow()).returning(PushBatch.id)
+            )
             await db.commit()
+            if owned is None:
+                return config, SendOutcome(False, reason="投递租约已移交")
             raw_result = await send_message(
                 cast(str, config["channel"]),
                 cast(dict[str, object], config["config"]),
@@ -582,16 +588,7 @@ async def _send_summary(
                 error=raw_result.get("error"),
                 reason=raw_result.get("reason"),
             )
-            await asyncio.to_thread(
-                ring_log.append_push,
-                (
-                    f"统一汇总 attempt={attempt + 1}/{attempts} "
-                    f"cycle={batch.cycle_id} sent={result.sent} "
-                    f"error={result.error or result.reason or ''}"
-                ),
-                "INFO" if result.sent else "WARNING",
-                batch.id,
-            )
+            await _log_attempt(batch, result, attempt + 1, attempts)
             if result.sent:
                 break
             if attempt + 1 < attempts:
@@ -603,6 +600,8 @@ async def _send_summary(
         logger.exception("统一推送发送异常 cycle=%s", batch.cycle_id)
         result = SendOutcome(False, error=f"{type(exc).__name__}: {exc}")
     return config, result
+
+
 # ---------------------------------------------------------------------------
 # Terminal status, audit record and pool cleanup
 # ---------------------------------------------------------------------------
@@ -639,15 +638,13 @@ async def _finalize_flush(
     else:
         set_batch_status(batch, BatchStatus.SENT if success else BatchStatus.FAILED)
     batch.flushed_at = utcnow()
-    batch.timeout_count = counts["timeout"]
     if success:
+        _set_snapshot(batch, counts, summary)
         batch.error = None
-        batch.details_cleared = True
     else:
         batch.error = redact_text(
             str(result.error or result.reason or "汇总推送失败")
         )
-        batch.details_cleared = False
     title = _flush_title(batch.cycle_id, timeout)
     db.add(
         PushRecord(
@@ -672,16 +669,18 @@ async def _finalize_flush(
     enqueue_outbox(
         db,
         idempotency_key=make_idempotency_key(
-            "outbox-unified", batch.cycle_id, mode, clock.time_ns()
+            "outbox-unified", batch.cycle_id, mode, batch.delivery_claim_token
         ),
         kind="unified",
+        level="INFO" if success else "ERROR",
+        batch_id=batch.id,
         message=(
             f"统一汇总完成 cycle={batch.cycle_id} mode={mode} status={batch.status} "
             f"success={counts['success']} failed={counts['failed']} "
             f"skipped={counts['skipped']} timeout={counts['timeout']}"
         ),
     )
-    if success or timeout:
+    if success:
         stmt = delete(PushPool).where(PushPool.cycle_id == batch.cycle_id)
         if batch.delivery_started_at is not None:
             stmt = stmt.where(or_(
@@ -689,18 +688,12 @@ async def _finalize_flush(
                 PushPool.trigger == TRIGGER_RETRY,
             ))
         await db.execute(stmt)
+    batch.details_cleared = await details_cleared(db, batch.cycle_id)
+    batch.delivery_started_at = None
+    batch.delivery_claim_token = None
     await db.commit()
-    await drain_outbox()
-    await asyncio.to_thread(
-        ring_log.append_push,
-        (
-            f"统一汇总完成 cycle={batch.cycle_id} mode={mode} status={batch.status} "
-            f"success={counts['success']} failed={counts['failed']} "
-            f"skipped={counts['skipped']} timeout={counts['timeout']}"
-        ),
-        "INFO" if success else "ERROR",
-        batch.id,
-    )
+
+
 # ---------------------------------------------------------------------------
 # Periodic delivery sweep (selection is delegated to state)
 # ---------------------------------------------------------------------------
@@ -713,6 +706,8 @@ class FlushStats:
     expired: int = 0
     failed: int = 0
     retried: int = 0
+    contended: int = 0
+    skipped: int = 0
 
     @property
     def total_processed(self) -> int:
@@ -731,11 +726,11 @@ async def _due_batch_state(
     cycle_id: str, now: datetime, all_skipped: bool = False
 ) -> tuple[datetime | None, datetime | None, str] | None:
     """Load a batch and settings only when its stored trigger/timeout is due."""
-    async with SessionLocal() as db:
+    async with _lock(cycle_id), SessionLocal() as db:
         stored = await db.scalar(
             select(PushBatch).where(PushBatch.cycle_id == cycle_id)
         )
-        if stored is None:
+        if stored is None or fallback_finished(stored):
             return None
         status = stored.status
         if all_skipped and status == BATCH_PENDING:
@@ -757,84 +752,69 @@ async def _due_batch_state(
             return None
         if main_due and not timeout_due and await batch_waiting_for_retries(db, cycle_id, now):
             return None
+        if stored.delivery_started_at is not None:
+            # A replacement must resume the persisted mode, including a fallback
+            # interrupted before the user disabled future fallback deliveries.
+            return trigger_at, timeout_at, status
         timeout_settings = await load_unified_settings(db)
         computed_timeout = _timeout_at_for_cycle(
             cycle_id, trigger_at, timeout_settings
         )
-        if stored.timeout_at != computed_timeout:
-            stored.timeout_at = computed_timeout
+        if timeout_at != computed_timeout:
+            # Settings were read without holding SQLite's writer slot. A concurrent
+            # schedule edit may have withdrawn both times since that read.
+            updated = await db.scalar(update(PushBatch).where(
+                PushBatch.id == stored.id, PushBatch.status == status,
+                PushBatch.trigger_at == trigger_at, PushBatch.timeout_at == timeout_at,
+                PushBatch.delivery_started_at.is_(None),
+            ).values(timeout_at=computed_timeout).returning(PushBatch.id))
+            if updated is None:
+                return None
             await db.commit()
         return trigger_at, computed_timeout, status
 
 
 async def flush_due_batches() -> FlushStats:
     """Sweep persisted batches and execute due main/timeout deliveries."""
-    await drain_outbox()
+    await _drain_committed_audits()
     now = datetime.now(timezone.utc)
     from .push_state import cleanup_cross_day_pending
     events = await cleanup_cross_day_pending()
     stats = FlushStats()
+    batches = await get_due_and_expire_batches(expired_events=events)
     if events:
         _count_cleanup_events(events, stats)
-        await drain_outbox()
-    batches = await get_due_and_expire_batches()
+        await _drain_committed_audits()
     for batch, all_skipped in batches:
         cycle_id = batch.cycle_id
         try:
             due = await _due_batch_state(cycle_id, now, all_skipped)
             if due is None:
                 continue
-            status: str | None
             trigger_at, timeout_at, status = due
-            if all_skipped and status == BATCH_PENDING:
-                await flush_batch(cycle_id, mode=FLUSH_MAIN)
-                async with SessionLocal() as db:
-                    stored = await db.scalar(
-                        select(PushBatch).where(PushBatch.cycle_id == cycle_id)
-                    )
-                    final_status = stored.status if stored else None
-                if final_status == BATCH_NOOP:
-                    stats.noop += 1
-                else:
-                    logger.warning("all_skipped flush did not reach NOOP: %s", cycle_id)
-                    stats.failed += 1
+            timeout = timeout_at is not None and now >= timeout_at
+            noop = all_skipped and status == BATCH_PENDING
+            if not (noop or timeout or (status == BATCH_PENDING and trigger_at and now >= trigger_at)):
                 continue
-            main_attempted = False
-            main_success = False
-            timeout_due_now = (
-                timeout_at is not None
-                and now >= timeout_at.astimezone(timezone.utc)
+            result = await _flush_result(
+                cycle_id, FLUSH_TIMEOUT if timeout else FLUSH_MAIN,
+                wait_for_retries=True, selection="skipped" if noop else "scheduled",
             )
-            if (
-                status == BATCH_PENDING
-                and trigger_at is not None
-                and now >= trigger_at.astimezone(timezone.utc)
-                and not timeout_due_now
-            ):
-                main_attempted = True
-                main_success = await flush_batch(cycle_id, mode=FLUSH_MAIN, wait_for_retries=True)
-                async with SessionLocal() as db:
-                    stored = await db.scalar(
-                        select(PushBatch).where(PushBatch.cycle_id == cycle_id)
-                    )
-                    status = stored.status if stored else None
-            if (
-                status in {BATCH_PENDING, BATCH_FAILED}
-                and timeout_due_now
-            ):
+            if result is _FlushResult.SENT:
+                stats.sent += 1
+            elif result is _FlushResult.FAILED:
+                stats.failed += 1
+            elif result is _FlushResult.NOOP:
+                stats.noop += 1
+            elif result is _FlushResult.CONTENDED:
+                stats.contended += 1
+            else:
+                stats.skipped += 1
+            if timeout and result in {_FlushResult.SENT, _FlushResult.FAILED}:
                 stats.retried += 1
-                if await flush_batch(cycle_id, mode=FLUSH_TIMEOUT):
-                    stats.sent += 1
-                else:
-                    stats.failed += 1
-            elif main_attempted:
-                if main_success:
-                    stats.sent += 1
-                else:
-                    stats.failed += 1
         except Exception:
             stats.failed += 1
             logger.exception("统一推送批次检查失败：%s", cycle_id)
     if batches:
-        await drain_outbox()
+        await _drain_committed_audits()
     return stats

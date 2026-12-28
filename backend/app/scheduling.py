@@ -21,6 +21,9 @@ import re
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+SCHEDULE_MISFIRE_GRACE_SECONDS = 300
+GROUP_PLAN_TIME = time(0, 5)
+
 REPEAT_CYCLES = (
     "daily",
     "weekly",
@@ -274,6 +277,30 @@ def next_occurrence(
     return candidate
 
 
+def needs_advance_plan(start: str, end: str, planner: time) -> bool:
+    """Only fixed times at or before the normal daily planner need preplanning."""
+    return start == end and time(*parse_hhmm(start)) <= planner
+
+
+def dispatch_periods(
+    day: date, start: str, end: str, cycle: str, sub_value: str, planner: time,
+) -> list[date]:
+    """Try today first. After it settles, prepare the next early occurrence."""
+    periods = [day] if is_cycle_start(cycle, day, sub_value) else []
+    if needs_advance_plan(start, end, planner):
+        periods.append(next_occurrence(cycle, day + timedelta(days=1), sub_value))
+    return periods
+
+
+def occurrence_expired(period: date, scheduled_at: datetime, now: datetime, tz: ZoneInfo) -> bool:
+    """A late start cannot spill into another business day or move the due time."""
+    return (
+        now.astimezone(tz).date() > period
+        or now.astimezone(timezone.utc) - scheduled_at.astimezone(timezone.utc)
+        > timedelta(seconds=SCHEDULE_MISFIRE_GRACE_SECONDS)
+    )
+
+
 def current_period_start(
     cycle: str,
     tz: ZoneInfo,
@@ -334,8 +361,9 @@ def random_scheduled_at(
         return None
     start, end = schedule_window(period_start, start_time, end_time, tz)
     if start == end:
-        # A zero-length window is a fixed-time schedule, not random.
-        return start.astimezone(timezone.utc) if current < start else None
+        if occurrence_expired(period_start, start, current, tz):
+            return None
+        return start.astimezone(timezone.utc)
 
     if period_start > current.date():
         lower = start

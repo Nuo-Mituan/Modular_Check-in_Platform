@@ -33,13 +33,18 @@
         </div>
       </div>
       <div class="header-actions">
-        <el-button @click="openSettings"><el-icon><Setting /></el-icon>分组设置</el-button>
-        <el-button v-if="group.type === 'execution'" type="primary" :loading="running" @click="runGroup">
+        <el-button :disabled="!canWrite" @click="openSettings"><el-icon><Setting /></el-icon>分组设置</el-button>
+        <el-button v-if="group.type === 'execution'" type="primary" :disabled="!canWrite" :loading="action === 'run' || !!progress" @click="runGroup">
           <el-icon><VideoPlay /></el-icon>立即执行
         </el-button>
-        <el-button type="danger" plain @click="deleteGroup"><el-icon><Delete /></el-icon>删除分组</el-button>
+        <el-button type="danger" plain :disabled="!canWrite" @click="deleteGroup"><el-icon><Delete /></el-icon>删除分组</el-button>
       </div>
     </header>
+
+    <p v-if="progress" role="status" class="schedule-line">
+      后台执行中，已完成 {{ progress.success + progress.failed }}/{{ progress.total }} 个模块
+      <span v-if="reconnecting">，进度读取中断，正在重试</span>
+    </p>
 
     <section class="stats-grid group-stats">
       <StatCard label="组内模块" :value="group.module_count || members.length" tone="violet">
@@ -61,7 +66,7 @@
         <h2 class="section-title">组内模块</h2>
         <span class="result-note">{{ group.type === 'execution' ? '顺序执行，失败后停止后续模块；可上下调整顺序' : '可自由添加或移除模块' }}</span>
       </div>
-      <el-button type="primary" @click="openAdd"><el-icon><Plus /></el-icon>添加模块</el-button>
+      <el-button type="primary" :disabled="!canWrite" @click="openAdd"><el-icon><Plus /></el-icon>添加模块</el-button>
     </div>
 
     <div v-if="members.length" class="module-grid">
@@ -94,34 +99,37 @@
         <div class="card-footer">
           <button type="button" class="card-action" @click="goModule(module)"><el-icon><Setting /></el-icon>配置</button>
           <template v-if="group.type === 'execution'">
-            <button type="button" class="card-action" :disabled="index === 0" @click="move(index, -1)"><el-icon><ArrowUp /></el-icon>上移</button>
-            <button type="button" class="card-action" :disabled="index === members.length - 1" @click="move(index, 1)"><el-icon><ArrowDown /></el-icon>下移</button>
+            <button type="button" class="card-action" :disabled="!canWrite || index === 0" @click="move(index, -1)"><el-icon><ArrowUp /></el-icon>上移</button>
+            <button type="button" class="card-action" :disabled="!canWrite || index === members.length - 1" @click="move(index, 1)"><el-icon><ArrowDown /></el-icon>下移</button>
           </template>
           <span class="footer-spacer"></span>
-          <button type="button" class="icon-action" title="移除出分组" @click="removeMember(module)"><el-icon><Close /></el-icon></button>
+          <button type="button" class="icon-action" title="移除出分组" :disabled="!canWrite" @click="removeMember(module)"><el-icon><Close /></el-icon></button>
         </div>
       </article>
     </div>
-    <div v-else class="panel empty-group">
+    <div v-else-if="group.id" class="panel empty-group">
       <div class="empty-state">
         <div class="empty-state__icon"><el-icon><Folder /></el-icon></div>
         <div class="empty-state__title">分组内还没有模块</div>
         <div class="empty-state__desc">点击“添加模块”将模块加入该分组。</div>
-        <el-button type="primary" @click="openAdd"><el-icon><Plus /></el-icon>添加模块</el-button>
+        <el-button type="primary" :disabled="!canWrite" @click="openAdd"><el-icon><Plus /></el-icon>添加模块</el-button>
       </div>
     </div>
+    <div v-else-if="!loading" class="panel empty-group">
+      分组加载失败。<el-button v-if="routeGroupId" @click="load()">重试</el-button>
+    </div>
 
-    <el-dialog v-model="addOpen" title="添加模块" width="560px">
-      <el-select v-model="selectedToAdd" multiple filterable placeholder="选择要加入分组的模块" style="width: 100%">
+    <el-dialog v-if="group.id" v-model="addOpen" title="添加模块" width="560px">
+      <el-select v-model="selectedToAdd" :disabled="!canWrite" multiple filterable placeholder="选择要加入分组的模块" style="width: 100%">
         <el-option v-for="module in availableModules" :key="module.id" :label="`${module.name} (${module.key})`" :value="module.id" />
       </el-select>
       <template #footer>
         <el-button @click="addOpen = false">取消</el-button>
-        <el-button type="primary" :loading="adding" :disabled="!selectedToAdd.length" @click="addMembers">添加</el-button>
+        <el-button type="primary" :loading="action === 'add'" :disabled="!canWrite || !selectedToAdd.length" @click="addMembers">添加</el-button>
       </template>
     </el-dialog>
 
-    <el-dialog v-model="settingsOpen" title="分组设置" width="480px">
+    <el-dialog v-if="group.id" v-model="settingsOpen" title="分组设置" width="480px">
       <el-form label-width="86px">
         <el-form-item label="分组名称"><el-input v-model="settingsForm.name" maxlength="120" /></el-form-item>
         <el-form-item label="分组简介">
@@ -144,7 +152,7 @@
           <el-form-item label="本期执行时间">
             <div class="current-schedule-row">
               <strong>{{ group.next_scheduled_at ? formatDateTime(group.next_scheduled_at) : group.executed_today ? '已执行' : '尚未生成' }}</strong>
-              <el-button size="small" :loading="regenerating" @click="regenerateSchedule">
+              <el-button size="small" :disabled="!canWrite" :loading="action === 'regenerate'" @click="regenerateSchedule">
                 <el-icon><Refresh /></el-icon>重新生成
               </el-button>
             </div>
@@ -157,14 +165,14 @@
       </el-form>
       <template #footer>
         <el-button @click="settingsOpen = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="saveSettings">保存</el-button>
+        <el-button type="primary" :disabled="!canWrite" :loading="action === 'save'" @click="saveSettings">保存</el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowDown, ArrowLeft, ArrowUp, Calendar, CircleCheck, Clock, Close, Delete, Folder, Grid, Plus, Refresh, Setting, Timer, VideoPlay, Warning } from '@element-plus/icons-vue'
@@ -180,16 +188,26 @@ import { groupNextExecutionValue } from '@/utils/groupSchedule'
 const route = useRoute()
 const router = useRouter()
 const loading = ref(false)
-const saving = ref(false)
-const running = ref(false)
-const regenerating = ref(false)
-const adding = ref(false)
+const action = ref('')
+const progress = ref(null)
+const reconnecting = ref(false)
 const group = ref({})
 const allModules = ref([])
 const addOpen = ref(false)
 const settingsOpen = ref(false)
 const selectedToAdd = ref([])
-const settingsForm = reactive({ name: '', description: '', iconId: null, startTime: '08:00', endTime: '09:00', repeatCycle: 'daily', repeatSubValue: '', pushUnified: false, pushIndependent: false })
+const settingsForm = ref({})
+let currentPage = null
+
+const routeGroupId = computed(() => {
+  const raw = route.params.id
+  if (!/^[0-9]+$/.test(raw)) return null
+  const id = Number(raw)
+  return Number.isSafeInteger(id) && id > 0 ? id : null
+})
+const canWrite = computed(() =>
+  !loading.value && !action.value && !progress.value && group.value.id === routeGroupId.value,
+)
 
 const members = computed(() => group.value.modules || [])
 const nextExecutionValue = computed(() =>
@@ -197,19 +215,78 @@ const nextExecutionValue = computed(() =>
 )
 const availableModules = computed(() => allModules.value.filter((item) => !members.value.some((m) => m.id === item.id)))
 
-async function load() {
+// Returning to the same id starts a new visit. Old confirmations and requests
+// must not update that visit, even if the numeric group id matches again.
+function isCurrent(page) {
+  return page === currentPage && page.id === routeGroupId.value
+}
+
+function applyDetail(page, detail) {
+  if (!isCurrent(page) || detail?.id !== page.id) return false
+  group.value = detail
+  if (detail.active_run?.group_id === page.id && detail.active_run.status === 'running') {
+    followRun(page, detail.active_run)
+  }
+  return true
+}
+
+async function load(page = currentPage) {
+  if (!page?.id || !isCurrent(page) || loading.value) return
   loading.value = true
   try {
     const [detail, modules] = await Promise.all([
-      groupsApi.get(route.params.id),
+      groupsApi.get(page.id),
       modulesApi.list(),
     ])
-    group.value = detail
-    allModules.value = modules
+    if (applyDetail(page, detail)) allModules.value = modules
   } catch {
     // HTTP interceptor shows the error.
   } finally {
-    loading.value = false
+    if (isCurrent(page)) loading.value = false
+  }
+}
+
+watch(routeGroupId, (id, _, onCleanup) => {
+  const page = { id, confirming: false, controller: new AbortController() }
+  currentPage = page
+  onCleanup(() => {
+    currentPage = null
+    clearTimeout(page.pollTimer)
+    page.controller.abort()
+    if (page.confirming) ElMessageBox.close()
+  })
+  loading.value = false
+  action.value = ''
+  progress.value = null
+  reconnecting.value = false
+  group.value = {}
+  allModules.value = []
+  selectedToAdd.value = []
+  addOpen.value = false
+  settingsOpen.value = false
+  settingsForm.value = {}
+  load(page)
+}, { immediate: true })
+
+async function withGroup(name, operation) {
+  if (!canWrite.value || !currentPage) return
+  const page = currentPage
+  action.value = name
+  try {
+    await operation(page)
+  } catch {
+    // The user cancelled the confirmation or the HTTP layer reported an error.
+  } finally {
+    if (isCurrent(page)) action.value = ''
+  }
+}
+
+async function confirmRemoval(page, message, title, confirmButtonText) {
+  page.confirming = true
+  try {
+    await ElMessageBox.confirm(message, title, { confirmButtonText, cancelButtonText: '取消', type: 'warning' })
+  } finally {
+    page.confirming = false
   }
 }
 
@@ -218,39 +295,32 @@ function goModule(module) {
 }
 
 function openAdd() {
+  if (!canWrite.value) return
   selectedToAdd.value = []
   addOpen.value = true
 }
 
-async function addMembers() {
-  if (!selectedToAdd.value.length) return
-  adding.value = true
-  try {
-    for (const moduleId of selectedToAdd.value) {
-      group.value = await groupsApi.addModule(group.value.id, moduleId)
+function addMembers() {
+  if (!addOpen.value || !selectedToAdd.value.length) return
+  return withGroup('add', async (page) => {
+    for (const moduleId of [...selectedToAdd.value]) {
+      const detail = await groupsApi.addModule(page.id, moduleId)
+      if (!applyDetail(page, detail)) return
+      selectedToAdd.value = selectedToAdd.value.filter((id) => id !== moduleId)
     }
     addOpen.value = false
-    selectedToAdd.value = []
     ElMessage.success('模块已加入分组')
-  } catch {
-    // Error already displayed.
-  } finally {
-    adding.value = false
-  }
+  })
 }
 
-async function removeMember(module) {
-  try {
-    await ElMessageBox.confirm(`仅将「${module.name}」移出分组，不会删除模块本身。`, '移除模块', { confirmButtonText: '移除', cancelButtonText: '取消', type: 'warning' })
-  } catch {
-    return
-  }
-  try {
-    group.value = await groupsApi.removeModule(group.value.id, module.id)
-    ElMessage.success('已移出分组')
-  } catch {
-    // Error already displayed.
-  }
+function removeMember(module) {
+  return withGroup('remove', async (page) => {
+    const message = `仅将「${module.name}」移出分组，不会删除模块本身。`
+    await confirmRemoval(page, message, '移除模块', '移除')
+    if (!isCurrent(page)) return
+    const detail = await groupsApi.removeModule(page.id, module.id)
+    if (applyDetail(page, detail)) ElMessage.success('已移出分组')
+  })
 }
 
 function move(index, delta) {
@@ -258,94 +328,139 @@ function move(index, delta) {
   if (target < 0 || target >= members.value.length) return
   const ids = members.value.map((item) => item.id)
   ;[ids[index], ids[target]] = [ids[target], ids[index]]
-  groupsApi.reorder(group.value.id, ids).then((detail) => {
-    group.value = detail
-  }).catch(() => {})
+  return withGroup('move', async (page) => {
+    applyDetail(page, await groupsApi.reorder(page.id, ids))
+  })
 }
 
 function openSettings() {
-  settingsForm.name = group.value.name || ''
-  settingsForm.description = group.value.description || ''
-  settingsForm.iconId = group.value.icon_module_id || null
-  settingsForm.startTime = group.value.start_time || '08:00'
-  settingsForm.endTime = group.value.end_time || '09:00'
-  settingsForm.repeatCycle = group.value.repeat_cycle || 'daily'
-  settingsForm.repeatSubValue = group.value.repeat_sub_value || ''
-  settingsForm.pushUnified = Boolean(group.value.push_unified)
-  settingsForm.pushIndependent = Boolean(group.value.push_independent)
+  if (!canWrite.value) return
+  const detail = group.value
+  settingsForm.value = {
+    name: detail.name || '',
+    description: detail.description || '',
+    iconId: detail.icon_module_id || null,
+    startTime: detail.start_time || '08:00',
+    endTime: detail.end_time || '09:00',
+    repeatCycle: detail.repeat_cycle || 'daily',
+    repeatSubValue: detail.repeat_sub_value || '',
+    pushUnified: Boolean(detail.push_unified),
+    pushIndependent: Boolean(detail.push_independent),
+  }
   settingsOpen.value = true
 }
 
-async function saveSettings() {
-  if (!settingsForm.name.trim()) {
+function saveSettings() {
+  if (!settingsOpen.value || !canWrite.value) return
+  const form = settingsForm.value
+  if (!form.name.trim()) {
     ElMessage.warning('请填写分组名称')
     return
   }
-  saving.value = true
-  try {
-    group.value = await groupsApi.update(group.value.id, {
-      name: settingsForm.name.trim(),
-      description: settingsForm.description,
-      icon_module_id: settingsForm.iconId || null,
-      clear_icon: !settingsForm.iconId,
-      start_time: group.value.type === 'execution' ? settingsForm.startTime : null,
-      end_time: group.value.type === 'execution' ? settingsForm.endTime : null,
-      repeat_cycle: group.value.type === 'execution' ? settingsForm.repeatCycle : null,
-      repeat_sub_value: group.value.type === 'execution' ? settingsForm.repeatSubValue : null,
-      push_unified: group.value.type === 'execution' && settingsForm.pushUnified,
-      push_independent: group.value.type === 'execution' && settingsForm.pushIndependent,
+  return withGroup('save', async (page) => {
+    const execution = group.value.type === 'execution'
+    const detail = await groupsApi.update(page.id, {
+      name: form.name.trim(),
+      description: form.description,
+      icon_module_id: form.iconId || null,
+      clear_icon: !form.iconId,
+      start_time: execution ? form.startTime : null,
+      end_time: execution ? form.endTime : null,
+      repeat_cycle: execution ? form.repeatCycle : null,
+      repeat_sub_value: execution ? form.repeatSubValue : null,
+      push_unified: execution && form.pushUnified,
+      push_independent: execution && form.pushIndependent,
     })
+    if (!applyDetail(page, detail)) return
     settingsOpen.value = false
     ElMessage.success('分组设置已保存')
-  } catch {
-    // Error already displayed.
-  } finally {
-    saving.value = false
-  }
+  })
 }
 
-async function regenerateSchedule() {
-  regenerating.value = true
-  try {
-    const result = await groupsApi.regenerateSchedule(group.value.id)
+function regenerateSchedule() {
+  if (!settingsOpen.value || group.value.type !== 'execution') return
+  return withGroup('regenerate', async (page) => {
+    const result = await groupsApi.regenerateSchedule(page.id)
+    if (!isCurrent(page)) return
     ElMessage.success(result.message || '本期执行时间已重新生成')
-    await load()
-  } catch {
-    // Error already displayed.
-  } finally {
-    regenerating.value = false
-  }
+    await load(page)
+  })
 }
 
-async function runGroup() {
-  running.value = true
-  try {
-    const result = await groupsApi.run(group.value.id)
-    ElMessage.success(`执行完成：成功 ${result.success}，失败 ${result.failed}`)
-    await load()
-  } catch {
-    // Error already displayed.
-  } finally {
-    running.value = false
-  }
+function followRun(page, run) {
+  if (!isCurrent(page) || run.group_id !== page.id || !run.run_id) return
+  progress.value = run
+  clearTimeout(page.pollTimer)
+  page.pollTimer = setTimeout(() => pollRun(page, run.run_id), reconnecting.value ? 5000 : 2000)
 }
 
-async function deleteGroup() {
+async function pollRun(page, runId) {
+  if (!isCurrent(page) || progress.value?.run_id !== runId) return
+  let result
   try {
-    await ElMessageBox.confirm(`删除分组「${group.value.name}」只删除分组本身，不会删除组内模块。`, '删除分组', { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' })
-  } catch {
+    result = await groupsApi.runProgress(page.id, runId, page.controller.signal)
+  } catch (error) {
+    if (!isCurrent(page) || progress.value?.run_id !== runId) return
+    if (!error.status || error.status >= 500 || error.status === 429) {
+      reconnecting.value = true
+      followRun(page, progress.value)
+      return
+    }
+  }
+  if (!isCurrent(page) || progress.value?.run_id !== runId) return
+  reconnecting.value = false
+  if (result?.run_id !== runId || result.group_id !== page.id) {
+    result = null
+  } else if (result.status === 'running') {
+    followRun(page, result)
     return
   }
-  try {
-    await groupsApi.remove(group.value.id)
-    ElMessage.success('分组已删除')
-    router.push({ name: 'modules' })
-  } catch {
-    // Error already displayed.
-  }
+  progress.value = null
+  await finishRun(page, result)
 }
 
-onMounted(load)
+async function finishRun(page, result) {
+  if (result?.status === 'completed') {
+    group.value.success_count = result.success
+    group.value.failed_count = result.failed
+    ElMessage.success(`执行完成：成功 ${result.success}，失败 ${result.failed}`)
+  } else if (result?.status === 'cancelled') ElMessage.warning('分组执行已取消')
+  else if (result?.status === 'failed') ElMessage.warning('分组执行异常中断，请核对执行日志')
+  else ElMessage.warning('未能确认分组执行结果，请核对执行日志')
+  await load(page)
+}
+
+function runGroup() {
+  if (group.value.type !== 'execution') return
+  return withGroup('run', async (page) => {
+    let result
+    try {
+      result = await groupsApi.startRun(page.id)
+    } catch {
+      // The worker might already be running when the start response is lost.
+      if (isCurrent(page)) await load(page)
+      return
+    }
+    if (!isCurrent(page)) return
+    if (result.status === 'running') followRun(page, result)
+    else if (!result.run_id && Number.isInteger(result.success) && Number.isInteger(result.failed)) {
+      // An older server may ignore the background option and respond synchronously.
+      await finishRun(page, { ...result, status: 'completed' })
+    } else await finishRun(page, result.group_id === page.id ? result : null)
+  })
+}
+
+function deleteGroup() {
+  return withGroup('delete', async (page) => {
+    const message = `删除分组「${group.value.name}」只删除分组本身，不会删除组内模块。`
+    await confirmRemoval(page, message, '删除分组', '删除')
+    if (!isCurrent(page)) return
+    await groupsApi.remove(page.id)
+    if (!isCurrent(page)) return
+    ElMessage.success('分组已删除')
+    await router.push({ name: 'modules' })
+  })
+}
 </script>
 
 <style scoped>

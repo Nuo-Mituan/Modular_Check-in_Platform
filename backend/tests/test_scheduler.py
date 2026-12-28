@@ -185,10 +185,14 @@ def test_schedule_execution_log_is_daily_once(caplog) -> None:
     service = SchedulerService()
     service._add_job = lambda *args, **kwargs: None  # type: ignore[method-assign]
     module = Module(id=1, key="log-once", name="Log Once")
+    due = datetime.now(timezone.utc) + timedelta(minutes=5)
     schedule = SimpleNamespace(
         id=1,
+        module_id=module.id,
         status="pending",
-        scheduled_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        scheduled_at=due,
+        period_start=due.astimezone(settings.timezone_info).date(),
+        generated_at=datetime.now(timezone.utc),
     )
     caplog.set_level(logging.INFO, logger="app.services.scheduler")
     service._schedule_execution_job(

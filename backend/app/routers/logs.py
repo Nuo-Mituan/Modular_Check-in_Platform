@@ -6,23 +6,24 @@ import asyncio
 import json
 import logging
 import math
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import delete, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.types import Send
 
 from ..config import settings
 from ..database import SessionLocal, get_db
 from ..deps import get_current_user
-from ..models import STATUS_FAILED, STATUS_RUNNING, ExecutionLog
+from ..models import STATUS_FAILED, STATUS_RUNNING, STATUS_SUCCESS, ExecutionLog
 from ..schemas import LogDetail, LogOut, LogPage, MessageResponse
-from ..services.hub import hub
+from ..services.hub import StreamQueue, hub
+from ..services.maintenance import delete_execution_history
 from ..services.ring_log import ring_log
-from ..timeutils import utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +39,6 @@ _SSE_HEADERS = {
     "Connection": "keep-alive",
     "X-Accel-Buffering": "no",
 }
-_STALE_MESSAGE = "执行状态丢失（服务可能重启过）"
-_MISSING_MESSAGE = "执行状态丢失"
 
 
 @dataclass(frozen=True)
@@ -122,20 +121,10 @@ async def clear_logs(
     module_id: int | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> MessageResponse:
-    conditions = [ExecutionLog.status != STATUS_RUNNING]
-    if module_id is not None:
-        conditions.append(ExecutionLog.module_id == module_id)
-    ids = list(
-        (
-            await db.execute(select(ExecutionLog.id).where(*conditions))
-        ).scalars()
-    )
-    if ids:
-        await asyncio.to_thread(ring_log.delete_execution_ids, ids)
-    result = await db.execute(delete(ExecutionLog).where(*conditions))
+    removed = await delete_execution_history(db, module_id)
     await db.commit()
     return MessageResponse(
-        message=f"已清理 {result.rowcount or 0} 条已完成记录，执行中的任务会保留"
+        message=f"已清理 {removed} 条已完成记录，执行中的任务会保留"
     )
 
 
@@ -157,12 +146,12 @@ def _resume_cursor(request: Request, last_seq: int) -> int:
     return last_seq
 
 
-async def _load_snapshot(log_id: int) -> _LogSnapshot:
-    """Read the execution fields the stream needs, or raise the route's 404."""
+async def _load_snapshot(log_id: int) -> _LogSnapshot | None:
+    """Read the execution fields without holding a session during streaming."""
     async with SessionLocal() as db:
         log = await db.get(ExecutionLog, log_id)
         if log is None:
-            raise HTTPException(status_code=404, detail="执行记录不存在")
+            return None
         return _LogSnapshot(
             status=log.status,
             message=log.message,
@@ -183,20 +172,6 @@ async def _replay_ring(log_id: int, state: _ReplayState) -> AsyncIterator[str]:
         yield _sse("chunk", {"text": row["text"], "seq": seq}, seq)
 
 
-async def _close_stale_log(log_id: int) -> tuple[str, str | None, int | None]:
-    """Close an orphaned running row the way startup recovery would."""
-    async with SessionLocal() as db:
-        row = await db.get(ExecutionLog, log_id)
-        if row is not None and row.status == STATUS_RUNNING:
-            row.status = STATUS_FAILED
-            row.message = _STALE_MESSAGE
-            row.finished_at = utcnow()
-            await db.commit()
-        if row is None:
-            return STATUS_FAILED, _MISSING_MESSAGE, None
-        return row.status, row.message, row.duration_ms
-
-
 def _live_chunk_frame(payload: object, state: _ReplayState) -> str | None:
     data = payload if isinstance(payload, dict) else {"text": str(payload)}
     seq = int(data.get("seq") or 0)
@@ -214,7 +189,7 @@ def _live_chunk_frame(payload: object, state: _ReplayState) -> str | None:
 async def _drain_live(
     log_id: int,
     request: Request,
-    queue: asyncio.Queue,
+    queue: StreamQueue,
     state: _ReplayState,
 ) -> AsyncIterator[str]:
     """Relay queued live events until done, disconnect or cancellation."""
@@ -228,15 +203,20 @@ async def _drain_live(
                 break
             yield ": keep-alive\n\n"
             continue
-        except asyncio.CancelledError:
+        if event == "abort":
+            # A reconnect will read the durable state. No result was confirmed.
             break
         if event == "chunk":
-            frame = _live_chunk_frame(payload, state)
-            if frame is not None:
-                yield frame
+            if queue.replay_required:
+                # Clear before awaiting so another eviction during replay survives.
+                queue.replay_required = False
+                async for frame in _replay_ring(log_id, state):
+                    yield frame
+            live_frame = _live_chunk_frame(payload, state)
+            if live_frame is not None:
+                yield live_frame
         elif event == "done":
-            # Capture writes the ring row before publishing, so this
-            # final query closes the small query/live race.
+            # The terminal event itself may have evicted the last chunk.
             async for frame in _replay_ring(log_id, state):
                 yield frame
             done_payload = payload if isinstance(payload, dict) else {}
@@ -259,34 +239,12 @@ async def _completed_frames(
     )
 
 
-async def _finished_frames(
-    log_id: int,
-    snapshot: _LogSnapshot,
-    subscription: object,
-    state: _ReplayState,
-) -> AsyncIterator[str]:
-    final_status = getattr(subscription, "status", None)
-    final_message = getattr(subscription, "message", None)
-    if final_status is None and snapshot.status == STATUS_RUNNING:
-        final_status, final_message, _ = await _close_stale_log(log_id)
-    async for frame in _replay_ring(log_id, state):
-        yield frame
-    yield _done_frame(
-        {
-            "status": final_status or snapshot.status,
-            "message": final_message or snapshot.message,
-            "duration_ms": None,
-        },
-        state.cursor,
-    )
-
-
 async def _event_stream(
     log_id: int,
     request: Request,
     snapshot: _LogSnapshot,
     last_seq: int,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str, None]:
     """Replay retained output, then relay live events until the execution ends."""
     state = _ReplayState(cursor=max(0, int(last_seq)))
     # Subscribe *before* the ring query so events appended between the two
@@ -294,45 +252,38 @@ async def _event_stream(
     subscription = (
         hub.subscribe(log_id) if snapshot.status == STATUS_RUNNING else None
     )
-    hub.record_stream_connection(log_id, reconnect=state.cursor > 0)
-    async for frame in _replay_ring(log_id, state):
-        yield frame
-
-    if snapshot.status != STATUS_RUNNING:
-        async for frame in _completed_frames(snapshot, state):
-            yield frame
-        return
-
-    if subscription is None:
-        yield _done_frame(
-            {"status": STATUS_FAILED, "message": snapshot.message},
-            state.cursor,
-        )
-        return
-
-    if subscription.finished:
-        async for frame in _finished_frames(log_id, snapshot, subscription, state):
-            yield frame
-        return
-
-    if subscription.queue is None:
-        status, message, duration_ms = await _close_stale_log(log_id)
-        yield _done_frame(
-            {
-                "status": status,
-                "message": message,
-                "duration_ms": duration_ms,
-            },
-            state.cursor,
-        )
-        return
-
     try:
-        async for frame in _drain_live(log_id, request, subscription.queue, state):
+        hub.record_stream_connection(log_id, reconnect=state.cursor > 0)
+        if subscription is not None and subscription.queue is None:
+            # Between the initial read and subscribe(), the run may have
+            # finished, or its producer may not yet have registered with the hub.
+            latest = await _load_snapshot(log_id)
+            if latest is None:
+                return
+            snapshot = latest
+
+        async for frame in _replay_ring(log_id, state):
             yield frame
+        if subscription is not None and subscription.queue is not None:
+            async for frame in _drain_live(log_id, request, subscription.queue, state):
+                yield frame
+        elif snapshot.status in (STATUS_SUCCESS, STATUS_FAILED):
+            async for frame in _completed_frames(snapshot, state):
+                yield frame
     finally:
-        hub.unsubscribe(log_id, subscription.queue)
-        logger.debug("SSE 日志流已断开 log_id=%s", log_id)
+        if subscription is not None and subscription.queue is not None:
+            hub.unsubscribe(log_id, subscription.queue)
+            logger.debug("SSE 日志流已断开 log_id=%s", log_id)
+
+
+class _LogStreamResponse(StreamingResponse):
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            # A cancelled ASGI send leaves the generator suspended at yield.
+            if isinstance(self.body_iterator, AsyncGenerator):
+                await self.body_iterator.aclose()
 
 
 @router.get("/{log_id}/stream", summary="实时日志流（SSE，支持 last_seq 断点续读）")
@@ -343,7 +294,9 @@ async def stream_log(
 ) -> StreamingResponse:
     resume = _resume_cursor(request, last_seq)
     snapshot = await _load_snapshot(log_id)
-    return StreamingResponse(
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="执行记录不存在")
+    return _LogStreamResponse(
         _event_stream(log_id, request, snapshot, resume),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,

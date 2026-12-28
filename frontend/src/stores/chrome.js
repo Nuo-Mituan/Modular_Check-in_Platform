@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { systemApi } from '@/api'
 
@@ -7,8 +7,12 @@ const DEFAULT_CHROME_VERSION = 156
 export const useChromeStore = defineStore('chrome', () => {
   const chromeMajorVersion = ref(DEFAULT_CHROME_VERSION)
   const loaded = ref(false)
-  const saving = ref(false)
+  const pendingSaves = ref(0)
+  const saving = computed(() => pendingSaves.value > 0)
   const degraded = ref(false)
+  let readSequence = 0
+  let saveSequence = 0
+  let lastSuccessfulSave = 0
 
   function normalize(value) {
     const number = Number(value)
@@ -16,12 +20,17 @@ export const useChromeStore = defineStore('chrome', () => {
     return number
   }
 
-  async function load(force = false) {
-    if (loaded.value && !force) return chromeMajorVersion.value
-    const data = await systemApi.getChromeSettings()
-    chromeMajorVersion.value = normalize(data.chrome_major_version) ?? DEFAULT_CHROME_VERSION
+  function applySettings(data, fallback) {
+    chromeMajorVersion.value = normalize(data.chrome_major_version) ?? fallback
     degraded.value = Boolean(data.degraded)
     loaded.value = true
+  }
+
+  async function load(force = false) {
+    if (loaded.value && !force) return chromeMajorVersion.value
+    const request = ++readSequence
+    const data = await systemApi.getChromeSettings()
+    if (request === readSequence) applySettings(data, DEFAULT_CHROME_VERSION)
     return chromeMajorVersion.value
   }
 
@@ -30,14 +39,19 @@ export const useChromeStore = defineStore('chrome', () => {
     if (next === null) {
       throw new Error('Chrome 版本必须是 1-999 的整数')
     }
-    saving.value = true
+    const request = ++saveSequence
+    pendingSaves.value++
     try {
       const data = await systemApi.updateChromeSettings({ chrome_major_version: next })
-      chromeMajorVersion.value = normalize(data.chrome_major_version) ?? next
-      degraded.value = Boolean(data.degraded)
+      if (request > lastSuccessfulSave) {
+        lastSuccessfulSave = request
+        // Invalidate reads started before or during this successful write.
+        readSequence++
+        applySettings(data, next)
+      }
       return data
     } finally {
-      saving.value = false
+      pendingSaves.value--
     }
   }
 

@@ -64,11 +64,11 @@
         </div>
         <div class="hero-actions">
           <div class="toggle-block">
-            <span>{{ module.enabled ? '运行中' : '已暂停' }}</span>
+            <span>{{ module.enabled ? (module.load_error ? '加载异常' : '运行中') : '已暂停' }}</span>
             <el-switch
               :model-value="module.enabled"
               :loading="toggleLoading"
-              :disabled="Boolean(module.load_error)"
+              :disabled="!module.enabled && Boolean(module.load_error)"
               :before-change="toggleEnabled"
             />
           </div>
@@ -438,6 +438,7 @@
       <RunLogDrawer
         v-model="logDrawerOpen"
         :log-id="selectedLogId"
+        :follow-run="followRun"
         :title="module.name"
         @finished="handleLogFinished"
       />
@@ -486,7 +487,7 @@ import ParamField from '@/components/ParamField.vue'
 import AccountEditor from '@/components/AccountEditor.vue'
 import RandomScheduleField from '@/components/RandomScheduleField.vue'
 import RunLogDrawer from '@/components/RunLogDrawer.vue'
-import { logsApi, modulesApi } from '@/api'
+import { isExecutionFinished, logsApi, modulesApi } from '@/api'
 import { useAppStore } from '@/stores/app'
 import ModuleChromeSync from '@/components/ModuleChromeSync.vue'
 import {
@@ -542,6 +543,12 @@ const logTotal = ref(0)
 const logStatusFilter = ref('')
 const logDrawerOpen = ref(false)
 const selectedLogId = ref(null)
+const followRun = ref(false)
+let currentPage = null
+
+function isCurrent(page) {
+  return page != null && page === currentPage && page.id === Number(route.params.id)
+}
 
 const timezone = computed(() => appStore.meta?.timezone || 'Asia/Shanghai')
 const requiredCount = computed(
@@ -590,9 +597,10 @@ const intervalText = computed(() => {
 })
 
 function mergeSummary(summary) {
-  if (!summary || !module.value) return
+  if (!module.value || summary?.id !== module.value.id) return
   for (const key of [
     'enabled',
+    'load_error',
     'push_enabled',
     'push_independent',
     'push_unified',
@@ -646,7 +654,9 @@ function hydrateAccounts(detail) {
   accounts.value = list
 }
 
-function applyModule(detail) {
+function applyModule(page, detail) {
+  if (!isCurrent(page) || detail.id !== page.id) return false
+  page.summaryRequest += 1
   module.value = detail
   startTime.value = detail.start_time || '08:00'
   endTime.value = detail.end_time || '10:00'
@@ -664,31 +674,43 @@ function applyModule(detail) {
     hydrateParams(detail)
   }
   paramsFormRef.value?.clearValidate()
+  return true
 }
 
-async function initialize() {
+async function initialize(page) {
   chromeSyncEnabled.value = false
   loading.value = true
   notFound.value = false
   module.value = null
+  logDrawerOpen.value = false
+  selectedLogId.value = null
+  followRun.value = false
+  runStarting.value = false
+  saving.value = false
+  logs.value = []
+  logTotal.value = 0
+  logsLoading.value = false
+  logPage.value = 1
+  logStatusFilter.value = ''
   try {
     const detail = await modulesApi.get(route.params.id)
-    applyModule(detail)
+    if (!applyModule(page, detail)) return
     activeTab.value = route.query.tab === 'logs' ? 'logs' : 'config'
     await loadLogs()
   } catch (error) {
-    if (error.status === 404) {
+    if (isCurrent(page) && error.status === 404) {
       notFound.value = true
     }
   } finally {
-    loading.value = false
+    if (isCurrent(page)) loading.value = false
   }
 }
 
 async function reloadDetail() {
+  const page = currentPage
   try {
     const detail = await modulesApi.get(route.params.id)
-    applyModule(detail)
+    if (!applyModule(page, detail)) return
     ElMessage.info('已还原为最近一次保存的配置')
   } catch {
     // Error shown by the HTTP layer.
@@ -708,6 +730,7 @@ function rulesFor(param) {
 }
 
 async function saveConfig() {
+  const page = currentPage
   const scheduleError = validateSchedule(startTime.value, endTime.value)
   if (scheduleError) {
     ElMessage.warning(scheduleError)
@@ -739,6 +762,7 @@ async function saveConfig() {
     }
   }
 
+  if (!isCurrent(page)) return
   saving.value = true
   try {
     repeatSubValue.value = normalizeRepeatSubValue(
@@ -765,12 +789,12 @@ async function saveConfig() {
       payload.params = { ...params }
     }
     const detail = await modulesApi.update(module.value.id, payload)
-    applyModule(detail)
+    if (!applyModule(page, detail)) return
     ElMessage.success('配置已保存，随机执行时间已按最新设置安排')
   } catch {
     // Error shown by the HTTP layer.
   } finally {
-    saving.value = false
+    if (isCurrent(page)) saving.value = false
   }
 }
 
@@ -843,7 +867,7 @@ function resetDefaultSchedule() {
 }
 
 async function toggleEnabled() {
-  if (toggleLoading.value || module.value.load_error) return false
+  if (toggleLoading.value || !module.value || (!module.value.enabled && module.value.load_error)) return false
   toggleLoading.value = true
   try {
     const updated = await modulesApi.toggle(module.value.id, !module.value.enabled)
@@ -862,11 +886,15 @@ async function toggleEnabled() {
 }
 
 async function runNow() {
-  if (runStarting.value) return
+  const page = currentPage
+  if (runStarting.value || !isCurrent(page) || module.value?.id !== page.id) return
   runStarting.value = true
   try {
-    const result = await modulesApi.run(module.value.id)
+    const result = await modulesApi.run(page.id)
+    if (!isCurrent(page)) return
+    page.summaryRequest += 1
     selectedLogId.value = result.log_id
+    followRun.value = true
     logDrawerOpen.value = true
     activeTab.value = 'logs'
     router.replace({ query: { ...route.query, tab: 'logs' } })
@@ -875,14 +903,23 @@ async function runNow() {
   } catch {
     // Error shown by the HTTP layer.
   } finally {
-    runStarting.value = false
+    if (isCurrent(page)) runStarting.value = false
   }
 }
 
-async function handleLogFinished() {
+async function handleLogFinished(log) {
+  const page = currentPage
+  if (!isCurrent(page) || !isExecutionFinished(log?.status)
+    || log.id !== selectedLogId.value || log.module_id !== page.id
+    || log.module_key !== module.value?.key) return
+
+  const request = ++page.summaryRequest
+  loadLogs()
   try {
-    const [detail] = await Promise.all([modulesApi.get(module.value.id), loadLogs()])
-    applyModule(detail)
+    const detail = await modulesApi.get(page.id)
+    if (!isCurrent(page) || request !== page.summaryRequest
+      || detail.key !== module.value.key || detail.created_at !== module.value.created_at) return
+    mergeSummary(detail)
   } catch {
     // Ignore refresh failures; the drawer still shows the final output.
   }
@@ -890,11 +927,14 @@ async function handleLogFinished() {
 
 function openLog(row) {
   selectedLogId.value = row.id
+  followRun.value = row.status === 'running'
   logDrawerOpen.value = true
 }
 
 async function loadLogs() {
-  if (!module.value) return
+  const page = currentPage
+  if (!isCurrent(page) || module.value?.id !== page.id) return
+  const request = ++page.logsRequest
   logsLoading.value = true
   try {
     const query = {
@@ -904,12 +944,14 @@ async function loadLogs() {
     }
     if (logStatusFilter.value) query.status = logStatusFilter.value
     const data = await logsApi.list(query)
+    if (!isCurrent(page) || request !== page.logsRequest
+      || data.items.some((item) => item.module_id !== page.id)) return
     logs.value = data.items
     logTotal.value = data.total
   } catch {
     // Error shown by the HTTP layer.
   } finally {
-    logsLoading.value = false
+    if (isCurrent(page) && request === page.logsRequest) logsLoading.value = false
   }
 }
 
@@ -982,13 +1024,16 @@ async function deleteModule() {
 
 watch(
   () => route.params.id,
-  () => initialize(),
+  (id, _, onCleanup) => {
+    const page = { id: Number(id), logsRequest: 0, summaryRequest: 0 }
+    currentPage = page
+    onCleanup(() => { currentPage = null })
+    initialize(page)
+  },
+  { immediate: true },
 )
 
-onMounted(async () => {
-  appStore.fetchMeta()
-  await initialize()
-})
+onMounted(() => appStore.fetchMeta())
 </script>
 
 <style scoped>

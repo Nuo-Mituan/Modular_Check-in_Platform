@@ -70,7 +70,7 @@ async def cancel_retry(db: AsyncSession, module_id: int) -> None:
 
 
 async def discard_interrupted_retries() -> None:
-    """Startup recovery closes interrupted attempts and retains queued retries."""
+    """After matching running logs, discard only finished or unrecoverable claims."""
     async with SessionLocal() as db:
         await db.execute(delete(ModuleRetry).where(ModuleRetry.retry_at.is_(None)))
         await db.commit()
@@ -105,9 +105,7 @@ async def store_next_retry(
     cycle_id = (
         attempt.cycle_id if attempt else log.started_at.astimezone(settings.timezone_info).date().isoformat()
     )
-    cutoff = await _deadline(db, module, cycle_id)
-    if attempt and attempt.deadline is not None:
-        cutoff = attempt.deadline if cutoff is None else min(cutoff, attempt.deadline)
+    cutoff = await _retry_cutoff(db, module, cycle_id, attempt)
     due = next_retry_at(finished_at, cutoff)
     if due is None:
         return None
@@ -119,12 +117,46 @@ async def store_next_retry(
         db.add(row)
     else:
         row = await db.get(ModuleRetry, module.id)
-        if row is None:
-            return None  # The module was disabled while the retry was running.
+        if (
+            row is None or row.retry_at is not None or row.cycle_id != attempt.cycle_id
+            or row.retry_group_id != attempt.group_id
+        ):
+            return None  # The module was disabled or its claim was replaced.
         row.accounts = accounts
         row.retry_at = due
     log.retry_group_id = row.retry_group_id
     return due
+
+
+async def _retry_cutoff(
+    db: AsyncSession, module: Module, cycle_id: str, attempt: RetryAttempt | None,
+) -> datetime | None:
+    cutoff = await _deadline(db, module, cycle_id)
+    if attempt and attempt.deadline is not None:
+        return attempt.deadline if cutoff is None else min(cutoff, attempt.deadline)
+    return cutoff
+
+
+async def restore_claimed_retry(
+    db: AsyncSession, module: Module, log: ExecutionLog, finished_at: datetime,
+    *, attempt: RetryAttempt | None = None,
+) -> datetime | None:
+    """Requeue the original accounts only if this interrupted claim still owns them."""
+    if (
+        log.trigger != TRIGGER_RETRY or not log.retry_group_id or not module.enabled
+        or module.id != log.module_id or module.key != log.module_key
+        or module.last_run_at != log.started_at
+    ):
+        return None
+    row = await db.get(ModuleRetry, module.id)
+    if (
+        row is None or row.retry_at is not None or row.retry_group_id != log.retry_group_id
+        or (attempt and (row.cycle_id != attempt.cycle_id or row.retry_group_id != attempt.group_id))
+    ):
+        return None
+    cutoff = await _retry_cutoff(db, module, row.cycle_id, attempt)
+    row.retry_at = next_retry_at(finished_at, cutoff)
+    return row.retry_at if not module.load_error else None
 
 
 async def finish_retry(module_id: int, attempt: RetryAttempt) -> None:

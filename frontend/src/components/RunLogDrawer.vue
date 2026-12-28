@@ -42,7 +42,7 @@
             <span class="meta-value">{{ formatDateTime(log.started_at) }}</span>
           </div>
           <div class="meta-cell">
-            <span class="meta-label">{{ streaming ? '已运行' : '耗时' }}</span>
+            <span class="meta-label">{{ running ? '已运行' : '耗时' }}</span>
             <span class="meta-value mono-value">{{ elapsedLabel }}</span>
           </div>
         </div>
@@ -71,7 +71,7 @@
             </div>
             <span class="terminal-title">stdout / stderr</span>
             <span class="terminal-state" :class="{ live: streaming }">
-              <i></i>{{ streaming ? 'LIVE' : 'FINISHED' }}
+              <i></i>{{ streaming ? 'LIVE' : running ? 'DISCONNECTED' : 'FINISHED' }}
             </span>
             <div class="terminal-actions">
               <button type="button" class="term-btn" title="复制日志" @click="copyOutput">
@@ -85,8 +85,8 @@
           <div ref="terminal" class="terminal">
             <pre v-if="output">{{ output }}</pre>
             <div v-else class="terminal-placeholder">
-              <el-icon v-if="streaming" class="is-loading"><Loading /></el-icon>
-              <span>{{ streaming ? '等待模块输出…' : '本次执行没有输出内容' }}</span>
+              <el-icon v-if="running" class="is-loading"><Loading /></el-icon>
+              <span>{{ running ? '等待模块输出…' : '本次执行没有输出内容' }}</span>
             </div>
           </div>
         </div>
@@ -126,8 +126,9 @@ import {
   watch,
 } from 'vue'
 import { ElMessage } from 'element-plus'
+import { Close, CopyDocument, Document, Download, Loading, RefreshRight } from '@element-plus/icons-vue'
 import StatusTag from '@/components/StatusTag.vue'
-import { logsApi, streamExecutionLog } from '@/api'
+import { isExecutionFinished, logsApi, streamExecutionLog } from '@/api'
 import {
   formatDateTime,
   formatDuration,
@@ -137,6 +138,7 @@ import {
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
   logId: { type: [Number, String], default: null },
+  followRun: { type: Boolean, default: false },
   title: { type: String, default: '执行日志' },
 })
 
@@ -151,12 +153,10 @@ const terminal = ref(null)
 const elapsedSeconds = ref(0)
 const viewportWidth = ref(typeof window === 'undefined' ? 1200 : window.innerWidth)
 
-let aborter = null
+let activeLoad = null
 let tickTimer = null
-let reconnectTimer = null
-let reconnectAttempts = 0
-let ignoreScroll = false
 const lastSeq = ref(0)
+const running = computed(() => log.value?.status === 'running')
 
 const drawerSize = computed(() => (viewportWidth.value < 760 ? '100%' : '700px'))
 
@@ -166,7 +166,7 @@ const elapsedLabel = computed(() => {
   if (log.value?.duration_ms !== null && log.value?.duration_ms !== undefined) {
     return formatDuration(log.value.duration_ms)
   }
-  if (streaming.value) {
+  if (running.value) {
     return elapsedSeconds.value < 60
       ? `${elapsedSeconds.value} 秒`
       : `${Math.floor(elapsedSeconds.value / 60)} 分 ${elapsedSeconds.value % 60} 秒`
@@ -175,142 +175,166 @@ const elapsedLabel = computed(() => {
 })
 
 watch(
-  () => props.modelValue,
-  (open) => {
-    if (open) {
-      load()
-    } else {
-      cleanupStream()
-    }
+  [() => props.modelValue, () => props.logId],
+  ([open, id], _, onCleanup) => {
+    if (!open) return
+    const session = { id, controller: null, timer: null, retries: 0 }
+    activeLoad = session
+    onCleanup(() => {
+      activeLoad = null
+      session.controller?.abort()
+      window.clearTimeout(session.timer)
+      stopTick()
+      streaming.value = false
+      loading.value = false
+    })
+    load(session)
   },
-)
-
-watch(
-  () => props.logId,
-  () => {
-    if (props.modelValue) load()
-  },
+  { immediate: true },
 )
 
 function onResize() {
   viewportWidth.value = window.innerWidth
 }
 
-async function load() {
-  cleanupStream()
+function isCurrent(session) {
+  return activeLoad === session && props.modelValue && props.logId === session.id
+}
+
+function beginRequest(session) {
+  window.clearTimeout(session.timer)
+  session.timer = null
+  session.controller?.abort()
+  session.controller = new AbortController()
+  return session.controller.signal
+}
+
+async function load(session) {
   log.value = null
   output.value = ''
   streamError.value = ''
   lastSeq.value = 0
-  loading.value = true
-  ignoreScroll = false
-  if (!props.logId && props.logId !== 0) {
-    loading.value = false
+  if (!session.id && session.id !== 0) {
     streamError.value = '缺少执行记录 ID'
     return
   }
+  loading.value = true
+  const signal = beginRequest(session)
   try {
-    const data = await logsApi.get(props.logId)
+    const data = await logsApi.get(session.id, { signal })
+    if (!isCurrent(session) || signal.aborted) return
+    if (String(data.id) !== String(session.id)) throw new Error('执行记录 ID 不匹配')
     log.value = data
     output.value = data.output || ''
     lastSeq.value = Number(data.last_seq) || 0
-    if (data.status === 'running') {
-      startStream()
+    if (running.value) {
+      startTick()
+      startStream(session)
     } else {
-      await nextTick()
+      // A short run can finish before its first GET. Viewing history is passive.
+      if (props.followRun && isExecutionFinished(data.status)) emit('finished', log.value)
       scrollToBottom(true)
     }
   } catch (error) {
-    streamError.value = error.message || '加载执行记录失败'
+    if (isCurrent(session) && !signal.aborted) {
+      streamError.value = error.message || '加载执行记录失败'
+    }
   } finally {
-    loading.value = false
+    if (isCurrent(session)) loading.value = false
   }
 }
 
-function startStream() {
-  if (!props.modelValue) return
-  stopStream()
-  if (reconnectTimer) {
-    window.clearTimeout(reconnectTimer)
-    reconnectTimer = null
+function finish(session, result) {
+  if (!isCurrent(session) || !running.value || !isExecutionFinished(result.status)) return
+  streaming.value = false
+  streamError.value = ''
+  stopTick()
+  log.value = {
+    ...log.value,
+    status: result.status,
+    message: result.message ?? log.value.message,
+    duration_ms: result.duration_ms ?? log.value.duration_ms,
+    finished_at: result.finished_at ?? new Date().toISOString(),
+    last_seq: lastSeq.value,
+    output: output.value,
   }
+  emit('finished', log.value)
+  scrollToBottom(true)
+}
+
+async function confirmResult(session) {
+  const signal = beginRequest(session)
+  streamError.value = '实时日志连接中断，正在核对执行结果…'
+  try {
+    const detail = await logsApi.get(session.id, { signal })
+    if (!isCurrent(session) || signal.aborted) return
+    if (detail.id !== log.value.id || detail.module_id !== log.value.module_id) {
+      throw new Error('执行记录不匹配')
+    }
+    if (detail.last_seq > lastSeq.value && typeof detail.output === 'string') {
+      output.value = detail.output
+      lastSeq.value = detail.last_seq
+    }
+    if (isExecutionFinished(detail.status)) {
+      finish(session, detail)
+    } else {
+      streamError.value = '任务仍在执行，实时日志连接已中断'
+    }
+  } catch (error) {
+    if (isCurrent(session) && !signal.aborted) {
+      streamError.value = error.message || '暂时无法确认执行结果'
+    }
+  }
+}
+
+function startStream(session) {
+  if (!isCurrent(session) || !running.value) return
+  const signal = beginRequest(session)
+  const active = () => isCurrent(session) && !signal.aborted && running.value
   streaming.value = true
   streamError.value = ''
-  aborter = new AbortController()
-  startTick()
 
-  streamExecutionLog(props.logId, {
-    signal: aborter.signal,
+  function disconnected() {
+    if (!active()) return
+    session.controller.abort()
+    streaming.value = false
+    if (session.retries >= 3) {
+      confirmResult(session)
+      return
+    }
+    session.retries += 1
+    streamError.value = `连接中断，正在从日志序号 ${lastSeq.value} 补读…`
+    const timer = window.setTimeout(() => {
+      if (session.timer === timer) startStream(session)
+    }, 1000 * session.retries)
+    session.timer = timer
+  }
+
+  streamExecutionLog(session.id, {
+    signal,
     lastSeq: lastSeq.value,
-    onSeq(seq) {
-      if (seq > lastSeq.value) lastSeq.value = seq
-    },
     onChunk(text, seq) {
-      if (!props.modelValue) return
-      if (seq && seq <= lastSeq.value) return
+      if (!active() || (seq && seq <= lastSeq.value)) return
       output.value += text
+      if (seq) {
+        lastSeq.value = seq
+        session.retries = 0
+      }
       scrollToBottom()
     },
     onDone(payload) {
-      if (!props.modelValue) return
-      streaming.value = false
-      aborter = null
-      reconnectAttempts = 0
-      stopTick()
-      if (Number(payload.last_seq)) lastSeq.value = Number(payload.last_seq)
-      const status = ['success', 'failed', 'running'].includes(payload.status)
-        ? payload.status
-        : 'failed'
-      log.value = {
-        ...log.value,
-        status,
-        message: payload.message ?? log.value?.message,
-        duration_ms: payload.duration_ms ?? log.value?.duration_ms,
-        finished_at: new Date().toISOString(),
-      }
-      emit('finished', log.value)
-      nextTick(() => scrollToBottom(true))
+      if (!active()) return
+      if (!isExecutionFinished(payload?.status)) return disconnected()
+      finish(session, payload)
     },
-    onError(error) {
-      if (!props.modelValue) return
-      streaming.value = false
-      aborter = null
-      stopTick()
-      if (reconnectAttempts < 3 && log.value?.status === 'running') {
-        reconnectAttempts += 1
-        streamError.value = `连接中断，正在从日志序号 ${lastSeq.value} 补读…`
-        reconnectTimer = window.setTimeout(() => {
-          reconnectTimer = null
-          startStream()
-        }, 1000 * reconnectAttempts)
-      } else {
-        streamError.value = error.message || '实时日志连接中断'
-      }
-    },
+    onError: disconnected,
   })
 }
 
-function stopStream() {
-  if (aborter) {
-    aborter.abort()
-    aborter = null
-  }
-  streaming.value = false
-  stopTick()
-}
-
-function cleanupStream() {
-  stopStream()
-  if (reconnectTimer) {
-    window.clearTimeout(reconnectTimer)
-    reconnectTimer = null
-  }
-  reconnectAttempts = 0
-}
-
 function reconnect() {
-  if (!props.modelValue || !props.logId) return
-  startStream()
+  if (!activeLoad) return
+  activeLoad.retries = 0
+  startStream(activeLoad)
 }
 
 function startTick() {
@@ -337,16 +361,14 @@ function stopTick() {
 }
 
 function scrollToBottom(force = false) {
+  const session = activeLoad
   nextTick(() => {
+    if (session !== activeLoad) return
     const element = terminal.value
     if (!element) return
     const distance = element.scrollHeight - element.scrollTop - element.clientHeight
     if (force || distance < 90) {
-      ignoreScroll = true
       element.scrollTop = element.scrollHeight
-      window.requestAnimationFrame(() => {
-        ignoreScroll = false
-      })
     }
   })
 }
@@ -405,8 +427,6 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
-  cleanupStream()
-  stopTick()
 })
 </script>
 

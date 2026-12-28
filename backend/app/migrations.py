@@ -1,21 +1,23 @@
 """Small forward-only schema migrations for existing installations.
 
-The project intentionally stays migration-framework-free.  SQLite only supports
-a limited set of ALTER TABLE operations, but adding nullable columns is enough
-for this release.  Fresh databases are created by SQLAlchemy and need no work.
+The project intentionally stays migration-framework-free. SQLite migrations
+use ALTER TABLE where supported and a transactional rebuild for execution IDs.
+Fresh databases are created by SQLAlchemy.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime
 
 from sqlalchemy import inspect, select
 from sqlalchemy.engine import Connection
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from .config import settings
 from .database import SessionLocal, engine
-from .models import Module
+from .models import SQLITE_EXECUTION_OWNER_GUARDS, ExecutionLog, Module
 from .scheduling import ScheduleError, normalize_legacy_cycle
 
 logger = logging.getLogger(__name__)
@@ -131,11 +133,44 @@ async def _backfill_td19_rows(connection, placeholder: str, rows) -> None:
 
 
 
-async def _rebuild_td19_sqlite(connection) -> None:
-    """Rebuild execution_logs without output and validate indexes/FKs."""
+async def _sqlite_execution_sequence(connection: AsyncConnection) -> int | None:
+    return (await connection.exec_driver_sql(
+        "SELECT seq FROM sqlite_sequence WHERE name='execution_logs'"
+    )).scalar_one_or_none()
+
+
+async def _advance_execution_sequence(connection: AsyncConnection, minimum: int) -> None:
+    """The table swap may create a lower counter or leave no counter at all."""
+    sequence = await _sqlite_execution_sequence(connection)
+    if sequence is None:
+        await connection.exec_driver_sql(
+            "INSERT INTO sqlite_sequence(name, seq) VALUES ('execution_logs', ?)", (minimum,)
+        )
+    elif sequence < minimum:
+        await connection.exec_driver_sql(
+            "UPDATE sqlite_sequence SET seq=? WHERE name='execution_logs'", (minimum,)
+        )
+
+
+async def _rebuild_td19_sqlite(connection: AsyncConnection) -> None:
+    """Rebuild the history table once for legacy output or reusable row IDs."""
+    info = await connection.exec_driver_sql("PRAGMA table_xinfo(execution_logs)")
+    columns = {row[1] for row in info}
+    unknown = columns - set(ExecutionLog.__table__.columns.keys()) - {"output"}
+    if unknown:
+        raise RuntimeError(f"Cannot migrate unknown execution_logs columns: {sorted(unknown)}")
+    if "retry_group_id" not in columns:
+        await connection.exec_driver_sql(
+            "ALTER TABLE execution_logs ADD COLUMN retry_group_id VARCHAR(32)"
+        )
+    # Preserve locally added indexes and triggers across the table swap.
+    extra_ddl = (await connection.exec_driver_sql(
+        "SELECT sql FROM sqlite_master WHERE tbl_name='execution_logs' "
+        "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+    )).scalars().all()
     await connection.exec_driver_sql(
         """CREATE TABLE execution_logs_new (
-            id INTEGER NOT NULL PRIMARY KEY,
+            id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
             module_id INTEGER NOT NULL,
             module_key VARCHAR(80) NOT NULL,
             module_name VARCHAR(120) NOT NULL,
@@ -145,17 +180,27 @@ async def _rebuild_td19_sqlite(connection) -> None:
             started_at DATETIME NOT NULL,
             finished_at DATETIME,
             duration_ms INTEGER,
+            retry_group_id VARCHAR(32),
             FOREIGN KEY(module_id) REFERENCES modules (id) ON DELETE CASCADE
         )"""
     )
     await connection.exec_driver_sql(
         """INSERT INTO execution_logs_new
-           (id, module_id, module_key, module_name, trigger_type, status, message, started_at, finished_at, duration_ms)
-           SELECT id, module_id, module_key, module_name, trigger_type, status, message, started_at, finished_at, duration_ms
+           (id, module_id, module_key, module_name, trigger_type, status, message,
+            started_at, finished_at, duration_ms, retry_group_id)
+           SELECT id, module_id, module_key, module_name, trigger_type, status, message,
+                  started_at, finished_at, duration_ms, retry_group_id
            FROM execution_logs"""
     )
+    # Creating the replacement guarantees sqlite_sequence exists, even if
+    # the original table did not use AUTOINCREMENT. DROP loses the old row.
+    issued = await _sqlite_execution_sequence(connection)
     await connection.exec_driver_sql("DROP TABLE execution_logs")
     await connection.exec_driver_sql("ALTER TABLE execution_logs_new RENAME TO execution_logs")
+    if issued is not None:
+        await _advance_execution_sequence(connection, issued)
+    for ddl in extra_ddl:
+        await connection.exec_driver_sql(ddl)
     for name, columns_sql in (
         ("ix_execution_logs_module_id", "module_id"),
         ("ix_execution_logs_module_key", "module_key"),
@@ -189,23 +234,63 @@ async def _rebuild_td19_sqlite(connection) -> None:
 
 
 
-async def _run_sqlite_td19(connection) -> None:
+async def _reserve_execution_ids(connection: AsyncConnection) -> None:
+    """Keep issued IDs above both the history and any pre-upgrade ring references."""
+    ddl = (await connection.exec_driver_sql(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='execution_logs'"
+    )).scalar_one()
+    if "AUTOINCREMENT" not in ddl.upper():
+        # SQLite cannot add AUTOINCREMENT with ALTER COLUMN.
+        await _rebuild_td19_sqlite(connection)
+    highest = (await connection.exec_driver_sql(
+        "SELECT MAX(ref_id) FROM ring_logs WHERE ref_type='execution'"
+    )).scalar_one()
+    if highest is not None:
+        await _advance_execution_sequence(connection, highest)
+
+
+async def _run_sqlite_td19(connection: AsyncConnection) -> None:
     """Run TD-19 rebuild with PRAGMA toggled outside the SQLite transaction."""
     await connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
     try:
         await connection.exec_driver_sql("BEGIN")
         await _migrate_td19_output(connection)
+        await _reserve_execution_ids(connection)
         await connection.exec_driver_sql("COMMIT")
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         await connection.exec_driver_sql("ROLLBACK")
         raise
     finally:
         await connection.exec_driver_sql("PRAGMA foreign_keys=ON")
 
 
+async def _migrate_execution_owners(connection: AsyncConnection) -> None:
+    """Reject ambiguous history before installing the same guards as create_all."""
+    conflicts = (
+        await connection.exec_driver_sql(
+            "SELECT m.module_id, GROUP_CONCAT(m.group_id) FROM module_group_members AS m "
+            "JOIN module_groups AS g ON g.id = m.group_id WHERE g.type = 'execution' "
+            "GROUP BY m.module_id HAVING COUNT(*) > 1 ORDER BY m.module_id"
+        )
+    ).all()
+    if conflicts:
+        details = "；".join(
+            f"module_id={module_id}, group_ids={','.join(sorted(ids.split(','), key=int))}"
+            for module_id, ids in conflicts
+        )
+        raise RuntimeError(f"执行分组归属冲突，升级已停止。请先备份并核对成员关系：{details}")
+    for ddl in SQLITE_EXECUTION_OWNER_GUARDS:
+        await connection.exec_driver_sql(ddl)
+
+
 async def migrate_schema() -> None:
     """Apply forward-only schema migrations."""
     if engine.dialect.name == "sqlite":
+        # The conflict check and guard installation must see the same snapshot.
+        # Run before the other upgrades, including the execution history swap.
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql("BEGIN IMMEDIATE")
+            await _migrate_execution_owners(connection)
         # PRAGMA foreign_keys is a no-op inside a transaction.
         async with engine.connect() as connection:
             connection = await connection.execution_options(isolation_level="AUTOCOMMIT")
@@ -214,6 +299,8 @@ async def migrate_schema() -> None:
         async with engine.begin() as connection:
             await _migrate_td19_output(connection)
             await connection.run_sync(_add_retry_group_columns)
+            if engine.dialect.name == "postgresql":
+                await _ensure_outbox_retention_index(connection)
     if engine.dialect.name != "sqlite":
         return
 
@@ -292,8 +379,31 @@ async def _migrate_group_columns(connection) -> None:
     )
 
 
+async def _ensure_outbox_retention_index(connection: AsyncConnection) -> None:
+    await connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_push_outbox_retention "
+        "ON push_outbox (status, processed_at, id)"
+    )
+
+
 async def _migrate_push_columns(connection) -> None:
     """Add push batch/config columns and guards."""
+    result = await connection.exec_driver_sql("PRAGMA table_info(push_outbox)")
+    outbox_columns = {row[1] for row in result.fetchall()}
+    for name, ddl in (
+        ("level", "VARCHAR(16) NOT NULL DEFAULT 'INFO'"),
+        ("batch_id", "INTEGER"),
+        ("claim_token", "VARCHAR(64)"),
+        ("claimed_at", "DATETIME"),
+        ("audit_seq", "INTEGER"),
+        ("processed_at", "DATETIME"),
+    ):
+        if outbox_columns and name not in outbox_columns:
+            await connection.exec_driver_sql(
+                f'ALTER TABLE push_outbox ADD COLUMN "{name}" {ddl}'
+            )
+    if outbox_columns:
+        await _ensure_outbox_retention_index(connection)
     result = await connection.exec_driver_sql("PRAGMA table_info(push_config)")
     config_columns = {row[1] for row in result.fetchall()}
     for name, ddl in (
@@ -317,6 +427,26 @@ async def _migrate_push_columns(connection) -> None:
         if batch_columns and name not in batch_columns:
             await connection.exec_driver_sql(
                 f'ALTER TABLE push_batches ADD COLUMN "{name}" {ddl}'
+            )
+
+    # Old writers retained tokens even after finalization. Do not free an
+    # interrupted fallback that began after the primary failure was saved.
+    if {"status", "flushed_at"} <= batch_columns:
+        await connection.exec_driver_sql(
+            "UPDATE push_batches SET delivery_started_at=NULL, delivery_claim_token=NULL "
+            "WHERE status!='pending' AND delivery_started_at IS NOT NULL "
+            "AND flushed_at >= delivery_started_at"
+        )
+    # A failed fallback used to delete its rows without marking them cleared.
+    # Only repair the flag when the detail table confirms that loss.
+    if {"status", "cycle_id", "details_cleared"} <= batch_columns:
+        result = await connection.exec_driver_sql("PRAGMA table_info(push_pool)")
+        if "cycle_id" in {row[1] for row in result.fetchall()}:
+            await connection.exec_driver_sql(
+                "UPDATE push_batches SET details_cleared=1 "
+                "WHERE status='failed' AND timeout_attempted_at IS NOT NULL "
+                "AND delivery_started_at IS NULL AND details_cleared=0 "
+                "AND NOT EXISTS (SELECT 1 FROM push_pool p WHERE p.cycle_id=push_batches.cycle_id)"
             )
 
     # SQLite cannot add a CHECK constraint in-place; triggers enforce the

@@ -606,7 +606,7 @@ def _independent_message(
 
 async def _persist_independent_record(
     *,
-    module_id: int,
+    module_id: int | None,
     module_key: str,
     module_name: str,
     channel: str,
@@ -614,7 +614,9 @@ async def _persist_independent_record(
     body: str,
     result_data: PushSendResult,
     kind: str = "independent",
+    cycle_id: str | None = None,
 ) -> None:
+    cycle_id = cycle_id or datetime.now(settings.timezone_info).date().isoformat()
     try:
         async with SessionLocal() as db:
             db.add(
@@ -624,12 +626,12 @@ async def _persist_independent_record(
                     module_id=module_id,
                     module_key=module_key,
                     module_name=module_name,
-                    cycle_id=datetime.now(settings.timezone_info).date().isoformat(),
+                    cycle_id=cycle_id,
                     status="success" if result_data.get("sent") else "failed",
                     idempotency_key=make_idempotency_key(
                         "independent-audit",
                         module_id,
-                        datetime.now(settings.timezone_info).date().isoformat(),
+                        cycle_id,
                         title,
                         time.time_ns(),
                     ),
@@ -723,6 +725,7 @@ async def send_independent_group(
     details: str = "",
     trigger: str = "schedule",
     status: str = "success",
+    cycle_id: str | None = None,
 ) -> PushSendResult:
     """Send one immediate group-level result notification (independent mode)."""
     try:
@@ -750,7 +753,7 @@ async def send_independent_group(
         channel, config_data["config"], title, body  # type: ignore[arg-type]
     )
     await _persist_independent_record(
-        module_id=None,  # type: ignore[arg-type]
+        module_id=None,
         module_key=f"group:{group_id}",
         module_name=group_name,
         channel=channel,
@@ -758,6 +761,7 @@ async def send_independent_group(
         body=body,
         result_data=result_data,
         kind="group_independent",
+        cycle_id=cycle_id,
     )
     await asyncio.to_thread(
         ring_log.append_push,

@@ -7,7 +7,7 @@ import logging
 import re
 from collections import OrderedDict
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..contracts import ChromeSyncData
@@ -22,11 +22,13 @@ from .module_params import (
 from .ownership import owner_user_id
 
 logger = logging.getLogger(__name__)
-# Serializes the read-modify-write of encrypted module params within this
-# process. SQLite deployments run one application process; PostgreSQL would
-# need SELECT ... FOR UPDATE or an optimistic version column instead.
+# Ordinary saves, both sync routes and deletion hold this lock from the
+# fresh read through commit. PostgreSQL also locks the selected module rows.
 chrome_sync_lock = asyncio.Lock()
 GLOBAL_KEY = "chrome_major_version"
+DEFAULT_CHROME_VERSION = 156
+MIN_CHROME_VERSION = 1
+MAX_CHROME_VERSION = 999
 _SUPPORT_CACHE_MAX = 256
 _SUPPORT_CACHE: OrderedDict[tuple[str, object], bool] = OrderedDict()
 
@@ -49,13 +51,22 @@ def _cached_supported(module: Module) -> bool | None:
         return None
     _SUPPORT_CACHE.move_to_end(key)
     return _SUPPORT_CACHE[key]
-DEFAULT_CHROME_VERSION = 156
-MIN_CHROME_VERSION = 1
-MAX_CHROME_VERSION = 999
 
 
 def _sync_key(module_id: int) -> str:
     return f"chrome_sync:{module_id}"
+
+
+async def delete_module_sync(db: AsyncSession, module_id: int) -> None:
+    """Remove the switch in the same transaction as the module."""
+    await db.execute(delete(AppSetting).where(AppSetting.key == _sync_key(module_id)))
+
+
+def invalidate_module_support(module_key: str) -> None:
+    """Forget all schema revisions only after the deletion has committed."""
+    for cache_key in list(_SUPPORT_CACHE):
+        if cache_key[0] == module_key:
+            del _SUPPORT_CACHE[cache_key]
 
 
 class ChromeSyncError(ValueError):
@@ -85,7 +96,7 @@ def valid_chrome_version(value: object) -> int:
 
 
 async def get_global_chrome_version_with_state(db: AsyncSession) -> tuple[int, bool]:
-    row = await db.get(AppSetting, GLOBAL_KEY)
+    row = await db.get(AppSetting, GLOBAL_KEY, populate_existing=True)
     if row is None:
         return DEFAULT_CHROME_VERSION, False
     try:
@@ -104,7 +115,7 @@ async def get_global_chrome_version(db: AsyncSession) -> int:
 
 
 async def _set_setting(db: AsyncSession, key: str, value: str) -> None:
-    row = await db.get(AppSetting, key)
+    row = await db.get(AppSetting, key, populate_existing=True)
     if row is None:
         db.add(AppSetting(key=key, value=value))
     else:
@@ -138,8 +149,17 @@ async def module_supports_chrome(
 
 
 async def module_sync_enabled(db: AsyncSession, module_id: int) -> bool:
-    row = await db.get(AppSetting, _sync_key(module_id))
+    row = await db.get(AppSetting, _sync_key(module_id), populate_existing=True)
     return bool(row and row.value == "1")
+
+
+async def apply_synced_version(
+    db: AsyncSession, module_id: int, config: ModuleConfig, params: dict[str, object],
+) -> dict[str, object]:
+    """A full form may carry an old or missing value for the disabled field."""
+    if config.multi_account or not _supports_config(config) or not await module_sync_enabled(db, module_id):
+        return params
+    return {**params, "chrome_version": await get_global_chrome_version(db)}
 
 
 async def _write_module_version(
@@ -209,6 +229,9 @@ async def set_module_sync(
         if not await _write_module_version(db, module, version, config=config):
             raise ChromeSyncError("无法写入模块 Chrome 版本，请检查模块参数")
         await _set_setting(db, _sync_key(module.id), "1")
+        # The session has autoflush disabled. The read below refreshes both
+        # existing switches and switches first created by this request.
+        await db.flush()
         return await get_module_sync(db, module, config=config)
     # Disabling must not depend on a parseable config.json.
     await _set_setting(db, _sync_key(module.id), "0")
@@ -273,21 +296,24 @@ async def set_global_chrome_version(db: AsyncSession, value: object) -> tuple[in
     # One settings query + one modules query; avoid per-module lookups.
     setting_rows = (
         await db.execute(
-            select(AppSetting).where(
+            select(AppSetting.key).where(
                 AppSetting.key.like("chrome_sync:%"), AppSetting.value == "1"
             )
         )
     ).scalars().all()
     enabled_ids = []
-    for row in setting_rows:
+    for key in setting_rows:
         try:
-            enabled_ids.append(int(row.key.split(":", 1)[1]))
+            enabled_ids.append(int(key.split(":", 1)[1]))
         except (IndexError, ValueError):
             continue
     if not enabled_ids:
         return version, 0, []
     modules = (
-        await db.execute(select(Module).where(Module.id.in_(enabled_ids)))
+        await db.execute(
+            select(Module).where(Module.id.in_(enabled_ids)).order_by(Module.id)
+            .with_for_update().execution_options(populate_existing=True)
+        )
     ).scalars().all()
     user_id = await owner_user_id(db)
     changed = 0

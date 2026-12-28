@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..crypto import EncryptionContext
 from ..database import get_db
 from ..deps import get_current_user
-from ..models import GROUP_TYPE_EXECUTION
+from ..models import GROUP_TYPE_EXECUTION, ModuleGroup
 from ..schemas import (
     GroupModuleAdd,
     GroupReorder,
+    GroupRunOut,
     ModuleGroupCreate,
     ModuleGroupDetail,
     ModuleGroupOut,
@@ -19,7 +19,7 @@ from ..schemas import (
 )
 from ..services import module_groups as groups
 from ..services.push_pool import reconcile_group_after_update
-from ..services.ownership import owner_user_id
+from ..services.module_query_service import group_contents, module_outputs
 from ..services.scheduler import scheduler_service
 from ..scheduling import ScheduleError
 
@@ -35,27 +35,12 @@ def _error(exc: ValueError) -> HTTPException:
 
 
 async def _detail(db: AsyncSession, group_id: int) -> ModuleGroupDetail:
-    group = await groups.get_group(db, group_id)
-    summary = await groups.group_summary(db, group)
-    modules = await groups.group_member_modules(db, group_id)
-    from .modules import _get_schedule, _module_out
-
-    owner_id = await owner_user_id(db)
-    output = []
-    for module in modules:
-        context = EncryptionContext(
-            user_id=owner_id, module_key=module.key, account_index=-1
-        )
-        out = _module_out(module, await _get_schedule(db, module), context)
-        if group.type == "execution":
-            out = out.model_copy(
-                update={
-                    "execution_group_id": group.id,
-                    "execution_group_name": group.name,
-                }
-            )
-        output.append(out)
-    return ModuleGroupDetail(**summary, modules=output)
+    group, active = await groups.group_with_progress(db, group_id)
+    progress = GroupRunOut.model_validate(active) if active is not None else None
+    contents = (await group_contents(db, [group]))[group.id]
+    summary = groups.summarize_group(group, contents)
+    output = await module_outputs(db, contents.modules)
+    return ModuleGroupDetail(**summary, modules=output, active_run=progress)
 
 
 @router.get("", response_model=list[ModuleGroupOut], summary="分组列表")
@@ -85,6 +70,7 @@ async def create_group(
         raise _error(exc) from exc
     if group.type == GROUP_TYPE_EXECUTION:
         await scheduler_service.refresh_group(group.id)
+        await reconcile_group_after_update(group.id)
     return await _detail(db, group.id)
 
 
@@ -119,7 +105,7 @@ async def update_group(
             group = await groups.get_group(db, group_id)
             if group.type == GROUP_TYPE_EXECUTION:
                 await scheduler_service.refresh_group(group_id)
-            await reconcile_group_after_update(group_id)
+                await reconcile_group_after_update(group_id)
     except groups.GroupExecutionBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -129,17 +115,13 @@ async def update_group(
 
 @router.delete("/{group_id}", summary="删除分组")
 async def delete_group(group_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, object]:
-    group = await groups.get_group(db, group_id)
-    module_ids = [member.module_id for member in group.members]
-    is_execution = group.type == GROUP_TYPE_EXECUTION
     try:
-        await groups.delete_group(db, group_id)
+        resume_ids = await groups.delete_group(db, group_id)
     except groups.GroupExecutionBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     scheduler_service.unschedule_group(group_id)
-    if is_execution:
-        for module_id in module_ids:
-            await scheduler_service.refresh_module(module_id)
+    for module_id in resume_ids:
+        await scheduler_service.refresh_module(module_id)
     await reconcile_group_after_update(group_id)
     return {"ok": True}
 
@@ -151,16 +133,14 @@ async def add_group_module(
     db: AsyncSession = Depends(get_db),
 ) -> ModuleGroupDetail:
     try:
-        async with groups.group_operation_guard(group_id):
-            group = await groups.add_module(db, group_id, payload.module_id)
-            if group.type == GROUP_TYPE_EXECUTION:
-                scheduler_service.unschedule_module(payload.module_id, include_retry=False)
-                await scheduler_service.refresh_group(group_id)
+        group = await groups.add_module(db, group_id, payload.module_id)
     except groups.GroupExecutionBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise _error(exc) from exc
     if group.type == GROUP_TYPE_EXECUTION:
+        scheduler_service.unschedule_module(payload.module_id, include_retry=False)
+        await scheduler_service.refresh_group(group_id)
         await reconcile_group_after_update(group_id)
     return await _detail(db, group_id)
 
@@ -172,16 +152,12 @@ async def remove_group_module(
     db: AsyncSession = Depends(get_db),
 ) -> ModuleGroupDetail:
     try:
-        async with groups.group_operation_guard(group_id):
-            group = await groups.get_group(db, group_id)
-            is_execution = group.type == GROUP_TYPE_EXECUTION
-            await groups.remove_module(db, group_id, module_id)
-            if is_execution:
-                await scheduler_service.refresh_module(module_id)
-                await scheduler_service.refresh_group(group_id)
+        group = await groups.remove_module(db, group_id, module_id)
     except groups.GroupExecutionBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if is_execution:
+    if group.type == GROUP_TYPE_EXECUTION:
+        await scheduler_service.refresh_module(module_id)
+        await scheduler_service.refresh_group(group_id)
         await reconcile_group_after_update(group_id)
     return await _detail(db, group_id)
 
@@ -214,18 +190,41 @@ async def regenerate_group_schedule(
         schedule = await groups.regenerate_and_refresh_group_schedule(group_id)
     except ScheduleError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await reconcile_group_after_update(group_id)
     return {
         "message": "本期执行时间已重新生成",
         "scheduled_at": schedule.scheduled_at,
     }
 
 
-@router.post("/{group_id}/run", summary="立即执行执行分组")
-async def run_group(group_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, object]:
+@router.get("/{group_id}/run", response_model=GroupRunOut, summary="查询分组后台执行进度")
+async def get_group_run(
+    group_id: int, run_id: str, response: Response, db: AsyncSession = Depends(get_db),
+) -> GroupRunOut:
+    group = await db.get(ModuleGroup, group_id)
+    run = groups.group_run(group, run_id) if group is not None else None
+    if run is None:
+        raise HTTPException(status_code=404, detail="分组执行记录不存在或已过期")
+    response.headers["Cache-Control"] = "no-store"
+    return GroupRunOut.model_validate(run)
+
+
+@router.post(
+    "/{group_id}/run", summary="立即执行执行分组", response_model=dict[str, object],
+    responses={202: {"model": GroupRunOut, "description": "已启动或复用后台执行任务"}},
+)
+async def run_group(
+    group_id: int, response: Response, db: AsyncSession = Depends(get_db), *, background: bool = False,
+) -> dict[str, object]:
     group = await groups.get_group(db, group_id)
     if group.type != GROUP_TYPE_EXECUTION:
         raise HTTPException(status_code=400, detail="只有执行分组可以立即执行")
     try:
+        if background:
+            run = await groups.start_group_run(group)
+            response.status_code = 202
+            return GroupRunOut.model_validate(run).model_dump()
+        await db.close()  # The legacy synchronous call may wait for many minutes.
         result = await groups.execute_execution_group(
             group_id, notify=False, scheduled=False
         )

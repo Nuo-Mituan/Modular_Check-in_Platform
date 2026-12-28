@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from ..config import settings
 from ..scheduling import ScheduleError, parse_hhmm
@@ -10,8 +10,19 @@ from .push_time import business_date as business_date, cycle_id_for as cycle_id_
 
 __all__ = [
     "business_date", "cycle_id_for", "latest_trigger", "timeout_at",
-    "configured_timeout_at", "configure_daily_batch",
+    "configured_timeout_at", "configure_daily_batch", "serial_deadline",
 ]
+
+
+def serial_deadline(
+    scheduled_at: datetime, members: list[tuple[int, int]], max_interval: int, cutoff: datetime,
+) -> datetime:
+    """Each pair holds per-account seconds and account count for a serial member."""
+    seconds = sum(limit * count + max_interval * (count - 1) for limit, count in members)
+    deadline = scheduled_at.astimezone(timezone.utc) + timedelta(seconds=seconds)
+    if any(limit == 0 for limit, _ in members):
+        return max(deadline, cutoff)
+    return deadline
 
 
 def latest_trigger(times: list[datetime]) -> datetime | None:

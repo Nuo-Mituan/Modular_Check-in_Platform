@@ -113,6 +113,7 @@ async def meta() -> MetaOut:
         module_timeout=settings.module_timeout,
         account_interval_min_seconds=settings.account_interval_min_seconds,
         account_interval_max_seconds=settings.account_interval_max_seconds,
+        upload_max_mb=settings.upload_max_mb,
         log_retention_days=ring_log.get_retention_days(),
         repeat_cycles=[
             {"value": cycle, "label": CYCLE_LABELS[cycle]}

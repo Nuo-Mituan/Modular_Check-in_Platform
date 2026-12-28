@@ -1,47 +1,56 @@
-"""Bounded keyed asyncio.Lock registry.
-
-A plain ``dict[key, Lock]`` grows forever when keys are module ids, user ids or
-daily cycle ids.  This registry keeps a bounded LRU of *unlocked* locks and
-never evicts a held lock, so two callers can still never receive different
-locks for the same key while the first holder is active.
-"""
+"""One asyncio lock per live key, with bounded retention of idle locks."""
 
 from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from typing import Generic, Hashable, TypeVar
+from typing import Generic, Hashable, Literal, TypeVar
+from weakref import WeakValueDictionary
 
 K = TypeVar("K", bound=Hashable)
+
+
+class _KeyLock(asyncio.Lock):
+    """Pin a held lock even when the caller acquires it without saving a reference."""
+
+    def __init__(self, held: set[asyncio.Lock]) -> None:
+        super().__init__()
+        self._held = held
+
+    async def acquire(self) -> Literal[True]:
+        await super().acquire()
+        self._held.add(self)
+        return True
+
+    def release(self) -> None:
+        super().release()
+        self._held.discard(self)
 
 
 class KeyLockRegistry(Generic[K]):
     def __init__(self, max_unlocked: int = 256) -> None:
         self._max_unlocked = max(16, int(max_unlocked))
-        self._locks: OrderedDict[K, asyncio.Lock] = OrderedDict()
+        self._held: set[asyncio.Lock] = set()
+        # A borrower or suspended acquire() keeps its lock alive, including
+        # during the unlocked interval between release and waiter wake-up.
+        self._live: WeakValueDictionary[K, asyncio.Lock] = WeakValueDictionary()
+        self._recent: OrderedDict[K, asyncio.Lock] = OrderedDict()
 
     def get(self, key: K) -> asyncio.Lock:
-        lock = self._locks.get(key)
+        lock = self._live.get(key)
         if lock is None:
-            lock = asyncio.Lock()
-            self._locks[key] = lock
-        else:
-            self._locks.move_to_end(key)
-        self._prune()
+            lock = _KeyLock(self._held)
+            self._live[key] = lock
+        self._recent[key] = lock
+        self._recent.move_to_end(key)
+        # Only drop cache references. Held, waiting and borrowed locks remain
+        # discoverable through _live even when they outnumber the cache slots.
+        while self._recent and len(self._live) > self._max_unlocked:
+            self._recent.popitem(last=False)
         return lock
 
-    def _prune(self) -> None:
-        if len(self._locks) <= self._max_unlocked:
-            return
-        for key, lock in list(self._locks.items()):
-            if len(self._locks) <= self._max_unlocked:
-                return
-            if lock.locked():
-                continue
-            self._locks.pop(key, None)
-
     def size(self) -> int:
-        return len(self._locks)
+        return len(self._live)
 
-    def values(self):
-        return self._locks.values()
+    def values(self) -> tuple[asyncio.Lock, ...]:
+        return tuple(self._live.values())

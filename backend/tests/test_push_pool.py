@@ -98,6 +98,7 @@ async def isolated_push_batches() -> AsyncIterator[None]:
     await _disable_pool_modules()
     yield
     await _clear_push_state()
+    await _disable_pool_modules()
 
 
 @pytest.fixture
@@ -1452,7 +1453,7 @@ async def test_refresh_unified_plan_replans_and_reschedules(monkeypatch) -> None
 
 
 @pytest.mark.asyncio
-async def test_settings_refresh_recomputes_batch_timeout() -> None:
+async def test_settings_refresh_recomputes_batch_timeout(isolated_push_batches) -> None:
     from datetime import time
 
     from app.models import ModuleSchedule

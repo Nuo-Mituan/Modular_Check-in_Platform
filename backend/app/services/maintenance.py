@@ -7,12 +7,14 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..database import SessionLocal
 from ..models import (
     STATUS_FAILED,
     STATUS_RUNNING,
+    TRIGGER_RETRY,
     ExecutionLog,
     Module,
     PushBatch,
@@ -20,6 +22,7 @@ from ..models import (
     PushRecord,
 )
 from ..timeutils import utcnow
+from .module_retries import restore_claimed_retry
 from .ring_log import ring_log
 
 logger = logging.getLogger(__name__)
@@ -70,6 +73,12 @@ async def mark_stale_running_logs() -> int:
             .scalars()
             .all()
         )
+        # Recover only an unfinished retry matching the latest module start.
+        # Commit its new due time atomically with the interruption record.
+        by_id = {module.id: module for module in modules}
+        for row in rows:
+            if row.trigger == TRIGGER_RETRY and row.module_id in by_id:
+                await restore_claimed_retry(db, by_id[row.module_id], row, now)
         for module in modules:
             module.last_status = STATUS_FAILED
             module.last_message = "服务重启，执行被中断"
@@ -138,8 +147,11 @@ async def _purge_push_tables(cutoff: datetime) -> None:
         await db.execute(delete(PushRecord).where(PushRecord.created_at < cutoff))
         await db.execute(delete(PushBatch).where(PushBatch.created_at < cutoff))
         await db.commit()
-    from .push_outbox import cleanup_dead_outbox
+    from .push_outbox import cleanup_dead_outbox, cleanup_processed_outbox
 
+    removed = await cleanup_processed_outbox(cutoff)
+    if removed:
+        logger.info("清理过期推送审计回执 %s 条", removed)
     await cleanup_dead_outbox()
 
 
@@ -172,19 +184,36 @@ async def purge_old_logs(days: int | None = None) -> tuple[int, int]:
     return rows_removed, files_removed
 
 
+async def delete_execution_history(
+    db: AsyncSession, module_id: int | None = None, *, include_running: bool = False,
+) -> int:
+    """Delete a fixed snapshot in the caller's transaction, before other writes."""
+    stmt = select(ExecutionLog.id)
+    if module_id is not None:
+        stmt = stmt.where(ExecutionLog.module_id == module_id)
+    if not include_running:
+        stmt = stmt.where(ExecutionLog.status != STATUS_RUNNING)
+    ids = list((await db.execute(stmt)).scalars())
+    if not ids:
+        return 0
+
+    # The ring writer has its own SQLite connection. Never wait for it after
+    # acquiring the transaction's write lock, even between delete batches.
+    await ring_log.flush_async()
+    removed = 0
+    for start in range(0, len(ids), _BATCH):
+        batch = ids[start : start + _BATCH]
+        await ring_log.delete_execution_bodies(db, batch)
+        result = await db.execute(delete(ExecutionLog).where(ExecutionLog.id.in_(batch)))
+        removed += result.rowcount or 0
+    return removed
+
+
 async def purge_all_logs(module_id: int | None = None) -> int:
     async with SessionLocal() as db:
-        condition = ExecutionLog.id.is_not(None)
-        if module_id is not None:
-            condition = ExecutionLog.module_id == module_id
-        ids = list(
-            (await db.execute(select(ExecutionLog.id).where(condition))).scalars()
-        )
-        if ids:
-            await asyncio.to_thread(ring_log.delete_execution_ids, ids)
-        result = await db.execute(delete(ExecutionLog).where(condition))
+        removed = await delete_execution_history(db, module_id, include_running=True)
         await db.commit()
-        return result.rowcount or 0
+        return removed
 
 
 def remove_empty_log_dirs() -> None:

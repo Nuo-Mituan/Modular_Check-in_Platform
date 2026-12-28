@@ -41,6 +41,16 @@ SessionLocal = async_sessionmaker(
 )
 
 
+async def begin_sqlite_write(db: AsyncSession) -> None:
+    """Start a real outer transaction in sqlite3 legacy transaction mode."""
+    if not isinstance(db, AsyncSession) or db.get_bind().dialect.name != "sqlite":
+        return
+    connection = await db.connection()
+    raw = await connection.get_raw_connection()
+    if not raw.driver_connection.in_transaction:
+        await connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
 def _enable_sqlite_wal() -> None:
     """WAL greatly improves read/write concurrency for this small SQLite app."""
     if not settings.sqlalchemy_url.startswith("sqlite"):

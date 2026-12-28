@@ -9,6 +9,9 @@ A module is a directory inside MODULES_DIR containing:
 from __future__ import annotations
 
 import asyncio
+import builtins
+import importlib.abc
+import importlib.machinery
 import importlib.util
 import os
 import json
@@ -22,7 +25,8 @@ import time
 import traceback
 import uuid
 from dataclasses import dataclass, field
-from typing import Callable
+from collections.abc import Awaitable, Callable
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal
@@ -33,6 +37,7 @@ from sqlalchemy import event as sa_event, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import settings
+from .database import begin_sqlite_write
 from .core.metrics import merge_providers
 from .services.remote_url import RemoteUrlError, normalize_remote_url
 from .services.icon_policy import IconPolicyError, validate_data_uri
@@ -420,37 +425,46 @@ def _module_field_values(config: ModuleConfig) -> dict[str, Any]:
     }
 
 
+class _DirectoryConflict(ModuleError):
+    """Multiple rows claim a directory. None may adopt the other's configuration."""
+
+    def __init__(self, key: str, owners: list[Module]) -> None:
+        self.owners = owners
+        keys = ", ".join(row.key for row in owners)
+        super().__init__(f"物理目录 {key} 归属冲突，关联多个模块：{keys}，请核对目录映射")
+
+
 async def _find_existing_module(
     db: AsyncSession,
     key: str,
-    config: ModuleConfig,
+    config: ModuleConfig | None,
 ) -> Module | None:
-    """Find a row by scanned key, then by explicit legacy_key.
-
-    ``config`` comes from the scanned physical directory's config.json.
-    The legacy lookup only accepts a row whose directory_name is still NULL,
-    so a mapped directory is never silently rebound.
-
-    Concurrency notes:
-        This function assumes the caller holds a database transaction with
-        at least READ COMMITTED isolation. Concurrent module uploads that
-        modify directory_name during a sync_modules scan may cause transient
-        conflicts; the calling code's directory_name unique index will catch
-        duplicates at the DB level.
-    """
-    row = await db.scalar(select(Module).where(Module.key == key))
-    if row is None and config.directory_name and config.legacy_key:
-        # Only reject self-reference here. Other scanned directories are
-        # protected by the DB unique directory index and conflict checks.
-        if config.legacy_key == key:
-            return None
-        row = await db.scalar(
-            select(Module).where(
-                Module.key == config.legacy_key,
-                Module.directory_name.is_(None),
-            )
+    """Resolve the scanned physical directory even if its manifest is unreadable."""
+    candidates = (
+        await db.scalars(
+            select(Module)
+            .where((Module.directory_name == key) | (Module.key == key))
+            .order_by(Module.id)
         )
-    return row
+    ).all()
+    owners = [row for row in candidates if (row.directory_name or row.key) == key]
+    if len(owners) > 1:
+        raise _DirectoryConflict(key, owners)
+    if owners:
+        return owners[0]
+    if candidates:
+        # A stale copy in the original API-key directory must not override
+        # the installation now living at a different path.
+        raise ModuleError(f"模块标识 {key} 已绑定其他物理目录，无法复用")
+
+    if not config or not config.directory_name or not config.legacy_key or config.legacy_key == key:
+        return None
+    legacy = await db.scalar(select(Module).where(Module.key == config.legacy_key))
+    if legacy is None or (legacy.directory_name or legacy.key) != legacy.key:
+        return None
+    if await asyncio.to_thread((settings.modules_dir / legacy.key).exists):
+        raise ModuleError(f"旧模块目录 {legacy.key} 仍存在，无法迁移到 {key}")
+    return legacy
 
 
 # Fields whose None value means "keep the database value". Adding a new
@@ -513,11 +527,20 @@ async def _create_or_get_module(
     if existing is not None:
         return existing
 
-    row = _create_module_from_config(db, key, config)
+    # Without an outer BEGIN, RELEASE of the first savepoint commits the row.
+    await begin_sqlite_write(db)
+
+    # begin_nested() flushes any pending outer work before opening the
+    # savepoint. Only the module INSERT belongs to this conflict handler.
+    inserting = False
     try:
         async with db.begin_nested():
+            inserting = True
+            row = _create_module_from_config(db, key, config)
             await db.flush()
     except IntegrityError:
+        if not inserting:
+            raise
         logger.warning("模块 %s 并发创建冲突，尝试复用已有记录", key)
         await asyncio.sleep(_CONCURRENT_RETRY_DELAY)
         try:
@@ -1172,24 +1195,30 @@ def get_stripe_contention_stats() -> dict[str, int | float]:
     }
 
 
-async def sync_modules(db: AsyncSession) -> SyncResult:
+_BeforeScanCommit = Callable[[AsyncSession], Awaitable[None]]
+
+
+async def sync_modules(
+    db: AsyncSession, *, before_commit: _BeforeScanCommit | None = None,
+) -> SyncResult:
     """Reconcile modules directory with DB; soft-mark missing directories.
 
-    Different module keys may proceed concurrently via striped locks. If the
+    SQLite serializes writers before the per-directory striped locks. If the
     provided session becomes unusable, a fresh session is created and committed
     internally. The caller should not attempt to commit the original session
     after a successful return. After return with session_rebuilt=True, the
     original db parameter MUST be treated as invalid and closed by the caller.
     """
+    scan = partial(_sync_modules_locked, before_commit=before_commit) if before_commit else _sync_modules_locked
     try:
-        return await _sync_modules_locked(db)
+        return await scan(db)
     except ModuleSessionError:
         logger.warning("扫描 Session 已损坏，使用新 Session 重试整批一次")
         from .database import SessionLocal
 
         try:
             async with SessionLocal() as fresh_db:
-                result = await _sync_modules_locked(fresh_db)
+                result = await scan(fresh_db)
                 # Defensive commit: _sync_modules_locked already commits
                 # internally, but this preserves durability if it changes.
                 await fresh_db.commit()
@@ -1202,48 +1231,103 @@ async def sync_modules(db: AsyncSession) -> SyncResult:
             ) from retry_exc
 
 
-async def _sync_modules_locked(db: AsyncSession) -> SyncResult:
+def _record_scan_error(
+    result: SyncResult,
+    seen: set[str],
+    key: str,
+    error: str,
+    row: Module | None = None,
+) -> None:
+    if row is not None:
+        row.load_error = error
+        key = row.key
+        seen.add(key)
+    result.invalid.append((key, error))
+
+
+async def _sync_scanned_module(
+    db: AsyncSession,
+    item: ScannedModule,
+    result: SyncResult,
+    seen: set[str],
+    legacy_claims: dict[str, list[str]],
+) -> None:
+    config, error = item.config, item.error
+    if config and config.directory_name and config.directory_name != item.key:
+        error = f"directory_name={config.directory_name} 与实际目录 {item.key} 不一致"
+        config = None
+    try:
+        row = await _find_existing_module(db, item.key, config)
+    except _DirectoryConflict as conflict:
+        for owner in conflict.owners:
+            _record_scan_error(result, seen, item.key, str(conflict), owner)
+        return
+    except ModuleError as exc:
+        _record_scan_error(result, seen, item.key, str(exc))
+        return
+
+    if config is None:
+        _record_scan_error(result, seen, item.key, error or "模块配置无效", row)
+        return
+    if row is not None and (row.directory_name or row.key) != item.key:
+        # Never let alphabetical scan order decide a contested migration.
+        claims = legacy_claims.get(row.key, [])
+        if len(claims) > 1:
+            if row.key not in seen:
+                error = f"legacy_key={row.key} 归属冲突，多个目录申请迁移：{', '.join(claims)}"
+                _record_scan_error(result, seen, item.key, error, row)
+            return
+    if row is None:
+        try:
+            row = await _create_or_get_module(db, item.key, config)
+        except ModuleError as exc:
+            logger.error("模块 %s 同步创建失败：%s", item.key, exc)
+            _record_scan_error(result, seen, item.key, str(exc))
+            try:
+                await db.execute(text("SELECT 1"))
+            except Exception as health_exc:
+                # The failed scan may still own SQLite's writer lock. Discard
+                # its connection before retrying the entire scan in a new session.
+                await db.invalidate()
+                raise ModuleSessionError(f"模块 {item.key} 冲突后 Session 不可用") from health_exc
+            return
+        result.added += 1
+    else:
+        error = _update_module_from_config(row, config)
+        if error:
+            _record_scan_error(result, seen, item.key, error, row)
+            return
+        result.updated += 1
+    seen.add(row.key)
+    result.modules.append(row)
+
+
+async def _sync_modules_locked(
+    db: AsyncSession, *, before_commit: _BeforeScanCommit | None = None,
+) -> SyncResult:
     scanned = await asyncio.to_thread(scan_modules)
     result = SyncResult()
     seen: set[str] = set()
+    legacy_claims: dict[str, list[str]] = {}
     for item in scanned:
-        seen.add(item.key)
-        if item.config is None:
-            result.invalid.append((item.key, item.error or "模块配置无效"))
-            continue
         config = item.config
-        if config.directory_name and config.directory_name != item.key and not config.legacy_key:
-            result.invalid.append((
-                item.key,
-                f"目录名与 key 不一致，请补 legacy_key={item.key} "
-                f"或执行 python -m app.migrate_modules --map {item.key}={config.directory_name}",
-            ))
-        lock = await _get_key_lock(item.key)
-        async with lock:
-            row = await _find_existing_module(db, item.key, config)
-            if row is None:
-                try:
-                    row = await _create_or_get_module(db, item.key, config)
-                except ModuleError as exc:
-                    logger.error("模块 %s 同步创建失败：%s", item.key, exc)
-                    result.invalid.append((item.key, str(exc)))
-                    try:
-                        await db.execute(text("SELECT 1"))
-                    except Exception as health_exc:
-                        raise ModuleSessionError(
-                            f"模块 {item.key} 冲突后 Session 不可用"
-                        ) from health_exc
-                    continue
-                result.added += 1
-            else:
-                error = _update_module_from_config(row, config)
-                if error:
-                    result.invalid.append((item.key, error))
-                    continue
-                result.updated += 1
-            seen.add(row.key)
-            result.modules.append(row)
+        if config and config.directory_name == item.key and config.legacy_key:
+            legacy_claims.setdefault(config.legacy_key, []).append(item.key)
+    # Keep file discovery outside the transaction. Acquiring a stripe before
+    # SQLite's writer slot could block a previous writer on its next directory.
+    await begin_sqlite_write(db)
+    # Upload may already have read a module before another scan committed a
+    # rename. Flush local changes first, then reload only module rows on lookup.
+    await db.flush()
+    for cached in db.identity_map.values():
+        if isinstance(cached, Module):
+            db.expire(cached)
+    for item in scanned:
+        async with await _get_key_lock(item.key):
+            await _sync_scanned_module(db, item, result, seen, legacy_claims)
     await _mark_missing_modules(db, seen, result)
+    if before_commit is not None:
+        await before_commit(db)
     await db.commit()
     for row in result.modules:
         await db.refresh(row)
@@ -1498,7 +1582,45 @@ class LoadedRunner:
     module_dir: Path
     module: ModuleType
     run: Any
-    inserted_sys_path: bool = False
+
+
+class _RunnerSource(importlib.machinery.SourceFileLoader):
+    def exec_module(self, module: ModuleType) -> None:
+        package = sys.modules[module.__name__.partition(".")[0]]
+        module.__dict__["__builtins__"] = package.__dict__["__builtins__"]
+        super().exec_module(module)
+
+
+class _RunnerImports(importlib.abc.MetaPathFinder):
+    """Resolve legacy 'import helpers' within this unique package, including siblings."""
+
+    def __init__(self, package: str, directory: Path) -> None:
+        self.package = package
+        self.local = {
+            path.stem if path.suffix == ".py" else path.name
+            for path in directory.iterdir() if path.suffix == ".py" or path.is_dir()
+        }
+
+    def find_spec(self, fullname, path=None, target=None):
+        if not fullname.startswith(self.package + "."):
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
+        if spec and isinstance(spec.loader, importlib.machinery.SourceFileLoader):
+            spec.loader = _RunnerSource(fullname, spec.loader.path)
+        return spec
+
+    def local_import(self, name, globals=None, locals=None, fromlist=(), level=0):
+        root = name.partition(".")[0]
+        if level or root not in self.local:
+            return builtins.__import__(name, globals, locals, fromlist, level)
+        imported = builtins.__import__(f"{self.package}.{name}", globals, locals, fromlist)
+        return imported if fromlist else sys.modules[f"{self.package}.{root}"]
+
+
+def _discard_package(package: str) -> None:
+    for name in tuple(sys.modules):
+        if name == package or name.startswith(package + "."):
+            sys.modules.pop(name, None)
 
 
 def load_runner(key: str, directory_name: str | None = None) -> LoadedRunner:
@@ -1515,12 +1637,11 @@ def load_runner(key: str, directory_name: str | None = None) -> LoadedRunner:
         raise ModuleConfigError("模块缺少 main.py")
 
     package_name = f"_checkin_pkg_{re.sub(r'[^A-Za-z0-9_]', '_', key)}_{uuid.uuid4().hex}"
-    inserted_sys_path = str(module_dir) not in sys.path
+    imports = _RunnerImports(package_name, module_dir)
+    # Each finder only handles its own UUID. Neither the global search path nor
+    # an existing top-level module is changed, even while import code blocks.
+    sys.meta_path.insert(0, imports)
     try:
-        if inserted_sys_path:
-            # Scope the path to module import only; runtime imports must use
-            # relative imports so concurrent modules cannot shadow each other.
-            sys.path.insert(0, str(module_dir))
         spec = importlib.util.spec_from_file_location(
             package_name,
             main_path,
@@ -1529,6 +1650,7 @@ def load_runner(key: str, directory_name: str | None = None) -> LoadedRunner:
         if spec is None or spec.loader is None:
             raise ModuleConfigError("无法加载 main.py")
         module = importlib.util.module_from_spec(spec)
+        module.__dict__["__builtins__"] = dict(vars(builtins), __import__=imports.local_import)
         sys.modules[package_name] = module
         spec.loader.exec_module(module)
         run = getattr(module, "run", None)
@@ -1541,30 +1663,43 @@ def load_runner(key: str, directory_name: str | None = None) -> LoadedRunner:
             module_dir=module_dir,
             module=module,
             run=run,
-            inserted_sys_path=False,
         )
-    except Exception:
-        for loaded_name in list(sys.modules):
-            if loaded_name == package_name or loaded_name.startswith(package_name + "."):
-                sys.modules.pop(loaded_name, None)
+    except BaseException:
+        _discard_package(package_name)
         raise
     finally:
-        if inserted_sys_path:
-            try:
-                sys.path.remove(str(module_dir))
-            except ValueError:
-                pass
+        sys.meta_path.remove(imports)
 
 
 def unload_runner(runner: LoadedRunner) -> None:
-    for name in list(sys.modules):
-        if name == runner.name or name.startswith(runner.name + "."):
-            sys.modules.pop(name, None)
-    if runner.inserted_sys_path:
-        try:
-            sys.path.remove(str(runner.module_dir))
-        except ValueError:
-            pass
+    _discard_package(runner.name)
+
+
+async def load_runner_async(key: str, directory_name: str | None = None) -> LoadedRunner:
+    """Hand off ownership once, even if cancellation races the worker's return."""
+    guard = threading.Lock()
+    abandoned = False
+    loaded: LoadedRunner | None = None
+
+    def load() -> LoadedRunner:
+        nonlocal loaded
+        runner = load_runner(key, directory_name)
+        with guard:
+            if not abandoned:
+                loaded = runner
+                return runner
+        unload_runner(runner)
+        return runner
+
+    try:
+        return await asyncio.to_thread(load)
+    except asyncio.CancelledError:
+        with guard:
+            abandoned = True
+            late = loaded
+        if late is not None:
+            unload_runner(late)
+        raise
 
 
 def describe_runner_import_error(exc: BaseException) -> str:

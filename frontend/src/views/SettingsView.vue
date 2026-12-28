@@ -719,7 +719,7 @@ async function testPush() {
 async function saveChromeVersion() {
   try {
     const result = await chromeStore.update(chromeVersion.value)
-    chromeVersion.value = Number(result.chrome_major_version)
+    chromeVersion.value = chromeStore.chromeMajorVersion
     if (result.failed_module_ids?.length) {
       ElMessage.warning(
         `Chrome 版本已保存，但 ${result.failed_module_ids.length} 个模块同步失败，请检查模块参数`,
@@ -736,7 +736,8 @@ onMounted(async () => {
   loading.value = true
   await Promise.all([loadPushConfig(), loadLogSettings()])
   try {
-    chromeVersion.value = await chromeStore.load(true)
+    await chromeStore.load(true)
+    chromeVersion.value = chromeStore.chromeMajorVersion
     if (chromeStore.degraded) {
       ElMessage.warning('全局 Chrome 版本配置已损坏，当前使用默认值 156，请重新保存')
     }

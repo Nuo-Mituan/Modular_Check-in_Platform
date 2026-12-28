@@ -10,6 +10,7 @@ from sqlalchemy import select
 from app.database import SessionLocal, init_db
 from app.models import ExecutionLog, Module, ModuleGroup, ModuleGroupMember, ModuleGroupSchedule
 from app.services import execution, module_groups as groups
+from app.services.schedules import ScheduleIdentity
 
 
 def _module(name: str, *, unified: bool = False) -> Module:
@@ -38,22 +39,22 @@ async def _add(*modules: Module) -> list[int]:
         return [module.id for module in modules]
 
 
-async def _add_pending_schedule(group_id: int) -> None:
+async def _add_pending_schedule(group_id: int, *, due: bool = False) -> ScheduleIdentity:
     from datetime import date, datetime, timedelta, timezone
 
     from app.services.push_plan import cycle_id_for
 
     day = date.fromisoformat(cycle_id_for())
     async with SessionLocal() as db:
-        db.add(
-            ModuleGroupSchedule(
-                group_id=group_id,
-                period_start=day,
-                scheduled_at=datetime.now(timezone.utc) + timedelta(minutes=30),
-                status="pending",
-            )
+        row = ModuleGroupSchedule(
+            group_id=group_id,
+            period_start=day,
+            scheduled_at=datetime.now(timezone.utc) + timedelta(minutes=0 if due else 30),
+            status="pending",
         )
+        db.add(row)
         await db.commit()
+        return ScheduleIdentity.of(row)
 
 
 @pytest.fixture(autouse=True)
@@ -69,6 +70,8 @@ async def _cleanup_groups_after_test():
         await db.execute(delete(ModuleGroupSchedule))
         await db.execute(delete(ModuleGroupMember))
         await db.execute(delete(ModuleGroup))
+        group_modules = select(Module.id).where(Module.key.like("group-%"))
+        await db.execute(delete(ExecutionLog).where(ExecutionLog.module_id.in_(group_modules)))
         await db.execute(delete(Module).where(Module.key.like("group-%")))
         await db.commit()
 
@@ -146,7 +149,8 @@ async def test_execution_group_stops_after_first_failure(monkeypatch) -> None:
             return log.id
 
     monkeypatch.setattr(execution, "run_scheduled", fake_run)
-    result = await groups.execute_execution_group(group_id)
+    plan = await _add_pending_schedule(group_id, due=True)
+    result = await groups.execute_execution_group(group_id, plan=plan)
     assert order == [a_id, b_id]
     assert result == {"success": 1, "failed": 2}
     async with SessionLocal() as db:
@@ -245,7 +249,8 @@ async def test_group_independent_push_uses_group_result_and_full_rate(monkeypatc
 
     monkeypatch.setattr(execution, "run_scheduled", fake_run)
     monkeypatch.setattr(push_service, "send_independent_group", fake_send)
-    result = await groups.execute_execution_group(group_id)
+    plan = await _add_pending_schedule(group_id, due=True)
+    result = await groups.execute_execution_group(group_id, plan=plan)
     assert result == {"success": 1, "failed": 2}
     assert captured["message"] == "日报执行组执行失败，成功率33%"
     assert "失败 2/3" in str(captured["details"])
@@ -330,6 +335,7 @@ async def test_group_schedule_is_persisted_and_manual_run_does_not_skip() -> Non
         group_id = group.id
     scheduler_service.start()
     try:
+        assert scheduler_service.scheduler is not None
         assert await scheduler_service.refresh_group(group_id) is True
         job = scheduler_service.scheduler.get_job(f"group:{group_id}:exec")
         assert job is not None
@@ -357,7 +363,7 @@ async def test_group_schedule_is_persisted_and_manual_run_does_not_skip() -> Non
 
 @pytest.mark.asyncio
 async def test_removed_group_member_placeholder_does_not_break_batch() -> None:
-    from app.models import PushBatch, PushPool
+    from app.models import PushPool
     from app.services.push_pool import ensure_batch
     from app.services.push_plan import cycle_id_for
 
@@ -443,7 +449,6 @@ async def test_group_execution_lock_rejects_concurrent_manual_run() -> None:
             await groups.execute_execution_group(group_id, notify=False, scheduled=False)
     finally:
         lock.release()
-        groups._group_locks.pop(group_id, None)
 
 
 @pytest.mark.asyncio
@@ -465,9 +470,9 @@ async def test_group_description_module_ids_and_regenerate_schedule() -> None:
         summary = await groups.group_summary(db, group)
         assert summary["description"] == "初始简介"
         assert summary["module_ids"] == [module_id]
-        from app.routers.modules import _execution_group_info
+        from app.services.module_query_service import execution_group_info
 
-        assert (await _execution_group_info(db)).get(module_id) == (
+        assert (await execution_group_info(db)).get(module_id) == (
             group_id,
             group.name,
         )
@@ -537,12 +542,11 @@ async def test_delete_and_regenerate_reject_while_group_lock_held() -> None:
             await groups.regenerate_group_schedule(group_id)
     finally:
         lock.release()
-        groups._group_locks.pop(group_id, None)
 
 
 @pytest.mark.asyncio
 async def test_scheduled_run_marks_only_captured_schedule(monkeypatch) -> None:
-    from datetime import date, datetime, timedelta, timezone
+    from datetime import date, datetime, timezone
 
     await init_db()
     module = _module("Capture Schedule")
@@ -585,7 +589,10 @@ async def test_scheduled_run_marks_only_captured_schedule(monkeypatch) -> None:
             return log.id
 
     monkeypatch.setattr(execution, "run_scheduled", fake_run)
-    await groups.execute_execution_group(group_id, scheduled=True)
+    from freezegun import freeze_time
+
+    with freeze_time(original.scheduled_at, real_asyncio=True):
+        await groups.execute_execution_group(group_id, scheduled=True, plan=ScheduleIdentity.of(original))
     async with SessionLocal() as db:
         rows = list(
             (
@@ -613,6 +620,7 @@ async def test_refresh_group_skips_while_execution_is_active() -> None:
     try:
         groups._executing_groups.add(group_id)
         assert await scheduler_service.refresh_group(group_id) is False
+        assert scheduler_service.scheduler is not None
         assert scheduler_service.scheduler.get_job(f"group:{group_id}:exec") is None
     finally:
         groups._executing_groups.discard(group_id)
@@ -801,7 +809,7 @@ async def test_group_without_pending_schedule_not_in_batch() -> None:
 
 
 @pytest.mark.asyncio
-async def test_scheduled_group_unified_push_keeps_pending_schedule_until_recorded(monkeypatch) -> None:
+async def test_scheduled_group_unified_push_keeps_claim_until_recorded(monkeypatch) -> None:
     from app.models import PushPool
     from app.services import push_pool
     from app.services.push_plan import cycle_id_for
@@ -816,7 +824,7 @@ async def test_scheduled_group_unified_push_keeps_pending_schedule_until_recorde
         )
         group_id = group.id
         await groups.add_module(db, group_id, module_id)
-    await _add_pending_schedule(group_id)
+    plan = await _add_pending_schedule(group_id, due=True)
     cycle = cycle_id_for()
     await push_pool.ensure_batch(cycle)
 
@@ -839,7 +847,7 @@ async def test_scheduled_group_unified_push_keeps_pending_schedule_until_recorde
 
     monkeypatch.setattr(execution, "run_scheduled", fake_run)
     monkeypatch.setattr(push_pool, "_flush_early_if_complete", no_flush)
-    await groups.execute_execution_group(group_id, scheduled=True, notify=True)
+    await groups.execute_execution_group(group_id, scheduled=True, notify=True, plan=plan)
     async with SessionLocal() as db:
         row = await db.scalar(select(PushPool).where(PushPool.group_id == group_id))
         assert row is not None and row.status == "success"
@@ -935,7 +943,7 @@ async def test_empty_group_scheduled_run_is_skipped() -> None:
             push_unified=True,
         )
         group_id = group.id
-    await _add_pending_schedule(group_id)
+    plan = await _add_pending_schedule(group_id, due=True)
     async with SessionLocal() as db:
         original = await db.scalar(
             select(ModuleGroupSchedule).where(
@@ -947,7 +955,7 @@ async def test_empty_group_scheduled_run_is_skipped() -> None:
         schedule_id = original.id
 
     result = await groups.execute_execution_group(
-        group_id, scheduled=True, notify=True
+        group_id, scheduled=True, notify=True, plan=plan
     )
     assert result == {"success": 0, "failed": 0}
 
@@ -1263,7 +1271,6 @@ async def test_delete_module_rejected_while_group_is_running() -> None:
             assert exc.value.status_code == 409
     finally:
         lock.release()
-        groups._group_locks.pop(group_id, None)
     async with SessionLocal() as db:
         assert await db.get(Module, module_id) is not None
 
@@ -1310,7 +1317,7 @@ async def test_group_next_schedule_waits_for_daily_005_plan(monkeypatch) -> None
     from app.services.scheduler import scheduler_service
 
     await init_db()
-    with freeze_time("2099-12-20 10:00:01+08:00"):
+    with freeze_time("2099-12-20 10:00:01+08:00", real_asyncio=True) as frozen:
         module = _module("Group Plan Refresh")
         (module_id,) = await _add(module)
         async with SessionLocal() as db:
@@ -1351,8 +1358,10 @@ async def test_group_next_schedule_waits_for_daily_005_plan(monkeypatch) -> None
             assert (plan_local.hour, plan_local.minute) == (0, 5)
             assert plan_local.date().isoformat() == "2099-12-21"
 
+            scheduler.pause()
+            frozen.move_to(exec_job.trigger.run_date)
             await groups.execute_execution_group(
-                group_id, scheduled=True, notify=False
+                group_id, scheduled=True, notify=False, plan=exec_job.args[1]
             )
             async with SessionLocal() as db:
                 rows = list(
@@ -1507,6 +1516,7 @@ async def test_group_plan_callback_failure_schedules_retry(monkeypatch) -> None:
 
             monkeypatch.setattr(scheduler_service, "refresh_group", fail)
             await scheduler_service._plan_group(group_id)
+            assert scheduler_service.scheduler is not None
             job = scheduler_service.scheduler.get_job(
                 f"group:{group_id}:plan"
             )

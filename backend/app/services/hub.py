@@ -15,13 +15,35 @@ logger = logging.getLogger(__name__)
 _KEEP_FINISHED_SECONDS = 120
 
 
+class StreamQueue(asyncio.Queue[tuple[str, object]]):
+    """One subscriber's bounded queue, accessed on the hub's event loop."""
+
+    def __init__(self) -> None:
+        super().__init__(maxsize=settings.sse_queue_max)
+        self.replay_required = False
+        self._terminated = False
+
+    def offer(self, item: tuple[str, object]) -> bool:
+        """Keep the newest event and report an actual chunk eviction."""
+        # A worker may have captured this queue before finish() or abort().
+        if self._terminated:
+            return False
+        dropped = self.full()
+        if dropped:
+            self.get_nowait()
+            self.replay_required = True
+        self.put_nowait(item)
+        self._terminated = item[0] in ("done", "abort")
+        return dropped
+
+
 @dataclass
 class HubState:
     buffer: list[str] = field(default_factory=list)
     size: int = 0
     last_seq: int = 0
     last_event_at: float = 0.0
-    subscribers: set[asyncio.Queue] = field(default_factory=set)
+    subscribers: set[StreamQueue] = field(default_factory=set)
     finished: bool = False
     status: str | None = None
     message: str | None = None
@@ -32,7 +54,7 @@ class HubState:
 class Subscription:
     snapshot: str
     last_seq: int
-    queue: asyncio.Queue | None
+    queue: StreamQueue | None
     finished: bool
     status: str | None = None
     message: str | None = None
@@ -73,6 +95,9 @@ class ExecutionHub:
 
     def begin(self, log_id: int) -> None:
         with self._lock:
+            previous = self._states.get(log_id)
+            if previous is not None and previous.cleanup_handle is not None:
+                previous.cleanup_handle.cancel()
             self._states[log_id] = HubState()
 
     def publish(self, log_id: int, text: str, seq: int = 0) -> None:
@@ -111,7 +136,7 @@ class ExecutionHub:
             loop = self.loop
             if loop is not None and loop.is_running():
                 state.cleanup_handle = loop.call_later(
-                    _KEEP_FINISHED_SECONDS, self._cleanup, log_id
+                    _KEEP_FINISHED_SECONDS, self._cleanup, log_id, state
                 )
         payload = {
             "status": status,
@@ -121,8 +146,19 @@ class ExecutionHub:
         for queue in queues:
             self._dispatch(queue, ("done", payload))
 
+    def abort(self, log_id: int) -> None:
+        """Disconnect subscribers without inventing a terminal business result."""
+        with self._lock:
+            state = self._states.get(log_id)
+            if state is None or state.finished:
+                return
+            del self._states[log_id]
+            queues = list(state.subscribers)
+        for queue in queues:
+            self._dispatch(queue, ("abort", None))
+
     def subscribe(self, log_id: int) -> Subscription:
-        queue: asyncio.Queue = asyncio.Queue(maxsize=settings.sse_queue_max)
+        queue = StreamQueue()
         with self._lock:
             state = self._states.get(log_id)
             if state is None:
@@ -147,7 +183,7 @@ class ExecutionHub:
             finished=False,
         )
 
-    def unsubscribe(self, log_id: int, queue: asyncio.Queue | None) -> None:
+    def unsubscribe(self, log_id: int, queue: StreamQueue | None) -> None:
         if queue is None:
             return
         with self._lock:
@@ -196,29 +232,22 @@ class ExecutionHub:
         with self._lock:
             log_ids = list(self._states.keys())
         for log_id in log_ids:
-            self.finish(log_id, "failed", "服务正在关闭，执行流已断开", None)
+            self.abort(log_id)
 
-    def _cleanup(self, log_id: int) -> None:
+    def _cleanup(self, log_id: int, expected: HubState) -> None:
         with self._lock:
-            state = self._states.pop(log_id, None)
-            queues = list(state.subscribers) if state else []
-        for queue in queues:
-            queue.put_nowait(("done", {"status": "failed", "message": "日志流已关闭"}))
+            if self._states.get(log_id) is not expected:
+                return
+            # finish() already queued the confirmed result, even for slow readers.
+            del self._states[log_id]
 
-    def _dispatch(self, queue: asyncio.Queue, item: tuple[str, object]) -> None:
+    def _dispatch(self, queue: StreamQueue, item: tuple[str, object]) -> None:
         def put() -> None:
-            try:
-                queue.put_nowait(item)
-            except asyncio.QueueFull:
+            if queue.offer(item):
                 with self._lock:
                     self._metrics["dropped_chunks"] = int(  # type: ignore[call-overload]  # TODO(v1.0.3): fix typing
                         self._metrics["dropped_chunks"]
                     ) + 1
-                try:
-                    queue.get_nowait()
-                    queue.put_nowait(item)
-                except (asyncio.QueueEmpty, asyncio.QueueFull):
-                    pass
 
         loop = self.loop
         if loop is not None and loop.is_running():

@@ -155,8 +155,20 @@ class ModuleGroupOut(BaseModel):
     updated_at: datetime
 
 
+class GroupRunOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    group_id: int
+    run_id: str
+    status: Literal["running", "completed", "failed", "cancelled"]
+    total: int
+    success: int
+    failed: int
+
+
 class ModuleGroupDetail(ModuleGroupOut):
     modules: list[ModuleOut] = Field(default_factory=list)
+    active_run: GroupRunOut | None = None
 
 
 class ModuleGroupCreate(BaseModel):
@@ -416,6 +428,7 @@ class MetaOut(BaseModel):
     )
     account_interval_min_seconds: int
     account_interval_max_seconds: int
+    upload_max_mb: int = Field(ge=1, description="模块 ZIP 上传上限，每 MB 为 1024 × 1024 字节")
     log_retention_days: int
     repeat_cycles: list[dict[str, str]]
     modules_dir: str

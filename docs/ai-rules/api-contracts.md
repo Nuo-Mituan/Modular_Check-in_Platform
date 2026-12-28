@@ -46,12 +46,33 @@
 | POST | /api/modules/schedule-preview | 是 | Body: SchedulePreviewRequest | SchedulePreviewResponse | 隐藏别名（include_in_schema=False） |
 | GET | /api/modules/{module_id} | 是 | Path: module_id (int) | ModuleDetail | 模块详情 |
 | PUT | /api/modules/{module_id} | 是 | Body: ModuleUpdateRequest | ModuleDetail | 更新配置 |
+| GET | /api/modules/{module_id}/chrome-sync | 是 | Path: module_id (int) | ChromeSyncOut | 读取模块 Chrome 同步状态 |
+| PUT | /api/modules/{module_id}/chrome-sync | 是 | Body: ChromeSyncUpdate | ChromeSyncOut | 设置模块 Chrome 同步开关 |
 | PATCH | /api/modules/{module_id}/enabled | 是 | Body: ToggleRequest | ModuleOut | 启用/禁用 |
 | POST | /api/modules/{module_id}/reveal-sensitive | 是 | Body: RevealSensitiveRequest | RevealSensitiveResponse | 二次验证查看敏感参数 |
 | POST | /api/modules/{module_id}/run | 是 | - | RunResponse | 手动执行 |
 | POST | /api/modules/{module_id}/test | 是（开发者模式） | - | RunResponse | 测试执行；非开发者返回 403 |
 | POST | /api/modules/{module_id}/schedule/regenerate | 是 | - | RegenerateScheduleResponse | 重新生成本期时间 |
 | DELETE | /api/modules/{module_id} | 是 | Path: module_id (int 或 key)；Query: delete_files | MessageResponse | 删除模块 |
+
+### 扫描、暂停与分组归属
+
+- 已识别模块的扫描错误以 API key 报告，并同步写入 `load_error`。扫描异常时保留 `enabled` 并撤销任务，修复重扫后仅恢复仍启用模块的有效计划。列表和详情不展示被挂起的待执行时间。
+- 列表与详情允许暂停加载异常的已启用模块。PATCH 暂停无需读取磁盘配置，禁用、取消待执行计划和删除重试一起提交。异常模块暂停后不能再次启用，直到文件修复并重扫成功。
+- `POST /api/groups/{group_id}/modules` 重复加到同组返回原组详情，已有其他执行分组时返回 HTTP 400。普通分组可多选。成员增删及分组删除遇到分组或模块锁忙时返回 HTTP 409。详见[分组契约](../API_CONTRACTS.md#模块分组)。
+
+### 模块删除与执行
+
+- `POST /api/groups/{group_id}/run` 默认同步返回 200。`?background=true` 返回 202 和 `GroupRunOut`，重复请求复用正在运行的任务。刷新从详情的 `active_run` 恢复，按 `GET /api/groups/{group_id}/run?run_id=…` 查询。只有 `completed` 才能用返回的统计更新页面。详见[手动执行与进度查询](../API_CONTRACTS.md#手动执行与进度查询)。
+- 模块目录和两类分组详情统一使用 `module_query_service` 的输出。计划按模块和本期执行日配对，普通分组也显示模块的实际执行分组归属。
+- 删除和执行启动互斥。模块正在执行、所属执行分组忙，或删除前复核发现模块身份或执行分组已经改变时，删除返回 HTTP 409。重复启动运行中的模块也返回 HTTP 409。
+- 删除事务同时清理执行记录和对应正文、计划、重试、分组关系及 `chrome_sync:{module_id}`。提交后才撤销调度并清理同步缓存。删除回滚时保留原记录和调度，重建同编号的模块默认关闭同步。
+
+### Chrome 同步
+
+- 模块开关 PUT 的请求体为 `{"enabled":true}` 或 `{"enabled":false}`。PUT 和 GET 都返回 `supported`、`enabled` 和可为空的 `chrome_version`。无历史设置时默认关闭，首次开启成功即返回 `enabled=true` 和写入的版本。
+- 支持同步的单账号模块开启后，普通保存沿用当前全局版本，其他参数按表单保存。关闭同步保留当前版本，允许手动编辑。开关只采用当前模块的已确认响应。
+- 全局版本保存成功后，客户端同步更新 `chrome_major_version` 对应的缓存值、`loaded` 和 `degraded`。保存完成前发出的旧读取不能回退缓存或设置页输入框。部分模块同步失败时，HTTP 207 仍表示全局值已保存，受影响模块见 `failed_module_ids`。
 
 ### 模块图标契约
 
@@ -116,6 +137,12 @@
 | POST | /api/push/drivers/{key}/rollback | 是 | Path: key；Body: DriverRollbackRequest | dict | 回滚驱动 |
 | DELETE | /api/push/drivers/{key} | 是 | Path: key | dict | 删除驱动 |
 
+`GET /api/push/records` 的筛选和展示共用同一组取值。`group_independent` 为分组独立推送，`supplement` 的 `pending` 表示等待补发，未知状态显示原值。批次状态单独解释。
+
+`PUT /api/push/unified-settings` 先提交 `timeout_enabled` 和 `timeout_time`，再刷新日报计划。保存成功后返回 HTTP 200。若计算计划、注册主任务或刷新后续检查失败，`plan_refresh_pending=true`，前端提示设置已保存并重新读取配置。调度器在下次检查时重试。正常刷新和当天无任务时返回 `false`。
+
+`GET /api/push/batches` 的 `pending_count` 取未完成明细数。成功清理明细后保留投递时的各项计数和摘要。`status=timeout` 表示兜底已送达。兜底尝试已确认失败时保持 `failed`，`timeout_attempted_at` 保留尝试时间。`details_cleared` 反映明细是否已经清空。审计和投递令牌只用于服务端内部。
+
 ## 日志与系统
 
 | 方法 | 路径 | 认证 | 参数 | 响应模型 | 用途 |
@@ -126,6 +153,8 @@
 | GET | /api/logs/{log_id}/stream | 是 | Query: last_seq；Header: Last-Event-ID | SSE | 实时日志流 |
 | GET | /api/dashboard | 是 | Query: recent_limit | DashboardOut | 仪表盘统计 |
 | GET | /api/meta | 是 | - | MetaOut | 系统元信息 |
+| GET | /api/settings/chrome | 是 | - | ChromeSettingsOut | 读取全局 Chrome 主版本号与降级状态 |
+| PUT | /api/settings/chrome | 是 | Body: ChromeSettingsUpdate | ChromeSettingsUpdateOut | 保存全局 Chrome 主版本号并同步模块 |
 | GET | /api/settings/logs | 是 | - | LogSettingsOut | 日志设置 |
 | PUT | /api/settings/logs | 是 | Body: LogSettingsUpdate | LogSettingsUpdateOut | 更新日志设置 |
 | GET | /api/settings/developer | 是 | - | DeveloperModeOut | 开发者模式状态 |
@@ -133,9 +162,15 @@
 | GET | /api/system/logs | 是 | Query: scope_type, level, page, page_size | SystemLogPage | 系统环形日志 |
 | GET | /api/system/metrics | 是 | - | RuntimeMetricsOut | 运行时诊断指标 |
 
-`GET /api/logs` 的 `trigger` 可筛选 `retry`（网络超时自动重试），响应字段类型不变。
+`GET /api/meta` 的 `upload_max_mb` 与模块 ZIP 接口使用同一配置。上限按 `1024 × 1024` 字节换算，等于上限可上传。缺字段时由服务端校验。
+
+`GET /api/logs` 的 `trigger` 按实际来源筛选。手动分组成员为 `manual`，定时分组成员为 `schedule`，网络超时重试为 `retry`。手动分组及其重试保持静默，不消耗定时计划。分组计划正在执行或已执行时，`POST /api/groups/{group_id}/schedule/regenerate` 返回 HTTP 409。
+
+`DELETE /api/logs` 在清理开始时固定符合条件的已完成执行 ID，排空待写日志后，在同一事务中分批删除这些 ID 对应的正文和元数据。提交失败时两者均保留。开始清理时仍在运行的任务即使随后完成，也不属于本次删除范围。
 
 ## SSE 实时日志协议
+
+只有确认执行结果已提交后，执行器才发布业务终态 `done`。订阅先于历史回放建立。回放、实时消费或响应发送中断时释放订阅。若执行仍在运行但没有活动的发布者，只复查数据库状态，读取请求不能将任务改为失败。
 
 ```http
 GET /api/logs/{log_id}/stream?last_seq={seq}
@@ -167,7 +202,9 @@ data: {"status":"success|failed","message":"...","duration_ms":123,"last_seq":12
 - `chunk` 与 `done` 是实际事件名；不存在 `log` / `ping` 事件；
 - `chunk.data` 只有 `text`、`seq`，没有 `level` / `ts`；
 - 旧记录无环形日志时，`chunk` 的 `seq` 为 0；
-- 断点续读可用 `last_seq` 查询参数或 `Last-Event-ID` 请求头。
+- 断点续读取 `last_seq` 查询参数和 `Last-Event-ID` 请求头中较大的有效值。全局序号跨日志跳号正常。某个订阅的队列丢弃片段后，从该订阅最后发送的位置补读仍保留的正文，按序号去重。发送 `done` 前再补读一次。
+- 抽屉只在接收正文后推进游标。未收到有效终态的断流保持执行中，依次等待 1、2、3 秒重连。收到新序号后重置连续重试次数。连续重连失败后读取详情核对，仍在运行或核对失败时保留手动重连入口。
+- 关闭或切换日志会取消本次详情读取、实时连接和重连定时器。跟踪执行时，只对当前日志已确认的 `success` 或 `failed` 发送一次 `finished`，包括首次读取时已结束的短任务。单纯浏览已完成的历史记录不会触发刷新。模块页完成刷新只合并摘要并更新列表，保留表单草稿。
 
 ## 前端路由与权限守卫
 
@@ -178,6 +215,7 @@ data: {"status":"success|failed","message":"...","duration_ms":123,"last_seq":12
 | /change-password | ChangePasswordView | requiresAuth | 强制改密 |
 | /dashboard | DashboardView | requiresAuth | 统计卡片 |
 | /modules | ModulesView | requiresAuth | 卡片网格 |
+| /groups/:id | GroupDetailView | requiresAuth | 分组设置、成员增删与排序、执行和删除 |
 | /modules/:id | ModuleDetailView | requiresAuth | 参数/账号/调度/推送 |
 | /logs | LogsView | requiresAuth | RunLogDrawer |
 | /push-center | PushCenterView | requiresAuth | **查看密钥需二次验证(Reveal)** |
@@ -187,3 +225,5 @@ data: {"status":"success|failed","message":"...","duration_ms":123,"last_seq":12
 
 路由守卫：父路由 `/` 统一声明 `requiresAuth`，子路由继承；`/login` 仅 `guestOnly`；
 未认证→`/login`，强制改密→`/change-password`，未匹配路径→`/dashboard`。
+
+分组详情页切换编号后，需等分组详情和候选模块列表均加载完毕，且详情 ID 与路由一致，才开放写操作。切换或离开页面会使旧确认和未完成的响应失效，并停止发送剩余的批量添加请求。已发往服务端的操作可能仍会完成。
