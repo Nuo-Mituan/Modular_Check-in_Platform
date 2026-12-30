@@ -536,6 +536,13 @@ class PushRecord(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     kind: Mapped[str] = mapped_column(String(24), default="independent", index=True)
     channel: Mapped[str] = mapped_column(String(40), default="none")
+    # Supplement ownership is independent of both the daily send and its audit event.
+    config_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    supplement_group_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    supplement_pool_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     module_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     module_key: Mapped[str | None] = mapped_column(String(80), nullable=True)
     module_name: Mapped[str | None] = mapped_column(String(120), nullable=True)

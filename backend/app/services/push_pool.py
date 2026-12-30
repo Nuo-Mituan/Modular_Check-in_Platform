@@ -13,6 +13,7 @@ from .push_delivery import (
     FLUSH_TIMEOUT,
     _flush_result,
     _supplement_after_flush,
+    _send_group_supplement,
     flush_batch,
     flush_due_batches,
     maybe_flush_batch,
@@ -48,7 +49,8 @@ from .push_state import (
     get_scheduled_deadlines,
     list_batches,
     scheduled_deadlines,
-    sync_expected,
+    sync_daily_plans,
+    awaiting_group_plans,
     apply_or_probe,
     list_records,
 )
@@ -73,12 +75,15 @@ async def configure_daily_batch(cycle_id: str | None = None) -> PushBatch | None
     cycle_id = cycle_id or cycle_id_for()
     async with _lock(cycle_id):
         async with SessionLocal.begin() as db:
-            batch = await sync_expected(db, cycle_id, planning=True)
+            batch, plans = await sync_daily_plans(db, cycle_id, planning=True)
             if (batch is not None and batch.status in {BATCH_PENDING, BATCH_FAILED}
                     and not plan_is_frozen(batch)):
                 settings_data = await load_unified_settings(db)
-                times = await scheduled_deadlines(db, cycle_id, settings_data)
-                if batch.status == BATCH_PENDING and not batch.pending_count and (
+                assert plans is not None
+                times = await scheduled_deadlines(db, cycle_id, settings_data, plans)
+                if plans.groups.unplanned and batch.status == BATCH_PENDING:
+                    times = []
+                elif batch.status == BATCH_PENDING and not batch.pending_count and (
                     batch.success_count or batch.failed_count
                 ):
                     # Restart or a membership edit may leave all results ready.
@@ -96,6 +101,9 @@ async def configure_daily_batch(cycle_id: str | None = None) -> PushBatch | None
 async def _flush_early_if_complete(cycle_id: str, *, defer: bool = False) -> None:
     """Flush as soon as every expected module has a terminal pool result."""
     async with _lock(cycle_id), SessionLocal.begin() as db:
+        await begin_sqlite_write(db)
+        if await awaiting_group_plans(db, cycle_id):
+            return
         eligible = update(PushBatch).where(
             PushBatch.cycle_id == cycle_id, PushBatch.status == BATCH_PENDING,
             PushBatch.delivery_started_at.is_(None), PushBatch.expected_count > 0,
@@ -142,7 +150,7 @@ async def record_unified_result(
             logger.warning("拒绝过期批次迟到结果 cycle=%s module=%s", cycle_id, module_id)
             return
         if decision.supplement is not None and trigger == "schedule":
-            handled = await _supplement_after_flush(
+            await _supplement_after_flush(
                 decision.supplement.module_id,
                 decision.supplement.module_key,
                 decision.supplement.module_name,
@@ -151,29 +159,6 @@ async def record_unified_result(
                 status,
                 message,
             )
-            if not handled:
-                logger.warning(
-                    "迟到结果未补发 cycle=%s module=%s reason=supplement_not_handled",
-                    cycle_id,
-                    decision.supplement.module_id,
-                )
-                async with SessionLocal() as outbox_db:
-                    enqueue_outbox(
-                        outbox_db,
-                        idempotency_key=make_idempotency_key(
-                            "supplement_unhandled",
-                            cycle_id,
-                            decision.supplement.module_id,
-                            status,
-                            message,
-                        ),
-                        kind="supplement_unhandled",
-                        message=(
-                            f"迟到结果未处理 cycle={cycle_id} "
-                            f"module={decision.supplement.module_key} status={status}"
-                        ),
-                    )
-                    await outbox_db.commit()
 
     if decision.applied:
         if defer_early:
@@ -280,82 +265,6 @@ async def reconcile_group_after_update(group_id: int) -> None:
     await refresh_after_schedule_change()
 
 
-async def _enqueue_group_supplement_outbox(
-    cycle_id: str, group_id: int, status: str, message: str, reason: str
-) -> None:
-    try:
-        async with SessionLocal() as outbox_db:
-            enqueue_outbox(
-                outbox_db,
-                idempotency_key=make_idempotency_key(
-                    "group_supplement_unhandled",
-                    cycle_id,
-                    group_id,
-                    status,
-                    message,
-                ),
-                kind="group_supplement_fail",
-                message=(
-                    f"组级迟到结果未补发 cycle={cycle_id} group={group_id} "
-                    f"status={status} reason={reason}"
-                ),
-            )
-            await outbox_db.commit()
-    except Exception:
-        logger.exception("写入组级补发失败 outbox 失败：group=%s", group_id)
-
-
-async def _send_group_supplement(
-    group_id: int,
-    group_name: str,
-    cycle_id: str,
-    status: str,
-    message: str,
-    details: str,
-) -> bool:
-    from ..config import settings
-    from .push import send_independent_group
-
-    if settings.push_after_flush_mode != "single":
-        logger.warning(
-            "push_after_flush_mode=none：组级迟到结果未补发 cycle=%s group=%s",
-            cycle_id,
-            group_id,
-        )
-        await _enqueue_group_supplement_outbox(
-            cycle_id, group_id, status, message, "mode=none"
-        )
-        return False
-    try:
-        result = await send_independent_group(
-            group_id,
-            group_name=group_name,
-            message=message,
-            details=f"{details}\n批次 {cycle_id} 已汇总，补发本次组级结果",
-            trigger="schedule",
-            status=status,
-            cycle_id=cycle_id,
-        )
-    except Exception:
-        logger.exception("组级迟到结果补发失败：group=%s", group_id)
-        await _enqueue_group_supplement_outbox(
-            cycle_id, group_id, status, message, "exception"
-        )
-        return False
-    sent = bool(result.get("sent"))
-    if not sent:
-        reason = str(result.get("reason") or result.get("error") or "send_failed")
-        logger.warning(
-            "组级迟到结果未发送：group=%s reason=%s",
-            group_id,
-            reason,
-        )
-        await _enqueue_group_supplement_outbox(
-            cycle_id, group_id, status, message, reason
-        )
-    return sent
-
-
 async def _upsert_group_pool_row(
     db, *, cycle_id: str, delivery_started_at: datetime | None,
     group_id: int, group_name: str, status: str,
@@ -430,10 +339,9 @@ async def record_group_unified_result(
     group_name, existing_batch = state
     if existing_batch is not None and existing_batch.status == BATCH_EXPIRED:
         return
-    if existing_batch is not None and existing_batch.status in {
-        BATCH_SENT,
-        BATCH_TIMEOUT,
-    }:
+    if existing_batch is not None and existing_batch.status in {BATCH_SENT, BATCH_TIMEOUT}:
+        if trigger != "schedule":
+            return
         await _send_group_supplement(
             group_id, group_name, cycle_id, status, message, details
         )
@@ -450,11 +358,13 @@ async def record_group_unified_result(
                 return
             group_name = group.name
             batch = await db.scalar(
-                select(PushBatch).where(PushBatch.cycle_id == cycle_id)
+                select(PushBatch).where(PushBatch.cycle_id == cycle_id).with_for_update()
             )
             if batch is None:
                 return
             if batch.status in {BATCH_SENT, BATCH_TIMEOUT}:
+                if trigger != "schedule":
+                    return
                 supplement = (group_name, status, message, details)
             elif batch.status in {BATCH_PENDING, BATCH_FAILED} and not fallback_finished(batch):
                 if not await _upsert_group_pool_row(

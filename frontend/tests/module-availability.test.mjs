@@ -25,7 +25,7 @@ async function visit(path, overrides = {}) {
   }
   modulesApi.get.mockResolvedValue(module)
   modulesApi.list.mockResolvedValue([module])
-  modulesApi.toggle.mockImplementation(async (id, enabled) => ({ id, enabled, load_error: module.load_error }))
+  modulesApi.toggle.mockImplementation(async (id, enabled) => ({ ...module, id, enabled }))
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [

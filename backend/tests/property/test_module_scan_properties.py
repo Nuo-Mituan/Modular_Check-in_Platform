@@ -1,6 +1,7 @@
 """Invariants for scan identity, availability and exclusive group membership."""
 
 import asyncio
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +17,83 @@ from app import module_loader as loader
 from app.config import settings as config
 from app.models import Module, ModuleGroup, ModuleGroupMember, ModuleSchedule
 from app.services import module_groups, schedules
+from app.services.module_directories import (
+    DirectoryConflictError,
+    owns_directory,
+    require_exclusive_directory,
+)
+from app.services.module_upload import StagedModule, recover_staged_directories
+
+
+@settings(max_examples=30, deadline=None)
+@given(
+    bindings=st.lists(st.sampled_from([None, "", "a", "b", "physical"]), min_size=1, max_size=3),
+    directory=st.sampled_from(["a", "b", "physical"]),
+    key=st.sampled_from(["a", "b", "new"]),
+)
+@pytest.mark.property
+def test_ownership_matches_effective_directory(bindings, directory, key) -> None:
+    """ADR-INVARIANT: module-directory-ownership"""
+
+    async def check() -> None:
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Module.__table__.create)
+            async with AsyncSession(engine) as db:
+                rows = [Module(key=k, name=k, directory_name=d) for k, d in zip("abc", bindings)]
+                db.add_all(rows)
+                await db.flush()
+                owners = {row.key for row in rows if (row.directory_name or row.key) == directory}
+                assert set(await db.scalars(select(Module.key).where(owns_directory(directory)))) == owners
+                if owners - {key}:
+                    with pytest.raises(DirectoryConflictError):
+                        await require_exclusive_directory(db, key, directory)
+                else:
+                    await require_exclusive_directory(db, key, directory)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(check())
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    existing=st.booleans(),
+    phase=st.sampled_from(["ready", "moved", "published", "committed", "undo", "restored"]),
+    restarts=st.integers(1, 4),
+)
+@pytest.mark.property
+def test_recovery_uses_only_committed_installation(existing, phase, restarts) -> None:
+    """ADR-INVARIANT: module-upload-commit"""
+    with TemporaryDirectory() as root, patch.object(config, "modules_dir", Path(root)):
+        staged = StagedModule.create("physical")
+        target = staged.target
+        new, old = staged.stage / "new", staged.stage / "old"
+        if existing:
+            target.mkdir()
+            (target / "main.py").write_text("original")
+        new.mkdir(parents=True)
+        (new / "main.py").write_text("updated")
+        if phase == "moved":
+            if existing:
+                os.replace(target, old)
+            else:
+                (staged.stage / "creating").touch()
+        elif phase != "ready":
+            staged.publish("physical", overwrite=True)
+            if phase in {"undo", "restored"}:
+                os.replace(target, new)
+            if phase == "restored" and existing:
+                os.replace(old, target)
+
+        committed = phase == "committed"
+        for _ in range(restarts):
+            recover_staged_directories({staged.marker: target.name} if committed else {})
+            assert target.exists() == (existing or committed)
+            if target.exists():
+                assert (target / "main.py").read_text() == ("updated" if committed else "original")
+            assert not list(Path(root).glob(".upload-*"))
 
 
 @settings(max_examples=16, deadline=None)

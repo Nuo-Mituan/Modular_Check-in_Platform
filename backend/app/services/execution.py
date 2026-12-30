@@ -9,12 +9,14 @@ import logging
 import random
 import time
 import traceback
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from contextvars import copy_context
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 
 import httpx
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..contracts import RetryAccount
@@ -50,6 +52,7 @@ from .redaction import collect_sensitive_values, redact_text, sensitive_values
 from .capture import OutputCapture, capture_output
 from .hub import hub
 from .lock_registry import KeyLockRegistry
+from .module_directories import finish_before_cancel
 from .module_params import persist_cipher_upgrade
 from .module_retries import (
     RetryAttempt,
@@ -229,6 +232,115 @@ async def launch_test_execution(
     return await _launch_execution(module_id, TRIGGER_TEST, expected=expected)
 
 
+@dataclass(frozen=True)
+class CommittedExecution:
+    log_id: int
+    status: str
+
+
+@dataclass
+class _StartedExecution:
+    module_id: int
+    identity: ModuleIdentity
+    log_id: int
+    started_at: datetime
+    trigger: str
+    retry: RetryAttempt | None
+    taken: bool = False
+
+    async def run(self, *, suppress_push: bool = False) -> CommittedExecution:
+        self.taken = True
+        return await _execute(
+            self.module_id, self.log_id, self.started_at, self.trigger, self.identity.key,
+            suppress_push=suppress_push or bool(self.retry and not self.retry.notify),
+            retry=self.retry,
+        )
+
+    async def recover(self) -> None:
+        if not self.taken:
+            await finish_before_cancel(_recover_unconfirmed_attempt(
+                self.module_id, self.log_id, self.identity.key, self.started_at,
+                utcnow(), 0, self.retry, launch=self,
+            ))
+
+
+async def _start_target(
+    db: AsyncSession, module_id: int, *, background: bool, expected: ModuleIdentity | None,
+    plan: ScheduleIdentity | None, retry_target: tuple[ModuleIdentity | None, int | None] | None,
+) -> Module | None:
+    if plan is not None and (plan.owner_id != module_id or not await owns_running_schedule(db, plan)):
+        return None
+    module = await db.get(Module, module_id)
+    if background:
+        if module is None:
+            raise ExecutionRejectedError("模块不存在或已被删除")
+        if expected is not None and ModuleIdentity.of(module) != expected:
+            raise ExecutionBusyError("模块已变更，请刷新后再执行")
+        if module.load_error:
+            raise ExecutionRejectedError(
+                f"模块当前不可执行：{module.load_error}。请修复模块文件后重新扫描。"
+            )
+        return module
+    if retry_target is not None and module is not None:
+        from .module_groups import execution_group_for_module
+
+        identity, group_id = retry_target
+        if ModuleIdentity.of(module) != identity or await execution_group_for_module(db, module_id) != group_id:
+            return None
+    if module is None or not module.enabled:
+        if retry_target is not None:
+            await cancel_retry(db, module_id)
+            await db.commit()
+        return None
+    # A suspended retry survives a scan error until the installation is repaired.
+    return None if module.load_error else module
+
+
+async def _start_attempt(
+    module_id: int, trigger: str, *, background: bool = False,
+    expected: ModuleIdentity | None = None, plan: ScheduleIdentity | None = None,
+    retry_target: tuple[ModuleIdentity | None, int | None] | None = None,
+) -> _StartedExecution | None:
+    launch = None
+    try:
+        async with SessionLocal() as db:
+            module = await _start_target(
+                db, module_id, background=background, expected=expected,
+                plan=plan, retry_target=retry_target,
+            )
+            if module is None:
+                return None
+            retry = None
+            if retry_target is not None:
+                retry = await claim_retry(db, module, utcnow())
+                if retry is None:
+                    await db.commit()
+                    return None
+            elif trigger != TRIGGER_TEST:
+                await cancel_retry(db, module_id)
+            log = await _create_log(module, trigger)
+            if retry is not None:
+                log.retry_group_id = retry.group_id
+            db.add(log)
+            await db.flush()
+            launch = _StartedExecution(
+                module_id, ModuleIdentity.of(module), log.id, log.started_at, trigger, retry,
+            )
+            await finish_before_cancel(db.commit())
+        if trigger in (TRIGGER_MANUAL, TRIGGER_SCHEDULE):
+            from .scheduler import scheduler_service
+
+            scheduler_service.unschedule_retry(module_id)
+        hub.begin(launch.log_id)
+        return launch
+    except BaseException:
+        # A failed COMMIT acknowledgement, session exit or hub setup may follow
+        # a successful COMMIT. Check from a new transaction under the same lock.
+        if launch is not None:
+            await launch.recover()
+        raise
+
+
 async def _launch_execution(
     module_id: int, trigger: str, *, expected: ModuleIdentity | None = None,
 ) -> int:
@@ -236,51 +348,55 @@ async def _launch_execution(
     if lock.locked():
         raise ExecutionBusyError("该模块正在执行中，请等待本次执行结束")
     await lock.acquire()
-    handed_off = False
+    launch = None
     try:
-        async with SessionLocal() as db:
-            module = await db.get(Module, module_id)
-            if module is None:
-                raise ExecutionRejectedError("模块不存在或已被删除")
-            if expected is not None and ModuleIdentity.of(module) != expected:
-                raise ExecutionBusyError("模块已变更，请刷新后再执行")
-            if module.load_error:
-                raise ExecutionRejectedError(
-                    f"模块当前不可执行：{module.load_error}。请修复模块文件后重新扫描。"
-                )
-            log = await _create_log(module, trigger)
-            db.add(log)
-            if trigger == TRIGGER_MANUAL:
-                await cancel_retry(db, module_id)
-            await db.commit()
-            if trigger == TRIGGER_MANUAL:
-                from .scheduler import scheduler_service
-
-                scheduler_service.unschedule_retry(module_id)
-            await db.refresh(log)
-            log_id = log.id
-            started_at = log.started_at
-
-        hub.begin(log_id)
-        task = asyncio.create_task(
-            _execute(module_id, log_id, started_at, trigger, module.key)
-        )
-        track_background_task(task, lock)
-        handed_off = True
-        # Let _execute enter its cancellation handler before a caller can
-        # cancel the newly returned run. Do not wait for any module work.
-        await asyncio.sleep(0)
-        return log_id
+        launch = await _start_attempt(module_id, trigger, background=True, expected=expected)
+        assert launch is not None
+        worker = launch.run()
+        try:
+            task = asyncio.create_task(worker, name=f"module-run:{launch.log_id}")
+        except BaseException:
+            worker.close()
+            raise
+        # Shutdown can see the worker immediately. The launcher owns cleanup
+        # until the worker actually enters run(), including pre-start cancellation.
+        _background_tasks.add(task)
+        try:
+            await asyncio.sleep(0)
+            if not launch.taken:
+                raise asyncio.CancelledError
+        finally:
+            if launch.taken:
+                track_background_task(task, lock)
+            else:
+                task.cancel()
+                _background_tasks.discard(task)
+        return launch.log_id
     finally:
-        if not handed_off and lock.locked():
-            lock.release()
+        if launch is None or not launch.taken:
+            try:
+                if launch is not None:
+                    await launch.recover()
+            finally:
+                lock.release()
 
 
 async def run_scheduled(
     module_id: int, *, suppress_push: bool = False, timeout_retry: bool = False,
     trigger: str = TRIGGER_SCHEDULE, plan: ScheduleIdentity | None = None,
 ) -> int | None:
-    """Await one execution, including a manual group member or a claimed retry."""
+    """Preserve the scheduler's public log ID result."""
+    result = await run_scheduled_result(
+        module_id, suppress_push=suppress_push, timeout_retry=timeout_retry, trigger=trigger, plan=plan,
+    )
+    return result.log_id if result is not None else None
+
+
+async def run_scheduled_result(
+    module_id: int, *, suppress_push: bool = False, timeout_retry: bool = False,
+    trigger: str = TRIGGER_SCHEDULE, plan: ScheduleIdentity | None = None,
+) -> CommittedExecution | None:
+    """Return only a confirmed outcome. History may be purged immediately after commit."""
     if not timeout_retry:
         if trigger not in {TRIGGER_MANUAL, TRIGGER_SCHEDULE}:
             raise ExecutionRejectedError("无效的执行来源")
@@ -310,78 +426,57 @@ async def _run_scheduled(
     module_id: int, suppress_push: bool, *, trigger: str,
     plan: ScheduleIdentity | None = None,
     retry_target: tuple[ModuleIdentity | None, int | None] | None = None,
-) -> int | None:
+) -> CommittedExecution | None:
     lock = _lock_for(module_id)
     if lock.locked():
         logger.info("模块 %s 仍在执行，跳过本次定时触发", module_id)
         return None
-    retry: RetryAttempt | None = None
     async with lock:
-        async with SessionLocal() as db:
-            if plan is not None and (
-                plan.owner_id != module_id or not await owns_running_schedule(db, plan)
-            ):
-                return None
-            module = await db.get(Module, module_id)
-            if retry_target is not None and module is not None:
-                from .module_groups import execution_group_for_module
+        launch = await _start_attempt(module_id, trigger, plan=plan, retry_target=retry_target)
+        if launch is None:
+            return None
+        return await launch.run(suppress_push=suppress_push)
 
-                expected, group_id = retry_target
-                if ModuleIdentity.of(module) != expected:
-                    return None
-                if await execution_group_for_module(db, module_id) != group_id:
-                    return None
-            if module is None or not module.enabled:
-                if retry_target is not None:
-                    await cancel_retry(db, module_id)
-                    await db.commit()
-                return None
-            if module.load_error:
-                # A callback already dispatched before the scan must not
-                # consume a suspended retry. Repair will recheck its cutoff.
-                return None
-            if retry_target is not None:
-                retry = await claim_retry(db, module, utcnow())
-                if retry is None:
-                    await db.commit()
-                    return None
-                suppress_push = suppress_push or not retry.notify
-            else:
-                await cancel_retry(db, module_id)
-            log = await _create_log(module, trigger)
-            if retry is not None:
-                log.retry_group_id = retry.group_id
-            db.add(log)
-            await db.commit()
-            if retry_target is None:
-                from .scheduler import scheduler_service
+@dataclass
+class _SyncWorker:
+    abandoned: asyncio.Future[object] | None = None
 
-                scheduler_service.unschedule_retry(module_id)
-            await db.refresh(log)
-            log_id = log.id
-            started_at = log.started_at
-
-        hub.begin(log_id)
-        await _execute(
-            module_id,
-            log_id,
-            started_at,
-            trigger,
-            module.key,
-            suppress_push=suppress_push,
-            retry=retry,
-        )
-        return log_id
+    async def drain(self) -> bool:
+        """Ignore late values/errors. A second cancellation still wins over a timeout."""
+        future = self.abandoned
+        if future is None:
+            return False
+        cancelled = False
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                break
+        if not future.cancelled() and future.exception() is None:
+            value = future.result()
+            if inspect.iscoroutine(value):
+                value.close()
+        return cancelled
 
 
-async def _invoke_run(run: object, params: dict[str, object]) -> object:
+async def _invoke_run(
+    run: Callable[[dict[str, object]], object], params: dict[str, object], worker: _SyncWorker,
+) -> object:
     if inspect.iscoroutinefunction(run):
         return await run(params)
-    result = await asyncio.to_thread(run, params)  # type: ignore[arg-type, var-annotated]  # TODO(v1.0.3): fix typing
+    # Keep the executor future separate from task cancellation. Propagate the
+    # same output and redaction context as asyncio.to_thread.
+    future = asyncio.get_running_loop().run_in_executor(None, copy_context().run, run, params)
+    try:
+        result = await asyncio.shield(future)
+    except asyncio.CancelledError:
+        worker.abandoned = future
+        raise
     if inspect.isawaitable(result):
         return await result
     return result
-
 
 def _coerce_success(value: object) -> bool:
     if isinstance(value, bool):
@@ -641,13 +736,14 @@ async def _run_one_account(
     result = AccountResult(index, str(account.get("id") or ""), display, False, "执行失败", 0)
     budget = _AccountBudget.start(timeout, deadline)
     runner = None
+    worker = _SyncWorker()
     cancelled = False
     try:
         budget.check()
         async with budget.scope:
             runner = await load_runner_async(module_key, module_directory)
             budget.check()
-            raw = await _invoke_run(runner.run, account["params"])  # type: ignore[arg-type]
+            raw = await _invoke_run(runner.run, account["params"], worker)  # type: ignore[arg-type]
         budget.check()
         _apply_account_response(result, raw, capture)
     except asyncio.CancelledError:
@@ -661,7 +757,14 @@ async def _run_one_account(
         result.error = result.message
     finally:
         if runner is not None:
-            unload_runner(runner)
+            try:
+                # Classify a timeout immediately, but keep the package, capture and
+                # module lock until the last instruction of a sync entry has exited.
+                if await worker.drain():
+                    cancelled = True
+                    result.message = result.error = "执行被取消"
+            finally:
+                unload_runner(runner)
     _finish_account(result, budget, started=started, cancelled=cancelled)
     capture.writeline(
         f"[账号 {index}/{total}] {'成功' if result.success else '失败'} · "
@@ -947,6 +1050,7 @@ def _register_retry(module_id: int, due: datetime) -> None:
 async def _recover_unconfirmed_attempt(
     module_id: int, log_id: int, module_key: str, started_at: datetime,
     finished_at: datetime, duration_ms: int, retry: RetryAttempt | None,
+    *, launch: _StartedExecution | None = None,
 ) -> None:
     """Check the actual commit outcome before touching a claim or an execution."""
     try:
@@ -959,8 +1063,15 @@ async def _recover_unconfirmed_attempt(
             assert log is not None and module is not None
             if retry is not None and log.retry_group_id != retry.group_id:
                 return
+            if launch is not None and (
+                launch.taken or launch.identity != ModuleIdentity.of(module)
+                or log.trigger != launch.trigger or module.last_status != STATUS_RUNNING
+            ):
+                return
             log.status = module.last_status = STATUS_FAILED
-            log.message = module.last_message = "执行结果保存失败，未确认业务结果"
+            log.message = module.last_message = (
+                "执行启动中断，任务未接管" if launch is not None else "执行结果保存失败，未确认业务结果"
+            )
             log.finished_at = finished_at
             log.duration_ms = duration_ms
             due = await restore_claimed_retry(db, module, log, finished_at, attempt=retry)
@@ -1048,7 +1159,7 @@ async def _execute(
     *,
     suppress_push: bool = False,
     retry: RetryAttempt | None = None,
-) -> None:
+) -> CommittedExecution:
     capture = OutputCapture(hub, log_id, settings.log_max_chars, module_key)
     started_perf = time.perf_counter()
     outcome = ExecutionOutcome(STATUS_FAILED, "执行异常终止")
@@ -1073,6 +1184,7 @@ async def _execute(
         )
     if cancelled:
         raise asyncio.CancelledError
+    return CommittedExecution(log_id, outcome.status)
 
 
 def _matches_attempt(

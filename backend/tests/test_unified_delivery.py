@@ -394,7 +394,7 @@ async def test_supplement_recovery_marks_last_detail_cleared(env, expired):
         cycle = await _due(env)
         async with env.db.begin() as db:
             await db.execute(update(PushBatch).values(status="sent", summary="original", failed_count=1))
-            db.add(PushRecord(kind="supplement", cycle_id=cycle, module_id=1, status="pending",
+            db.add(PushRecord(kind="supplement", cycle_id=cycle, module_id=1, channel="fake", status="pending",
                               created_at=datetime.now(timezone.utc) - timedelta(hours=25)))
         env.send.return_value = {"sent": not expired}
         assert await delivery.recover_pending_supplements() == 1
@@ -410,7 +410,7 @@ async def test_record_filters_follow_pending_recovery_and_group_delivery(env):
 
     async with env.db.begin() as db:
         db.add(PushRecord(kind="group_independent", module_name="group", status="success"))
-        db.add(PushRecord(kind="supplement", status="pending",
+        db.add(PushRecord(kind="supplement", channel="fake", status="pending",
                           created_at=datetime.now(timezone.utc) - timedelta(minutes=6)))
     params = {"page": 1, "page_size": 15}
     grouped = await push_records(kind="group_independent", status="success", **params)
@@ -532,14 +532,14 @@ async def test_late_result_during_delivery_has_separate_supplement_outcome(env, 
         cycle = await _due(env)
 
         async def late_result(*args, **kwargs):
+            if str(kwargs.get("idempotency_key")).startswith("supplement:"):
+                raise RuntimeError("supplement unavailable")
             async with env.db() as db:
                 decision = await push_state.apply_or_probe(db, cycle, 1, {"status": "success", "message": "late"})
                 assert decision.applied
             return {"sent": sent}
 
         env.send.side_effect = late_result
-        supplement = AsyncMock(side_effect=RuntimeError("supplement unavailable"))
-        monkeypatch.setattr(delivery, "_supplement_after_flush", supplement)
         stats = await delivery.flush_due_batches()
         assert (stats.sent, stats.failed) == (int(sent), int(not sent))
         async with env.db() as db:
@@ -547,11 +547,14 @@ async def test_late_result_during_delivery_has_separate_supplement_outcome(env, 
             assert (await db.scalar(select(PushPool.status))) == "success"
             assert not batch.details_cleared
             if sent:
-                supplement.assert_awaited_once()
+                assert env.send.await_count == 2
+                record = await db.scalar(select(PushRecord).where(PushRecord.kind == "supplement"))
+                assert record.status == "pending" and "RuntimeError" in record.error
                 assert batch.status == "sent" and batch.failed_count == 1
                 assert await db.scalar(select(PushOutbox.id).where(PushOutbox.kind == "supplement_failed"))
             else:
-                supplement.assert_not_awaited()
+                env.send.assert_awaited_once()
+                assert await db.scalar(select(PushRecord).where(PushRecord.kind == "supplement")) is None
                 assert batch.status == "failed" and batch.success_count == 1 and batch.failed_count == 0
 
 
@@ -620,3 +623,385 @@ async def test_lease_covers_connection_time_across_inner_retries(env, monkeypatc
                       delivery_claim_token="held", timeout_at=now)
     assert not push_state.can_deliver(batch, now, timeout=True)
     assert push_state.can_deliver(batch, now + timedelta(hours=1), timeout=True)
+
+
+def test_delivery_does_not_import_the_pool_facade():
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path(delivery.__file__).read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            modules = [name.name for name in node.names]
+            if isinstance(node, ast.ImportFrom) and node.module:
+                modules.append(node.module)
+            assert not any(name.split(".")[-1] == "push_pool" for name in modules)
+
+
+@pytest.mark.parametrize("group", [True, False])
+@pytest.mark.parametrize("mode, sent", [("single", True), ("single", False), ("none", False)])
+async def test_supplement_facade_preserves_message_and_mode(env, monkeypatch, group, mode, sent):
+    from app.services import push
+
+    config = {"channel": "fake", "config": {}, "title_template": "{module_name}",
+              "body_template": "{account} / {result} / {details}"}
+    monkeypatch.setattr(settings, "push_after_flush_mode", mode)
+    monkeypatch.setattr(push, "SessionLocal", env.db)
+    monkeypatch.setattr(push, "ring_log", env.store)
+    monkeypatch.setattr(delivery, "load_push_config", AsyncMock(return_value=config))
+    monkeypatch.setattr(push, "load_push_config", AsyncMock(return_value=config))
+    monkeypatch.setattr(push, "send_message", env.send)
+    env.send.return_value = {"sent": sent, "channel": "fake"}
+    cycle = "2026-05-07"
+    if group:
+        result = await push_pool._send_group_supplement(2, "group", cycle, "success", "ok", "info")
+    else:
+        result = await push_pool._supplement_after_flush(1, "m1", "module", cycle, "schedule", "success", "ok")
+    assert result is sent
+    if mode == "none":
+        env.send.assert_not_awaited()
+    else:
+        env.send.assert_awaited_once()
+        title, body = env.send.await_args.args[2:4]
+        assert title == ("group" if group else "module")
+        expected = "分组 / ok / info\n" if group else "— / ok / "
+        assert body.startswith(expected + "批次 " + cycle + " 已汇总，补发")
+        if group:
+            assert body.endswith("本次组级结果")
+        else:
+            assert body.endswith("本条手动补执行结果")
+
+
+@pytest.mark.parametrize("original,current,reported,attempts,expected", [
+    ("route_a", "route_b", None, 0, "pending"),
+    ("route_a", "none", None, 0, "pending"),
+    ("none", "route_b", None, 0, "pending"),
+    ("route_a", "route_a", "route_b", 1, "pending"),
+    ("route_a", "route_a", "route_a", 1, "success"),
+])
+async def test_recover_only_original_legacy_channel(env, monkeypatch, original, current, reported, attempts, expected):
+    async with env.db.begin() as db:
+        db.add(PushRecord(kind="supplement", channel=original, status="pending", title="t", body="b",
+                          created_at=datetime.now(timezone.utc) - timedelta(minutes=6)))
+    monkeypatch.setattr(delivery, "load_push_config", AsyncMock(return_value={"channel": current, "config": {}}))
+    env.send.return_value = {"sent": True, "channel": reported}
+    assert await delivery.recover_pending_supplements() == attempts
+    assert env.send.await_count == attempts
+    async with env.db() as db:
+        item = await db.scalar(select(PushRecord))
+        assert item.channel == original and item.status == expected
+        if expected == "pending":
+            assert item.error and "渠道" in item.error
+        else:
+            assert not item.error
+
+
+@pytest.mark.parametrize("change", ["target", "template", "timeout", "unchanged"])
+async def test_config_revision_binds_destination_not_timeout_or_template(env, change):
+    from app.models import User
+    from app.services import push
+
+    async with env.db.begin() as db:
+        db.add(User(id=1, username="owner", password_hash="unused"))
+    async with env.db() as db:
+        first = await push.save_push_config(db, "bark", {"key": "dummy-address"}, "t", "b")
+        if change == "timeout":
+            await push.save_unified_settings(db, timeout_enabled=True, timeout_time="21:00")
+        else:
+            await push.save_push_config(db, "bark", {"key": "changed" if change == "target" else "dummy-address"},
+                                        "t-new" if change == "template" else "t", "b")
+        current = await push.load_push_config(db)
+    assert first["config_revision"] and "dummy-address" not in first["config_revision"]
+    assert (first["config_revision"] == current["config_revision"]) == (change != "target")
+    assert "config_revision" not in await asyncio.to_thread(push.public_push_config, current)
+
+
+async def test_pending_revision_rejects_same_channel_different_destination(env, monkeypatch):
+    config = {"channel": "route_a", "config": {"key": "dummy-address"}, "config_revision": "r1",
+              "title_template": "{module_name}", "body_template": "{details}"}
+    monkeypatch.setattr(delivery, "load_push_config", AsyncMock(return_value=config))
+    env.send.return_value = {"sent": False, "error": "temporarily unavailable"}
+    with freeze_time("2026-05-07 12:00:00+08:00", real_asyncio=True) as clock:
+        assert not await delivery._supplement_after_flush(1, "m", "M", "2026-05-07", "schedule", "success", "ok")
+        clock.tick(360)
+        config.update(config_revision="r2", config={"key": "other-address"})
+        env.send.return_value = {"sent": True}
+        assert await delivery.recover_pending_supplements() == 0
+        async with env.db() as db:
+            row = await db.scalar(select(PushRecord))
+            assert row.config_revision == "r1" and row.status == "pending" and "配置" in row.error
+            assert "dummy-address" not in str(row.__dict__)
+        env.send.assert_awaited_once()
+
+
+async def test_supplement_upgrade_legacy_database_is_idempotent(tmp_path):
+    from app.migrations import _add_supplement_columns
+    from sqlalchemy import inspect
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'old.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql("CREATE TABLE push_records(id INTEGER PRIMARY KEY, channel TEXT, status TEXT)")
+            await connection.exec_driver_sql("INSERT INTO push_records VALUES(1, 'route_a', 'pending')")
+            for _ in range(2):
+                await connection.run_sync(_add_supplement_columns)
+            columns = await connection.run_sync(lambda c: inspect(c).get_columns("push_records"))
+            assert {"config_revision", "claim_token", "claimed_at", "supplement_pool_id", "supplement_group_id"} <= {c["name"] for c in columns}
+            row = (await connection.exec_driver_sql("SELECT channel,status,config_revision,claim_token FROM push_records")).one()
+            assert row == ("route_a", "pending", None, None)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("mode", ["single", "none"])
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_restart_after_report_commit_recovers_only_scheduled_rows(env, monkeypatch, mode, fallback):
+    from app.models import ModuleGroup, ModuleGroupMember
+    from app.services import push_supplements as supplements
+
+    monkeypatch.setattr(settings, "push_after_flush_mode", mode)
+    config = {"channel": "fake", "config_revision": "rev", "config": {},
+              "title_template": "{module_name}", "body_template": "{details}"}
+    monkeypatch.setattr(delivery, "load_push_config", AsyncMock(return_value=config))
+    with freeze_time("2026-05-07 23:59:50+08:00", real_asyncio=True) as clock:
+        cycle = await _due(env)
+        async with env.db.begin() as db:
+            await db.execute(update(PushBatch).values(expected_count=3))
+            db.add(ModuleGroup(id=1, name="group", type="execution", push_unified=True))
+            db.add(ModuleGroupMember(module_id=2, group_id=1, position=0))
+            for mid in (2, 3):
+                db.add(Module(id=mid, key=f"m{mid}", name=f"m{mid}", enabled=True, push_unified=True))
+                db.add(PushPool(cycle_id=cycle, module_id=mid, module_key="group:1" if mid == 2 else "m3",
+                                module_name="group" if mid == 2 else "retry", group_id=1 if mid == 2 else None,
+                                status="pending"))
+
+        async def arrive(*args, **kwargs):
+            for mid, trigger in [(1, "schedule"), (3, "retry")]:
+                async with env.db() as db:
+                    decision = await push_state.apply_or_probe(db, cycle, mid, {"trigger": trigger, "status": "success", "message": "late"})
+                    assert decision.applied
+            await push_pool.record_group_unified_result(1, cycle_id=cycle, status="success", message="group late", details="group detail")
+            return {"sent": True, "channel": "fake"}
+
+        env.send.side_effect = arrive
+        with monkeypatch.context() as patch:
+            patch.setattr(delivery, "_drain_committed_audits", AsyncMock(side_effect=asyncio.CancelledError))
+            with pytest.raises(asyncio.CancelledError):
+                await delivery.flush_batch(cycle, mode="timeout" if fallback else "main")
+        env.send.assert_awaited_once()
+        async with env.db() as db:
+            batch = await db.get(PushBatch, 1)
+            snapshot = (batch.status, batch.summary, batch.expected_count, batch.failed_count, batch.timeout_count)
+            assert snapshot[0] == ("timeout" if fallback else "sent")
+            assert "late" not in batch.summary and not batch.details_cleared
+            assert await db.scalar(select(func.count()).select_from(PushPool)) == 2
+            pending = list(await db.scalars(select(PushRecord).where(PushRecord.status == "pending")))
+            assert len(pending) == (2 if mode == "single" else 0)
+            if pending:
+                assert {r.supplement_group_id for r in pending} == {None, 1}
+                assert {r.module_id for r in pending} == {None, 1}
+                assert {r.config_revision for r in pending} == {"rev"}
+                assert all(r.batch_id == 1 and r.supplement_pool_id and r.channel == "fake" for r in pending)
+                assert len({r.idempotency_key for r in pending}) == 2
+                assert {r.idempotency_key for r in pending} == {
+                    supplements.business_key(cycle, 1, None), supplements.business_key(cycle, None, 1),
+                }
+        # Audit recovery cannot deliver, create, or acknowledge a supplement.
+        await env.engine.dispose()
+        clock.tick(15)
+        await outbox.drain()
+        env.send.assert_awaited_once()
+        env.send.side_effect = None
+        env.send.return_value = {"sent": True, "channel": "fake"}
+        recovered = await asyncio.gather(*(delivery.recover_pending_supplements() for _ in range(3)))
+        assert sum(recovered) == len(pending)
+        assert await delivery.recover_pending_supplements() == 0
+        assert not await delivery.flush_batch(cycle)
+        assert env.send.await_count == 1 + len(pending)
+        assert {c.kwargs["idempotency_key"] for c in env.send.await_args_list[1:]} == {r.idempotency_key for r in pending}
+        if pending:
+            assert any("group detail" in c.args[3] for c in env.send.await_args_list)
+        async with env.db() as db:
+            batch = await db.get(PushBatch, 1)
+            assert (batch.status, batch.summary, batch.expected_count, batch.failed_count, batch.timeout_count) == snapshot
+            assert batch.details_cleared == bool(pending)
+            assert await db.scalar(select(func.count()).select_from(PushPool)) == (0 if pending else 2)
+            assert list(await db.scalars(select(PushRecord.status))) == ["success"] * (1 + len(pending))
+
+
+async def test_claim_timeout_reuses_key_and_rejects_old_owner(env):
+    from app.services import push_supplements as supplements
+
+    with freeze_time("2026-05-07 12:00:00+08:00", real_asyncio=True) as clock:
+        cycle = await _due(env)
+        async with env.db.begin() as db:
+            await db.execute(update(PushBatch).values(status="sent"))
+            db.add(PushRecord(kind="supplement", channel="fake", status="pending", cycle_id=cycle,
+                              idempotency_key="stable", module_id=1, supplement_pool_id=1,
+                              next_attempt_at=datetime.now(timezone.utc)))
+        async with env.db.begin() as db:
+            old = await supplements.claim(db, 1)
+        assert await delivery.recover_pending_supplements() == 0
+        clock.tick(301)
+        assert await delivery.recover_pending_supplements() == 1
+        env.send.assert_awaited_once()
+        assert env.send.await_args.kwargs["idempotency_key"] == "stable"
+        async with env.db.begin() as db:
+            assert not await supplements.finish(db, old, {"sent": False})
+            assert (await db.get(PushRecord, 1)).status == "success"
+            assert await db.scalar(select(PushPool.id)) is None
+
+
+async def test_repeated_terminal_result_shares_business_key(env, monkeypatch):
+    config = {"channel": "fake", "config": {}, "title_template": "{module_name}", "body_template": "{details}"}
+    monkeypatch.setattr(delivery, "load_push_config", AsyncMock(return_value=config))
+    cycle = await _due(env)
+    async with env.db.begin() as db:
+        await db.execute(update(PushBatch).values(status="sent", summary="original"))
+        await db.execute(delete(PushPool))
+    await asyncio.gather(*(push_pool.record_unified_result(1, cycle_id=cycle, trigger="schedule", status="success",
+                                                           message="same", details="body") for _ in range(4)))
+    env.send.assert_awaited_once()
+    async with env.db() as db:
+        assert (await db.scalars(select(PushRecord.status))).one() == "success"
+        assert (await db.get(PushBatch, 1)).summary == "original"
+
+
+async def test_reporting_and_supplement_registration_roll_back_together(env, monkeypatch):
+    from app.services import push_supplements as supplements
+
+    cycle = await _due(env)
+    register = supplements.register
+
+    async def late(*args, **kwargs):
+        async with env.db() as db:
+            assert (await push_state.apply_or_probe(db, cycle, 1, {"status": "success"})).applied
+        return {"sent": True}
+
+    async def interrupted(db, config, **kwargs):
+        assert await register(db, config, **kwargs) is not None
+        raise RuntimeError("stop before commit")
+
+    env.send.side_effect = late
+    monkeypatch.setattr(supplements, "register", interrupted)
+    with pytest.raises(RuntimeError, match="stop before commit"):
+        await delivery.flush_batch(cycle)
+    env.send.assert_awaited_once()
+    async with env.db() as db:
+        batch = await db.get(PushBatch, 1)
+        assert batch.status == "pending" and batch.delivery_claim_token
+        assert await db.scalar(select(PushPool.status)) == "success"
+        assert await db.scalar(select(PushRecord.id)) is None
+        assert await db.scalar(select(PushOutbox.id)) is None
+
+
+async def test_supplement_lease_covers_configured_request_retries(env, monkeypatch):
+    from app.services import push_supplements as supplements
+
+    monkeypatch.setattr(settings, "push_connect_timeout_seconds", 60)
+    monkeypatch.setattr(settings, "push_http_timeout_seconds", 120)
+    with freeze_time("2026-05-07 12:00:00+08:00", real_asyncio=True) as clock:
+        async with env.db.begin() as db:
+            db.add(PushRecord(kind="supplement", status="pending", channel="fake",
+                              next_attempt_at=datetime.now(timezone.utc)))
+        async with env.db.begin() as db:
+            assert await supplements.claim(db, 1)
+        clock.tick(301)
+        assert await delivery.recover_pending_supplements() == 0
+        env.send.assert_not_awaited()
+        clock.tick(900)
+        assert await delivery.recover_pending_supplements() == 1
+        env.send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("group", [False, True])
+@pytest.mark.parametrize("mode", ["single", "none"])
+async def test_repeated_failure_or_disabled_supplement_is_idempotent(env, monkeypatch, group, mode):
+    monkeypatch.setattr(settings, "push_after_flush_mode", mode)
+    env.send.return_value = {"sent": False, "channel": "fake", "error": "offline"}
+    cycle = "2026-05-07"
+
+    async def submit():
+        if group:
+            return await push_pool._send_group_supplement(1, "G", cycle, "failed", "late", "body")
+        return await push_pool._supplement_after_flush(1, "m", "M", cycle, "schedule", "failed", "late")
+
+    assert not any(await asyncio.gather(*(submit() for _ in range(3))))
+    assert env.send.await_count == int(mode == "single")
+    async with env.db() as db:
+        if mode == "single":
+            assert (await db.scalars(select(PushRecord.status))).one() == "pending"
+        else:
+            assert await db.scalar(select(PushRecord.id)) is None
+            assert (await db.scalars(select(PushOutbox.kind))).one() == (
+                "group_supplement_fail" if group else "supplement_unhandled"
+            )
+
+
+async def test_legacy_detail_cleared_on_success_after_retry(env):
+    with freeze_time("2026-05-07 12:00:00+08:00", real_asyncio=True) as clock:
+        cycle = await _due(env)
+        async with env.db.begin() as db:
+            await db.execute(update(PushBatch).values(status="sent", summary="original"))
+            db.add(PushRecord(kind="supplement", channel="fake", status="pending", cycle_id=cycle, module_id=1,
+                              created_at=datetime.now(timezone.utc) - timedelta(minutes=6)))
+        env.send.side_effect = [{"sent": False}, {"sent": True}]
+        assert await delivery.recover_pending_supplements() == 1
+        async with env.db() as db:
+            assert await db.scalar(select(PushPool.id)) == 1
+        clock.tick(301)
+        assert await delivery.recover_pending_supplements() == 1
+        async with env.db() as db:
+            assert await db.scalar(select(PushPool.id)) is None
+            assert (await db.get(PushBatch, 1)).details_cleared
+        assert len({c.kwargs["idempotency_key"] for c in env.send.await_args_list}) == 1
+
+
+async def test_report_destination_switch_before_immediate_supplement_waits_for_original(env, monkeypatch):
+    original = {"channel": "fake", "config_revision": "original", "config": {"key": "dummy-address"}}
+    changed = {"channel": "other", "config_revision": "new", "config": {"key": "other-address"}}
+    config = AsyncMock(return_value=original)
+    monkeypatch.setattr(delivery, "load_push_config", config)
+    with freeze_time("2026-05-07 12:00:00+08:00", real_asyncio=True) as clock:
+        cycle = await _due(env)
+
+        async def arrive(*args, **kwargs):
+            async with env.db() as db:
+                assert (await push_state.apply_or_probe(db, cycle, 1, {"status": "success", "message": "late"})).applied
+            config.return_value = changed
+            return {"sent": True, "channel": "fake"}
+
+        env.send.side_effect = arrive
+        assert await delivery.flush_batch(cycle)
+        env.send.assert_awaited_once()
+        async with env.db() as db:
+            pending = await db.scalar(select(PushRecord).where(PushRecord.kind == "supplement"))
+            assert (pending.channel, pending.config_revision, pending.status) == ("fake", "original", "pending")
+            assert "渠道已变更" in pending.error and "dummy-address" not in str(pending.__dict__)
+            assert await db.scalar(select(PushPool.id)) == pending.supplement_pool_id
+        config.return_value = original
+        env.send.side_effect = None
+        env.send.return_value = {"sent": True, "channel": "fake", "response": "delivered to dummy-address"}
+        assert await delivery.recover_pending_supplements() == 0
+        clock.tick(301)
+        assert await delivery.recover_pending_supplements() == 1
+        assert [call.args[0] for call in env.send.await_args_list] == ["fake", "fake"]
+        async with env.db() as db:
+            saved = await db.get(PushRecord, pending.id)
+            assert saved.status == "success" and "dummy-address" not in saved.response
+            assert (await db.get(PushBatch, 1)).details_cleared
+
+
+@pytest.mark.parametrize("trigger", ["retry", "manual", "test"])
+async def test_closed_group_report_ignores_other_triggers(env, trigger):
+    from app.models import ModuleGroup
+
+    cycle = await _due(env)
+    async with env.db.begin() as db:
+        await db.execute(update(PushBatch).values(status="sent", summary="original"))
+        db.add(ModuleGroup(id=1, type="execution", name="g", push_unified=True))
+    await push_pool.record_group_unified_result(1, cycle_id=cycle, status="success", message="ok", details="ok", trigger=trigger)
+    env.send.assert_not_awaited()
+    async with env.db() as db:
+        assert await db.scalar(select(PushRecord.id)) is None
+        assert (await db.get(PushBatch, 1)).summary == "original"

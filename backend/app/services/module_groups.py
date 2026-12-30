@@ -13,7 +13,6 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import HTTPException
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,7 +25,7 @@ from ..models import (
     GROUP_TYPE_NORMAL,
     TRIGGER_MANUAL,
     TRIGGER_SCHEDULE,
-    ExecutionLog,
+    STATUS_SUCCESS,
     Module,
     ModuleGroup,
     ModuleGroupMember,
@@ -47,7 +46,7 @@ from .module_query_service import GroupContents, group_contents, member_modules
 from .schedules import (
     SCHEDULE_CANCELLED, SCHEDULE_EXECUTED, SCHEDULE_MISSED, SCHEDULE_PENDING, SCHEDULE_RUNNING,
     ScheduleIdentity, claim_group_for_execution, group_plan_lock, mark_schedule_finished,
-    next_generation,
+    next_generation, module_plan_lock, suspend_for_group,
 )
 
 logger = logging.getLogger(__name__)
@@ -81,6 +80,22 @@ def group_run(group: ModuleGroup, run_id: str | None = None) -> GroupRun | None:
     if run and run.group_id == group.id and run.group_created_at == group.created_at:
         return run
     return None
+
+
+class GroupNotFoundError(LookupError):
+    """The requested group no longer exists."""
+
+
+class MemberNotFoundError(LookupError):
+    """The requested module no longer exists."""
+
+
+class GroupValidationError(ValueError):
+    """Invalid group settings or membership change."""
+
+
+class GroupOwnershipError(GroupValidationError):
+    """A module can belong to only one execution group."""
 
 
 class GroupExecutionBusyError(RuntimeError):
@@ -130,9 +145,9 @@ async def _member_locks(module_ids: Iterable[int]) -> AsyncIterator[None]:
 def _validate_name(name: str) -> str:
     value = (name or "").strip()
     if not value:
-        raise ValueError("分组名称不能为空")
+        raise GroupValidationError("分组名称不能为空")
     if len(value) > 120:
-        raise ValueError("分组名称不能超过 120 个字符")
+        raise GroupValidationError("分组名称不能超过 120 个字符")
     return value
 
 
@@ -142,7 +157,7 @@ def _validate_execute_time(value: str | None) -> str | None:
     try:
         hour, minute = parse_hhmm(str(value).strip())
     except ScheduleError as exc:
-        raise ValueError(str(exc)) from exc
+        raise GroupValidationError(str(exc)) from exc
     return f"{hour:02d}:{minute:02d}"
 
 
@@ -241,7 +256,7 @@ async def list_groups(db: AsyncSession) -> list[dict[str, Any]]:
 async def get_group(db: AsyncSession, group_id: int) -> ModuleGroup:
     group = await _load_group(db, group_id)
     if group is None:
-        raise HTTPException(status_code=404, detail="分组不存在")
+        raise GroupNotFoundError("分组不存在")
     return group
 
 
@@ -275,7 +290,7 @@ def _resolve_schedule(
             repeat_sub_value or "",
         )
     except ScheduleError as exc:
-        raise ValueError(str(exc)) from exc
+        raise GroupValidationError(str(exc)) from exc
 
 
 def _reset_execution_stats(group: ModuleGroup) -> None:
@@ -326,13 +341,13 @@ async def create_group(
 ) -> ModuleGroup:
     value = _validate_name(name)
     if type not in GROUP_TYPES:
-        raise ValueError("分组类型不合法")
+        raise GroupValidationError("分组类型不合法")
     start, end, cycle, sub_value = _resolve_schedule(
         start_time, end_time, repeat_cycle, repeat_sub_value, execute_time
     )
     execute_time = start if start == end else None
     if await db.scalar(select(ModuleGroup).where(ModuleGroup.name == value)):
-        raise ValueError("分组名称已存在")
+        raise GroupValidationError("分组名称已存在")
     group = ModuleGroup(
         name=value,
         description=(description or "").strip(),
@@ -376,7 +391,7 @@ async def update_group(
             )
         )
         if duplicate:
-            raise ValueError("分组名称已存在")
+            raise GroupValidationError("分组名称已存在")
         group.name = value
     if description is not None:
         group.description = description.strip()
@@ -386,7 +401,7 @@ async def update_group(
     elif icon_module_id is not None:
         member_ids = {member.module_id for member in group.members}
         if icon_module_id not in member_ids:
-            raise ValueError("分组图标必须选择组内模块")
+            raise GroupValidationError("分组图标必须选择组内模块")
         group.icon_module_id = icon_module_id
     if (
         start_time is not None
@@ -489,17 +504,18 @@ async def _delete_group_locked(db: AsyncSession, group: ModuleGroup) -> list[str
 
 
 async def add_module(db: AsyncSession, group_id: int, module_id: int) -> ModuleGroup:
-    async with group_operation_guard(group_id), _member_locks([module_id]):
+    async with group_operation_guard(group_id), _member_locks([module_id]), module_plan_lock(module_id):
         group = await get_group(db, group_id)
         module = await db.get(Module, module_id, populate_existing=True, with_for_update=True)
         if module is None:
-            raise HTTPException(status_code=404, detail="模块不存在")
+            raise MemberNotFoundError("模块不存在")
         if any(member.module_id == module_id for member in group.members):
             return group
         if group.type == GROUP_TYPE_EXECUTION:
             owner = await execution_group_for_module(db, module_id)
             if owner is not None and owner != group_id:
-                raise ValueError("该模块已在其他执行分组中")
+                raise GroupOwnershipError("该模块已在其他执行分组中")
+            await suspend_for_group(db, module_id)
         position = max((member.position for member in group.members), default=-1) + 1
         db.add(ModuleGroupMember(group_id=group_id, module_id=module_id, position=position))
         _reset_execution_stats(group)
@@ -512,7 +528,7 @@ async def add_module(db: AsyncSession, group_id: int, module_id: int) -> ModuleG
         except IntegrityError as exc:
             await db.rollback()
             if str(exc.orig) == EXECUTION_OWNER_CONSTRAINT:
-                raise ValueError("该模块已在其他执行分组中") from exc
+                raise GroupOwnershipError("该模块已在其他执行分组中") from exc
             if getattr(exc.orig, "sqlite_errorcode", None) == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
                 # Another writer may have added this exact pair after our read.
                 current = await _load_group(db, group_id)
@@ -523,7 +539,7 @@ async def add_module(db: AsyncSession, group_id: int, module_id: int) -> ModuleG
 
 
 async def remove_module(db: AsyncSession, group_id: int, module_id: int) -> ModuleGroup:
-    async with group_operation_guard(group_id), _member_locks([module_id]):
+    async with group_operation_guard(group_id), _member_locks([module_id]), module_plan_lock(module_id):
         group = await get_group(db, group_id)
         member = next((item for item in group.members if item.module_id == module_id), None)
         if member is None:
@@ -552,7 +568,7 @@ async def reorder_modules(
     group = await get_group(db, group_id)
     current = {member.module_id: member for member in group.members}
     if len(module_ids) != len(current) or set(module_ids) != set(current):
-        raise ValueError("模块顺序列表与分组成员不一致")
+        raise GroupValidationError("模块顺序列表与分组成员不一致")
     for index, module_id in enumerate(module_ids):
         current[module_id].position = index
     await db.commit()
@@ -725,20 +741,16 @@ async def _run_group_members(
     progress: GroupRun | None = None,
 ) -> int:
     """Members run silently. The group alone reports failures and the skipped tail."""
-    from .execution import run_scheduled
+    from .execution import run_scheduled_result
 
     success = 0
     trigger = TRIGGER_SCHEDULE if scheduled else TRIGGER_MANUAL
     for _, module in members:
         if not module.enabled or module.load_error:
             break
-        log_id = await run_scheduled(module.id, suppress_push=True, trigger=trigger)
-        if log_id is None:
+        result = await run_scheduled_result(module.id, suppress_push=True, trigger=trigger)
+        if result is None or result.status != STATUS_SUCCESS:
             break
-        async with SessionLocal() as db:
-            log = await db.get(ExecutionLog, log_id)
-            if log is None or log.status != "success":
-                break
         success += 1
         if progress is not None:
             progress.success = success

@@ -131,7 +131,7 @@ async def test_execution_group_stops_after_first_failure(monkeypatch) -> None:
             await groups.add_module(db, group_id, module_id)
     order: list[int] = []
 
-    async def fake_run(module_id: int, **kwargs) -> int:
+    async def fake_run(module_id: int, **kwargs) -> execution.CommittedExecution:
         order.append(module_id)
         status = "failed" if module_id == b_id else "success"
         async with SessionLocal() as db:
@@ -146,9 +146,9 @@ async def test_execution_group_stops_after_first_failure(monkeypatch) -> None:
             db.add(log)
             await db.commit()
             await db.refresh(log)
-            return log.id
+            return execution.CommittedExecution(log.id, log.status)
 
-    monkeypatch.setattr(execution, "run_scheduled", fake_run)
+    monkeypatch.setattr(execution, "run_scheduled_result", fake_run)
     plan = await _add_pending_schedule(group_id, due=True)
     result = await groups.execute_execution_group(group_id, plan=plan)
     assert order == [a_id, b_id]
@@ -225,7 +225,7 @@ async def test_group_independent_push_uses_group_result_and_full_rate(monkeypatc
         for module_id in (a_id, b_id, c_id):
             await groups.add_module(db, group_id, module_id)
 
-    async def fake_run(module_id: int, **kwargs) -> int:
+    async def fake_run(module_id: int, **kwargs) -> execution.CommittedExecution:
         status = "failed" if module_id == b_id else "success"
         async with SessionLocal() as db:
             log = ExecutionLog(
@@ -239,7 +239,7 @@ async def test_group_independent_push_uses_group_result_and_full_rate(monkeypatc
             db.add(log)
             await db.commit()
             await db.refresh(log)
-            return log.id
+            return execution.CommittedExecution(log.id, log.status)
 
     captured: dict[str, object] = {}
 
@@ -247,7 +247,7 @@ async def test_group_independent_push_uses_group_result_and_full_rate(monkeypatc
         captured.update(kwargs, group_id=group_id)
         return {"sent": True}
 
-    monkeypatch.setattr(execution, "run_scheduled", fake_run)
+    monkeypatch.setattr(execution, "run_scheduled_result", fake_run)
     monkeypatch.setattr(push_service, "send_independent_group", fake_send)
     plan = await _add_pending_schedule(group_id, due=True)
     result = await groups.execute_execution_group(group_id, plan=plan)
@@ -566,7 +566,7 @@ async def test_scheduled_run_marks_only_captured_schedule(monkeypatch) -> None:
         db.add(original)
         await db.commit()
 
-    async def fake_run(module_id: int, **kwargs) -> int:
+    async def fake_run(module_id: int, **kwargs) -> execution.CommittedExecution:
         async with SessionLocal() as db:
             db.add(
                 ModuleGroupSchedule(
@@ -586,9 +586,9 @@ async def test_scheduled_run_marks_only_captured_schedule(monkeypatch) -> None:
             db.add(log)
             await db.commit()
             await db.refresh(log)
-            return log.id
+            return execution.CommittedExecution(log.id, log.status)
 
-    monkeypatch.setattr(execution, "run_scheduled", fake_run)
+    monkeypatch.setattr(execution, "run_scheduled_result", fake_run)
     from freezegun import freeze_time
 
     with freeze_time(original.scheduled_at, real_asyncio=True):
@@ -785,7 +785,8 @@ async def test_disable_group_unified_push_cleans_current_pool(monkeypatch) -> No
 
 
 @pytest.mark.asyncio
-async def test_group_without_pending_schedule_not_in_batch() -> None:
+async def test_group_past_window_without_pending_schedule_not_in_batch() -> None:
+    from freezegun import freeze_time
     from app.models import PushPool
     from app.services.push_pool import ensure_batch
     from app.services.push_plan import cycle_id_for
@@ -800,12 +801,12 @@ async def test_group_without_pending_schedule_not_in_batch() -> None:
         )
         group_id = group.id
         await groups.add_module(db, group_id, module_id)
-    cycle = cycle_id_for()
-    await ensure_batch(cycle)
-    async with SessionLocal() as db:
-        assert await db.scalar(
-            select(PushPool).where(PushPool.group_id == group_id)
-        ) is None
+    with freeze_time("2099-12-22 15:00:00+08:00", real_asyncio=True):
+        await ensure_batch(cycle_id_for())
+        async with SessionLocal() as db:
+            assert await db.scalar(
+                select(PushPool).where(PushPool.group_id == group_id)
+            ) is None
 
 
 @pytest.mark.asyncio
@@ -828,7 +829,7 @@ async def test_scheduled_group_unified_push_keeps_claim_until_recorded(monkeypat
     cycle = cycle_id_for()
     await push_pool.ensure_batch(cycle)
 
-    async def fake_run(module_id: int, **kwargs) -> int:
+    async def fake_run(module_id: int, **kwargs) -> execution.CommittedExecution:
         async with SessionLocal() as db:
             log = ExecutionLog(
                 module_id=module_id,
@@ -840,12 +841,12 @@ async def test_scheduled_group_unified_push_keeps_claim_until_recorded(monkeypat
             db.add(log)
             await db.commit()
             await db.refresh(log)
-            return log.id
+            return execution.CommittedExecution(log.id, log.status)
 
     async def no_flush(_cycle_id: str) -> None:
         return None
 
-    monkeypatch.setattr(execution, "run_scheduled", fake_run)
+    monkeypatch.setattr(execution, "run_scheduled_result", fake_run)
     monkeypatch.setattr(push_pool, "_flush_early_if_complete", no_flush)
     await groups.execute_execution_group(group_id, scheduled=True, notify=True, plan=plan)
     async with SessionLocal() as db:
@@ -1325,13 +1326,13 @@ async def test_group_next_schedule_waits_for_daily_005_plan(monkeypatch) -> None
                 db,
                 name=f"PlanRefresh-{uuid.uuid4().hex[:6]}",
                 type="execution",
-                start_time="00:00",
+                start_time="00:05",
                 end_time="23:59",
             )
             group_id = group.id
             await groups.add_module(db, group_id, module_id)
 
-        async def fake_run(module_id: int, **kwargs) -> int:
+        async def fake_run(module_id: int, **kwargs) -> execution.CommittedExecution:
             async with SessionLocal() as db:
                 log = ExecutionLog(
                     module_id=module_id,
@@ -1343,9 +1344,9 @@ async def test_group_next_schedule_waits_for_daily_005_plan(monkeypatch) -> None
                 db.add(log)
                 await db.commit()
                 await db.refresh(log)
-                return log.id
+                return execution.CommittedExecution(log.id, log.status)
 
-        monkeypatch.setattr(execution, "run_scheduled", fake_run)
+        monkeypatch.setattr(execution, "run_scheduled_result", fake_run)
         scheduler_service.start()
         try:
             assert await scheduler_service.refresh_group(group_id) is True
@@ -1469,7 +1470,7 @@ async def test_hourly_retry_does_not_create_group_plan_before_0005() -> None:
                 db,
                 name=f"BeforePlan-{uuid.uuid4().hex[:6]}",
                 type="execution",
-                start_time="00:00",
+                start_time="00:05",
                 end_time="23:59",
             )
             group_id = group.id

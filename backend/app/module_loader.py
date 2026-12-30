@@ -41,6 +41,7 @@ from .database import begin_sqlite_write
 from .core.metrics import merge_providers
 from .services.remote_url import RemoteUrlError, normalize_remote_url
 from .services.icon_policy import IconPolicyError, validate_data_uri
+from .services.module_directories import directory_changes, finish_before_cancel, owns_directory
 from .models import Module
 from .scheduling import (
     LEGACY_CYCLE_MAP,
@@ -323,6 +324,15 @@ class SyncResult:
     invalid: list[tuple[str, str]] = field(default_factory=list)
     modules: list[Module] = field(default_factory=list)
     session_rebuilt: bool = False
+    # Public scan errors use the API key. Keep its physical origin for upload validation.
+    invalid_directories: dict[str, str] = field(default_factory=dict)
+
+    def mark_invalid(self, directory: str, reason: str, row: Module | None = None) -> None:
+        key = row.key if row is not None else directory
+        if row is not None:
+            row.load_error = reason
+        self.invalid_directories[key] = directory
+        self.invalid.append((key, reason))
 
 
 def format_validation_error(exc: ValidationError) -> str:
@@ -440,19 +450,12 @@ async def _find_existing_module(
     config: ModuleConfig | None,
 ) -> Module | None:
     """Resolve the scanned physical directory even if its manifest is unreadable."""
-    candidates = (
-        await db.scalars(
-            select(Module)
-            .where((Module.directory_name == key) | (Module.key == key))
-            .order_by(Module.id)
-        )
-    ).all()
-    owners = [row for row in candidates if (row.directory_name or row.key) == key]
+    owners = list(await db.scalars(select(Module).where(owns_directory(key)).order_by(Module.id)))
     if len(owners) > 1:
         raise _DirectoryConflict(key, owners)
     if owners:
         return owners[0]
-    if candidates:
+    if await db.scalar(select(Module.id).where(Module.key == key)) is not None:
         # A stale copy in the original API-key directory must not override
         # the installation now living at a different path.
         raise ModuleError(f"模块标识 {key} 已绑定其他物理目录，无法复用")
@@ -602,8 +605,7 @@ async def _mark_missing_modules(
         return
     rows = await db.execute(select(Module).where(Module.key.in_(missing_keys)))
     for row in rows.scalars():
-        row.load_error = "模块目录不存在或已被移除"
-        result.invalid.append((row.key, row.load_error))
+        result.mark_invalid(row.directory_name or row.key, "模块目录不存在或已被移除", row)
 
 
 # Striped locks: fixed memory, small chance of harmless hash collisions.
@@ -1198,8 +1200,24 @@ def get_stripe_contention_stats() -> dict[str, int | float]:
 _BeforeScanCommit = Callable[[AsyncSession], Awaitable[None]]
 
 
+@dataclass
+class ScanPublication:
+    """An upload owns the directory lock across publication and scan retries."""
+
+    prepare: Callable[[AsyncSession, SyncResult], Awaitable[None]]
+    result: SyncResult | None = None
+    committed: bool = False
+
+    async def commit(self, db: AsyncSession, result: SyncResult) -> None:
+        # Record the acknowledgement in the shielded task even if the caller was cancelled.
+        self.result = result
+        await db.commit()
+        self.committed = True
+
+
 async def sync_modules(
     db: AsyncSession, *, before_commit: _BeforeScanCommit | None = None,
+    publication: ScanPublication | None = None,
 ) -> SyncResult:
     """Reconcile modules directory with DB; soft-mark missing directories.
 
@@ -1209,19 +1227,22 @@ async def sync_modules(
     after a successful return. After return with session_rebuilt=True, the
     original db parameter MUST be treated as invalid and closed by the caller.
     """
-    scan = partial(_sync_modules_locked, before_commit=before_commit) if before_commit else _sync_modules_locked
+    scan = _sync_modules_locked
+    if before_commit is not None or publication is not None:
+        scan = partial(_sync_modules_locked, before_commit=before_commit, publication=publication)
     try:
         return await scan(db)
     except ModuleSessionError:
+        if publication is not None and publication.result is not None:
+            raise  # COMMIT was already attempted. Resolve its outcome before doing anything else.
         logger.warning("扫描 Session 已损坏，使用新 Session 重试整批一次")
         from .database import SessionLocal
 
         try:
             async with SessionLocal() as fresh_db:
                 result = await scan(fresh_db)
-                # Defensive commit: _sync_modules_locked already commits
-                # internally, but this preserves durability if it changes.
-                await fresh_db.commit()
+                if publication is None:
+                    await fresh_db.commit()
                 result.session_rebuilt = True
                 return result
         except ModuleSessionError as retry_exc:
@@ -1239,10 +1260,8 @@ def _record_scan_error(
     row: Module | None = None,
 ) -> None:
     if row is not None:
-        row.load_error = error
-        key = row.key
-        seen.add(key)
-    result.invalid.append((key, error))
+        seen.add(row.key)
+    result.mark_invalid(key, error, row)
 
 
 async def _sync_scanned_module(
@@ -1304,8 +1323,24 @@ async def _sync_scanned_module(
 
 async def _sync_modules_locked(
     db: AsyncSession, *, before_commit: _BeforeScanCommit | None = None,
+    publication: ScanPublication | None = None,
 ) -> SyncResult:
-    scanned = await asyncio.to_thread(scan_modules)
+    if publication is not None:
+        # The installer must keep exclusive access until it has finalized or restored the tree.
+        scanned = await finish_before_cancel(asyncio.to_thread(scan_modules))
+        return await _apply_scan(db, scanned, before_commit, publication)
+    while True:
+        generation = directory_changes.generation
+        scanned = await asyncio.to_thread(scan_modules)
+        async with directory_changes.lock():
+            if generation == directory_changes.generation:
+                return await _apply_scan(db, scanned, before_commit)
+
+
+async def _apply_scan(
+    db: AsyncSession, scanned: list[ScannedModule], before_commit: _BeforeScanCommit | None,
+    publication: ScanPublication | None = None,
+) -> SyncResult:
     result = SyncResult()
     seen: set[str] = set()
     legacy_claims: dict[str, list[str]] = {}
@@ -1326,12 +1361,17 @@ async def _sync_modules_locked(
         async with await _get_key_lock(item.key):
             await _sync_scanned_module(db, item, result, seen, legacy_claims)
     await _mark_missing_modules(db, seen, result)
+    result.total = len(seen)
+    if publication is not None:
+        await publication.prepare(db, result)
     if before_commit is not None:
         await before_commit(db)
-    await db.commit()
+    if publication is None:
+        await db.commit()
+    else:
+        await finish_before_cancel(publication.commit(db, result))
     for row in result.modules:
         await db.refresh(row)
-    result.total = len(seen)
     return result
 
 

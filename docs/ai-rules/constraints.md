@@ -52,7 +52,7 @@ GitHub Actions CI/CD │ Nginx/Caddy 反代
 | localStorage 存认证信息 | 已移除，Cookie 是唯一认证载体 |
 | 日志/SSE/traceback 输出明文敏感参数 | 泄露密钥=泄露所有模块凭据 |
 | 绕过 CSRF 执行写操作 | 非 GET/HEAD/OPTIONS 自动校验（登录接口除外） |
-| Service 层新增 FastAPI Request/Response 依赖 | 破坏分层；现存例外：`services/auth_sessions.py`（Response）、`services/module_upload.py`（UploadFile），重构时移除 |
+| Service 层新增 FastAPI Request/Response 依赖 | 破坏分层。`services/auth_sessions.py` 中现有的 Response 依赖在重构时移除 |
 | 正常路径直接修改 execution_logs.output | 已废弃，正常路径写入 ring_logs；仅 ring_log 写失败时允许紧急 fallback，旧值只读 |
 | 删除 data/.secret_key | 所有加密参数永久不可解密 |
 

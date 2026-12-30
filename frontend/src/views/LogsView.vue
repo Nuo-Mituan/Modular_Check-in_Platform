@@ -190,6 +190,7 @@ import {
 import StatusTag from '@/components/StatusTag.vue'
 import RunLogDrawer from '@/components/RunLogDrawer.vue'
 import { logsApi, modulesApi } from '@/api'
+import { useLogPage } from '@/composables/useLogPage'
 import {
   formatDateTime,
   formatDuration,
@@ -198,11 +199,7 @@ import {
 } from '@/utils/format'
 
 const modules = ref([])
-const logs = ref([])
-const total = ref(0)
-const page = ref(1)
 const pageSize = 15
-const loading = ref(false)
 const autoRefresh = ref(false)
 const moduleFilter = ref('')
 const statusFilter = ref('')
@@ -220,49 +217,28 @@ const hasFilters = computed(
 
 async function loadModules() {
   try {
-    modules.value = await modulesApi.list()
+    const list = await modulesApi.list()
+    if (isActive()) modules.value = list
   } catch {
     // Error shown by the HTTP layer.
   }
 }
 
-async function loadLogs() {
-  loading.value = true
-  try {
-    const params = {
-      page: page.value,
-      page_size: pageSize,
-    }
-    if (moduleFilter.value !== '' && moduleFilter.value !== undefined && moduleFilter.value !== null) {
-      params.module_id = moduleFilter.value
-    }
-    if (statusFilter.value) params.status = statusFilter.value
-    if (triggerFilter.value) params.trigger = triggerFilter.value
-    const data = await logsApi.list(params)
-    logs.value = data.items
-    total.value = data.total
-    if (data.pages > 0 && page.value > data.pages) {
-      page.value = data.pages
-      await loadLogs()
-    }
-  } catch {
-    // Error shown by the HTTP layer.
-  } finally {
-    loading.value = false
-  }
-}
-
-function handleFilterChange() {
-  page.value = 1
-  loadLogs()
-}
+const { logs, total, page, loading, loadLogs, reload: handleFilterChange, isActive } = useLogPage(
+  logsApi.list, pageSize, () => {
+    const filters = {}
+    if (moduleFilter.value != null && moduleFilter.value !== '') filters.module_id = moduleFilter.value
+    if (statusFilter.value) filters.status = statusFilter.value
+    if (triggerFilter.value) filters.trigger = triggerFilter.value
+    return filters
+  },
+)
 
 function resetFilters() {
   moduleFilter.value = ''
   statusFilter.value = ''
   triggerFilter.value = ''
-  page.value = 1
-  loadLogs()
+  handleFilterChange()
 }
 
 function openLog(row) {

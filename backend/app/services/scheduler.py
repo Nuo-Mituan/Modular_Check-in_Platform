@@ -626,7 +626,7 @@ class SchedulerService:
         await self._plan_unified_batch()
 
     async def _retry_groups(self) -> None:
-        """Repair early fixed plans before the normal 00:05 boundary as well."""
+        """Repair fixed times and windows that start before the 00:05 planner."""
         if self._scheduler is None:
             return
         local_now = datetime.now(timezone.utc).astimezone(settings.timezone_info)
@@ -641,10 +641,13 @@ class SchedulerService:
                 ).scalars()
             )
         for group in groups:
-            if local_now.time() < GROUP_PLAN_TIME and not needs_advance_plan(
-                group.start_time, group.end_time, GROUP_PLAN_TIME,
-            ):
-                continue
+            if local_now.time() < GROUP_PLAN_TIME:
+                try:
+                    if not needs_advance_plan(group.start_time, group.end_time, GROUP_PLAN_TIME):
+                        continue
+                except ScheduleError:
+                    logger.warning("执行分组 %s 规划时间无效", group.id)
+                    continue
             await self._plan_group(group.id, refresh_report=False)
 
     async def reconcile(self, modules: list[Module]) -> int:

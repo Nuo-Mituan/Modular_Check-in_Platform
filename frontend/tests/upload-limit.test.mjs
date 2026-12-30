@@ -5,7 +5,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import ModulesView from '@/views/ModulesView.vue'
 import { useAppStore } from '@/stores/app'
-import { modulesApi } from '@/api'
+import { modulesApi, systemApi } from '@/api'
 
 vi.mock('@/api', () => ({
   groupsApi: { list: async () => [] },
@@ -31,6 +31,7 @@ beforeEach(async () => {
   vi.spyOn(ElMessage, 'error').mockImplementation(() => {})
   vi.spyOn(ElMessage, 'success').mockImplementation(() => {})
   modulesApi.upload.mockResolvedValue({ message: 'ok' })
+  systemApi.meta.mockResolvedValue({})
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:all(.*)', component: ModulesView }] })
   const pinia = createPinia()
   store = useAppStore(pinia)
@@ -81,4 +82,56 @@ it('选择文件以后才收到元数据，提交前仍校验最新限制', asyn
   await click('上传并安装')
   expect(modulesApi.upload).not.toHaveBeenCalled()
   expect(ElMessage.error).toHaveBeenCalledWith(expect.stringContaining('5 MB'))
+})
+
+
+it('同一页面重新打开时更新服务端 ZIP 上限，接受原先超限的文件', async () => {
+  await click('取消')
+  systemApi.meta.mockResolvedValueOnce({ upload_max_mb: 5 })
+  await click('上传模块')
+  expect(wrapper.get('.el-upload__tip').text()).toContain('最大 5 MB')
+  await click('取消')
+  systemApi.meta.mockResolvedValueOnce({ upload_max_mb: 20 })
+  await click('上传模块')
+  expect(wrapper.get('.el-upload__tip').text()).toContain('最大 20 MB')
+  choose(10 * 1024 * 1024)
+  await click('上传并安装')
+  expect(modulesApi.upload).toHaveBeenCalledOnce()
+  expect(ElMessage.error).not.toHaveBeenCalled()
+})
+
+it.each(['pending', 'failed'])('刷新状态为 %s 时旧上限不拦截上传，其他元数据仍可显示', async (state) => {
+  await click('取消')
+  systemApi.meta.mockResolvedValueOnce({ upload_max_mb: 5, app_name: '平台' })
+  await store.fetchMeta(true)
+  const refresh = Promise.withResolvers()
+  systemApi.meta.mockReturnValueOnce(refresh.promise)
+  await click('上传模块')
+  if (state === 'failed') {
+    refresh.reject(new Error('offline'))
+    await flushPromises()
+  }
+  expect(store.meta.app_name).toBe('平台')
+  expect(store.metaLoaded).toBe(false)
+  expect(wrapper.get('.el-upload__tip').text()).toContain('大小由服务端校验')
+  choose(10 * 1024 * 1024)
+  await click('上传并安装')
+  expect(modulesApi.upload).toHaveBeenCalledOnce()
+  expect(ElMessage.error).not.toHaveBeenCalled()
+  if (state === 'pending') refresh.resolve({ upload_max_mb: 20 })
+})
+
+it.each(['resolve', 'reject'])('更早的元数据请求最后 %s 不影响新窗口限制', async (outcome) => {
+  const older = Promise.withResolvers()
+  systemApi.meta.mockReturnValueOnce(older.promise).mockResolvedValueOnce({ upload_max_mb: 20 })
+  const request = store.fetchMeta(true)
+  await click('取消')
+  await click('上传模块')
+  older[outcome](outcome === 'resolve' ? { upload_max_mb: 5 } : new Error('offline'))
+  await request
+  expect(store.metaLoaded).toBe(true)
+  expect(store.meta.upload_max_mb).toBe(20)
+  expect(wrapper.get('.el-upload__tip').text()).toContain('最大 20 MB')
+  await store.fetchMeta()
+  expect(systemApi.meta).toHaveBeenCalledTimes(3)
 })

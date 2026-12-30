@@ -2,10 +2,9 @@
 
 Design choice
 -------------
-SQLite (the application's existing database) is used instead of day-sharded
-files.  A persisted ``ring_state.next_seq`` counter is allocated in the same
-``BEGIN IMMEDIATE`` transaction as the insert and the quota eviction, so a
-single-process deployment gets a total order that survives restarts.  Reads
+The queue assigns a sequence number when it accepts a write. The writer saves
+``ring_state.next_seq`` in the same SQLite transaction as the insert and quota
+eviction, so a single-process deployment keeps its order across restarts. Reads
 always sort by ``seq``; database row ids and file line order are never used.
 The small synchronous writer is protected by a process-wide lock and uses WAL,
 which keeps module output, application logging and push audit records in one
@@ -14,15 +13,15 @@ place without duplicating per-subsystem file writers.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import queue
-import asyncio
 import sqlite3
+import threading
+import time
 from concurrent.futures import Future
 from contextlib import closing
 from dataclasses import dataclass, field
-import threading
-import time
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
@@ -40,10 +39,25 @@ _SCOPE_SYSTEM = "system"
 _SCOPE_PUSH = "push"
 _SCOPE_MODULE = "module"
 _WRITING = threading.local()
+_RECOVERY_BASE_SECONDS = 0.1
+_RECOVERY_MAX_SECONDS = 5.0
 
 
 class RingLogError(RuntimeError):
     pass
+
+
+class RingLogReadError(RingLogError):
+    """Execution output is unavailable, so no replay cursor can be inferred."""
+
+
+def _recovery_delay(failures: int) -> float | None:
+    """Block indefinitely when healthy, then probe at a bounded interval."""
+    if failures == 0:
+        return None
+    if failures > settings.ring_write_retries:
+        return _RECOVERY_MAX_SECONDS
+    return min(_RECOVERY_MAX_SECONDS, _RECOVERY_BASE_SECONDS * 2 ** (failures - 1))
 
 
 @dataclass
@@ -57,17 +71,32 @@ class _AuditReceipt:
 class _QueuedWrite:
     values: tuple
     receipt: _AuditReceipt | None
+    seq: int = 0
+
+
+class _WriteQueue(queue.Queue[_QueuedWrite]):
+    """Sequence a write only once Queue.put has obtained a slot."""
+
+    def __init__(self) -> None:
+        super().__init__(maxsize=settings.ring_queue_max)
+        self.next_seq = 1
+
+    def _put(self, item: _QueuedWrite) -> None:
+        # Queue calls this hook under its mutex, after the capacity wait.
+        # put_nowait on a full queue never reaches it.
+        item.seq = self.next_seq
+        super()._put(item)
+        self.next_seq += 1
 
 
 class RingLogStore:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._db_lock = threading.RLock()
-        self._seq_lock = threading.Lock()
-        self._queue: queue.Queue[_QueuedWrite | None] = queue.Queue(maxsize=settings.ring_queue_max)
+        self._drop_lock = threading.Lock()
+        self._queue = _WriteQueue()
         self._writer: threading.Thread | None = None
-        self._next_seq = 1
-        self._writer_failed = False
+        self._write_failures = 0
         self._dropped = 0
         self._initialized = False
         self._retention_days = max(1, min(365, int(settings.log_retention_days)))
@@ -138,7 +167,7 @@ class RingLogStore:
                     except (TypeError, ValueError):
                         candidate = self._retention_days
                     self._retention_days = max(1, min(365, candidate))
-                self._next_seq = int(
+                self._queue.next_seq = int(
                     conn.execute(
                         "SELECT next_seq FROM ring_state WHERE id = 1"
                     ).fetchone()[0]
@@ -155,14 +184,19 @@ class RingLogStore:
 
     def close(self) -> None:
         """Flush queued rows and stop the writer thread on graceful shutdown."""
-        self.flush()
-        if self._writer is not None and self._writer.is_alive():
-            self._queue.put(None)
-            self._writer.join(timeout=10)
-        self._writer = None
-        self._initialized = False
-        self._writer_failed = False
-        self._queue = queue.Queue(maxsize=settings.ring_queue_max)
+        with self._lock:
+            self._initialized = False
+            # A graceful shutdown releases blocked producers while the writer
+            # drains accepted rows, including a buffered audit, before exiting.
+            self._queue.shutdown()
+            self.flush()
+            if self._writer is not None:
+                self._writer.join(timeout=10)
+                if self._writer.is_alive():
+                    raise RingLogError("环形日志写线程未能按时退出")
+            self._writer = None
+            self._write_failures = 0
+            self._queue = _WriteQueue()
 
     def flush(self) -> None:
         """Wait for queued attempts to finish. Only an audit receipt proves commit."""
@@ -207,6 +241,15 @@ class RingLogStore:
         )
 
     # ------------------------------------------------------------------ writes
+    @property
+    def _writer_failed(self) -> bool:
+        return self._write_failures > 0
+
+    def _drop(self) -> int:
+        with self._drop_lock:
+            self._dropped += 1
+        return 0
+
     def append(
         self,
         *,
@@ -221,11 +264,13 @@ class RingLogStore:
         block: bool = True,
         _receipt: _AuditReceipt | None = None,
     ) -> int:
-        # A durable audit can probe recovery after a transient writer failure.
-        if not self._initialized or (self._writer_failed and _receipt is None):
+        target = self._queue
+        if not self._initialized or getattr(_WRITING, "active", False):
             return 0
-        if getattr(_WRITING, "active", False):
-            return 0
+        # Let the next ordinary batch recover from a single transient failure.
+        # After repeated failures only timed probes and durable audits retry.
+        if self._write_failures > 1 and _receipt is None:
+            return self._drop()
         clean = redact_text(str(text or ""))
         if not clean:
             return 0
@@ -238,97 +283,87 @@ class RingLogStore:
                 : max(1024, settings.ring_module_max_bytes)
             ].decode("utf-8", errors="ignore")
             payload = clean.encode("utf-8")
-        # Allocate and enqueue under one lock: producers can never enqueue
-        # seq 2 before seq 1, even across threads.
-        with self._seq_lock:
-            seq = self._next_seq
-            self._next_seq += 1
-            values = (
-                seq,
-                scope_type,
-                scope_key,
-                category,
-                level,
-                clean,
-                len(payload),
-                iso,
-                epoch,
-                ref_type,
-                ref_id,
-            )
-            item = _QueuedWrite(values, _receipt)
+        item = _QueuedWrite(
+            (scope_type, scope_key, category, level, clean, len(payload), iso, epoch, ref_type, ref_id),
+            _receipt,
+        )
+        try:
             if block:
-                self._queue.put(item)
+                target.put(item)
             else:
-                try:
-                    self._queue.put_nowait(item)
-                except queue.Full:
-                    self._next_seq -= 1
-                    self._dropped += 1
-                    return 0
+                target.put_nowait(item)
+        except (queue.Full, queue.ShutDown):
+            return self._drop()
         if _receipt is not None:
-            # Called from a worker thread. Never hold the producer lock here.
+            # Called from a worker thread, after releasing the queue mutex.
             _receipt.committed.result(timeout=settings.ring_busy_timeout_seconds + 30)
-        return seq
+        return item.seq
 
     async def append_async(self, **kwargs: object) -> int:
         """Non-blocking producer path for async handlers; drops on full queue."""
         return await asyncio.to_thread(self.append, block=False, **kwargs)  # type: ignore[arg-type]
 
     def _writer_loop(self) -> None:
+        # Diagnostics from this thread must never feed back into the ring.
+        _WRITING.active = True
         buffered: _QueuedWrite | None = None
         while True:
-            item = buffered if buffered is not None else self._queue.get()
-            buffered = None
-            if item is None:
-                self._queue.task_done()
+            try:
+                item = buffered or self._queue.get(timeout=_recovery_delay(self._write_failures))
+            except queue.ShutDown:
                 return
+            except queue.Empty:
+                # A real counter transaction checks writability even when there
+                # are no producers. Queue shutdown interrupts the wait.
+                self._commit_batch([])
+                continue
+            buffered = None
             batch = [item]
-            stop_after = False
             # Keep each acknowledged audit in its own transaction. Its quota or
             # claim failure must not roll back unrelated module and system logs.
             while item.receipt is None and len(batch) < 256:
                 try:
                     extra = self._queue.get_nowait()
-                except queue.Empty:
-                    break
-                if extra is None:
-                    self._queue.task_done()
-                    stop_after = True
+                except (queue.Empty, queue.ShutDown):
                     break
                 if extra.receipt is not None:
                     buffered = extra
                     break
                 batch.append(extra)
-            try:
-                self._write_batch(batch)
-            except Exception as exc:
-                if not isinstance(exc, RingLogError):
-                    self._writer_failed = True
-                for entry in batch:
-                    if entry.receipt is not None:
-                        entry.receipt.committed.set_exception(exc)
+            self._commit_batch(batch)
+
+    def _commit_batch(self, batch: list[_QueuedWrite]) -> None:
+        try:
+            self._write_batch(batch)
+        except Exception as exc:
+            if not isinstance(exc, RingLogError):
+                self._write_failures += 1
+            for entry in batch:
+                if entry.receipt is not None:
+                    entry.receipt.committed.set_exception(exc)
+            if batch:
                 logger.exception("环形日志写入失败，降级状态=%s", self._writer_failed)
-            else:
-                self._writer_failed = False
-                for entry in batch:
-                    if entry.receipt is not None:
-                        entry.receipt.committed.set_result(None)
-            finally:
-                for _ in batch:
-                    self._queue.task_done()
-            if stop_after:
-                return
+        else:
+            self._write_failures = 0
+            for entry in batch:
+                if entry.receipt is not None:
+                    entry.receipt.committed.set_result(None)
+        finally:
+            for _ in batch:
+                self._queue.task_done()
 
     def _write_batch(self, items: list[_QueuedWrite]) -> None:
-        with self._db_lock, closing(self._connect()) as conn:
+        # Recovery probes must not delay a newly arrived audit or shutdown
+        # behind the normal SQLite busy timeout, even during connection setup.
+        with self._db_lock, closing(self._connect() if items else self._connect(timeout=0)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 scopes: set[tuple[str, str]] = set()
                 audit_seq: int | None = None
-                max_seq = self._next_seq
+                max_seq = self._queue.next_seq
                 for item in items:
-                    (seq, scope_type, scope_key, category, level, text,
+                    seq = item.seq
+                    (scope_type, scope_key, category, level, text,
                      byte_size, created_at, epoch, ref_type, ref_id) = item.values
                     max_seq = max(max_seq, seq + 1)
                     if item.receipt is not None:
@@ -357,7 +392,8 @@ class RingLogStore:
                 )
                 for scope_type, scope_key in scopes:
                     self._trim_scope(conn, scope_type, scope_key)
-                self._trim_global(conn)
+                if items:
+                    self._trim_global(conn)
                 if audit_seq is not None and not conn.execute(
                     "SELECT 1 FROM ring_logs WHERE seq=?", (audit_seq,),
                 ).fetchone():
@@ -454,7 +490,12 @@ class RingLogStore:
         return self._retention_days
 
     def set_retention_days(self, days: int) -> int:
-        self.flush()
+        """Persist the setting and immediately trim standalone ring records."""
+        self.save_retention_days(days)
+        return self.trim_retention(days)
+
+    def save_retention_days(self, days: int) -> None:
+        """Persist the policy without starting cleanup before the history snapshot."""
         if isinstance(days, bool) or not isinstance(days, int):
             raise ValueError("保留天数必须是整数")
         if days < 1 or days > 365:
@@ -470,7 +511,21 @@ class RingLogStore:
                 )
                 conn.commit()
             self._retention_days = days
-            return self.trim_retention(days)
+
+    @staticmethod
+    def _retention_query(conn: sqlite3.Connection) -> str:
+        # A standalone ring database can exist without the application's tables.
+        # When present, linked bodies follow their execution's lifetime, even
+        # if individual chunks cross the cutoff or the run is still active.
+        sql = "SELECT seq FROM ring_logs WHERE created_at_epoch < ? "
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_logs'"
+        ).fetchone():
+            sql += (
+                "AND (ref_type IS NOT 'execution' OR NOT EXISTS "
+                "(SELECT 1 FROM execution_logs WHERE id = ring_logs.ref_id)) "
+            )
+        return sql + "ORDER BY seq ASC LIMIT ?"
 
     def trim_retention(self, days: int | None = None) -> int:
         if not self._initialized:
@@ -481,18 +536,16 @@ class RingLogStore:
             (datetime.now(settings.timezone_info) - timedelta(days=retention)).timestamp()
         )
         removed = 0
+        query = None
         for _ in range(settings.ring_trim_max_loops):
             try:
                 with self._lock:
                     with closing(self._connect()) as conn:
                         conn.execute("BEGIN IMMEDIATE")
-                        ids = conn.execute(
-                            "SELECT seq FROM ring_logs WHERE created_at_epoch < ? "
-                            "ORDER BY seq ASC LIMIT ?",
-                            (cutoff, settings.ring_trim_batch_size),
-                        ).fetchall()
+                        if query is None:
+                            query = self._retention_query(conn)
+                        ids = conn.execute(query, (cutoff, settings.ring_trim_batch_size)).fetchall()
                         if not ids:
-                            self._trim_global(conn)
                             conn.commit()
                             break
                         self._delete_seqs(conn, [int(item[0]) for item in ids])
@@ -524,8 +577,7 @@ class RingLogStore:
             with closing(self._connect()) as conn:
                 rows = conn.execute(sql, params).fetchall()
         except sqlite3.Error as exc:
-            logger.warning("读取环形执行日志失败：%s", exc)
-            return []
+            raise RingLogReadError("读取环形执行日志失败") from exc
         return [
             {"seq": int(row[0]), "level": row[1], "text": row[2], "created_at": row[3]}
             for row in rows
@@ -653,11 +705,16 @@ class RingLogStore:
         except sqlite3.Error:
             return 0
 
-    async def delete_execution_bodies(self, db: AsyncSession, ids: list[int]) -> None:
+    async def delete_execution_bodies(self, db: AsyncSession, ids: list[int]) -> int:
         """Delete ring rows in the caller's execution history transaction."""
+        removed = 0
         for start in range(0, len(ids), settings.ring_trim_batch_size):
             batch = ids[start : start + settings.ring_trim_batch_size]
-            await db.execute(delete(RingLog).where(RingLog.ref_type == "execution", RingLog.ref_id.in_(batch)))
+            result = await db.execute(
+                delete(RingLog).where(RingLog.ref_type == "execution", RingLog.ref_id.in_(batch))
+            )
+            removed += result.rowcount or 0
+        return removed
 
     def stats(self) -> dict[str, object]:
         self.flush()
@@ -681,7 +738,7 @@ class RingLogStore:
             "total_bytes": int(total[1]),
             "last_seq": int(last[0]),
             "queue_depth": self._queue.qsize(),
-            "next_seq": self._next_seq,
+            "next_seq": self._queue.next_seq,
             "writer_failed": self._writer_failed,
             "dropped_count": self._dropped,
             "scopes": [
@@ -747,13 +804,19 @@ class RingLogStore:
             return value.replace(tzinfo=settings.timezone_info)
         return value.astimezone(settings.timezone_info)
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, timeout: float | None = None) -> sqlite3.Connection:
+        if timeout is None:
+            timeout = settings.ring_busy_timeout_seconds
         conn = sqlite3.connect(
-            self._path, timeout=settings.ring_busy_timeout_seconds, isolation_level=None, check_same_thread=False
+            self._path, timeout=timeout, isolation_level=None, check_same_thread=False
         )
-        conn.execute(f"PRAGMA busy_timeout={int(settings.ring_busy_timeout_seconds * 1000)}")
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        try:
+            conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error:
+            conn.close()
+            raise
         return conn
 
 

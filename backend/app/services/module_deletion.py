@@ -18,6 +18,7 @@ from ..module_loader import ModuleConfigError, get_module_physical_path
 from . import module_groups
 from .chrome_sync import delete_module_sync, invalidate_module_support
 from .maintenance import delete_execution_history
+from .module_directories import require_exclusive_directory
 from .module_retries import cancel_retry
 from .push_pool import detach_group_placeholders_for_module
 from .push_state import _refresh_batch_counts, invalidate_report_time, plan_is_frozen
@@ -79,7 +80,10 @@ async def delete_module_data(
 ) -> CommittedDeletion:
     """Roll back on failure. Once COMMIT starts, wait for its actual outcome."""
     key = module.key
-    physical = await asyncio.to_thread(_deletion_directory, module) if delete_files else None
+    physical = None
+    if delete_files:
+        await require_exclusive_directory(db, key, module.directory_name or key)
+        physical = await asyncio.to_thread(_deletion_directory, module)
     trash_path: Path | None = None
     cancelled = None
     try:

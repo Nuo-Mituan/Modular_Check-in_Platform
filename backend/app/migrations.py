@@ -299,6 +299,7 @@ async def migrate_schema() -> None:
         async with engine.begin() as connection:
             await _migrate_td19_output(connection)
             await connection.run_sync(_add_retry_group_columns)
+            await connection.run_sync(_add_supplement_columns)
             if engine.dialect.name == "postgresql":
                 await _ensure_outbox_retention_index(connection)
     if engine.dialect.name != "sqlite":
@@ -311,7 +312,25 @@ async def migrate_schema() -> None:
         await _migrate_group_columns(connection)
         await _migrate_user_columns(connection)
         await _migrate_idempotency_columns(connection)
+        await connection.run_sync(_add_supplement_columns)
     await _migrate_legacy_cycles()
+
+
+def _add_supplement_columns(connection: Connection) -> None:
+    """Keep historical channels intact. Never infer a destination from current settings."""
+    inspector = inspect(connection)
+    if not inspector.has_table("push_records"):
+        return
+    existing = {column["name"] for column in inspector.get_columns("push_records")}
+    timestamp = "TIMESTAMP WITHOUT TIME ZONE" if connection.dialect.name == "postgresql" else "DATETIME"
+    columns = {
+        "config_revision": "VARCHAR(64)", "supplement_group_id": "INTEGER",
+        "supplement_pool_id": "INTEGER", "claim_token": "VARCHAR(64)",
+        "claimed_at": timestamp, "next_attempt_at": timestamp,
+    }
+    for name, ddl in columns.items():
+        if name not in existing:
+            connection.exec_driver_sql(f'ALTER TABLE push_records ADD COLUMN "{name}" {ddl}')
 
 
 def _add_retry_group_columns(connection: Connection) -> None:

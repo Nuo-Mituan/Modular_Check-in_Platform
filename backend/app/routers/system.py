@@ -31,7 +31,7 @@ from ..schemas import (
     ChromeSettingsUpdateOut,
 )
 from ..scheduling import CYCLE_LABELS, REPEAT_CYCLES
-from ..services.maintenance import purge_old_logs
+from ..services.maintenance import update_log_retention
 from ..services.ring_log import ring_log
 from ..services.push_outbox import pending_count as outbox_pending_count
 from ..services.auth_sessions import invalidate_all_sessions
@@ -205,10 +205,7 @@ async def update_developer_mode(
     "/logs", response_model=LogSettingsUpdateOut, summary="修改日志保留天数并立即裁剪"
 )
 async def update_log_settings(payload: LogSettingsUpdate) -> LogSettingsUpdateOut:
-    removed_ring = await asyncio.to_thread(
-        ring_log.set_retention_days, payload.retention_days
-    )
-    removed_history, removed_files = await purge_old_logs(payload.retention_days)
+    removed_ring, removed_history, removed_files = await update_log_retention(payload.retention_days)
     current = await _log_settings()
     return LogSettingsUpdateOut(
         **current.model_dump(),

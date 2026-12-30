@@ -111,6 +111,10 @@
         </div>
         <div class="empty-state__title">无法加载执行记录</div>
         <div class="empty-state__desc">{{ streamError || '执行记录可能已被清理' }}</div>
+        <button v-if="canReload" type="button" class="ghost-btn" @click="reconnect">
+          <el-icon><RefreshRight /></el-icon>
+          重新加载
+        </button>
       </div>
     </div>
   </el-drawer>
@@ -149,6 +153,7 @@ const output = ref('')
 const loading = ref(false)
 const streaming = ref(false)
 const streamError = ref('')
+const canReload = ref(false)
 const terminal = ref(null)
 const elapsedSeconds = ref(0)
 const viewportWidth = ref(typeof window === 'undefined' ? 1200 : window.innerWidth)
@@ -209,10 +214,21 @@ function beginRequest(session) {
   return session.controller.signal
 }
 
+function scheduleRetry(session, retry) {
+  if (session.retries >= 3) return false
+  session.retries += 1
+  const timer = window.setTimeout(() => {
+    if (isCurrent(session) && session.timer === timer) retry(session)
+  }, 1000 * session.retries)
+  session.timer = timer
+  return true
+}
+
 async function load(session) {
   log.value = null
   output.value = ''
   streamError.value = ''
+  canReload.value = false
   lastSeq.value = 0
   if (!session.id && session.id !== 0) {
     streamError.value = '缺少执行记录 ID'
@@ -224,6 +240,7 @@ async function load(session) {
     const data = await logsApi.get(session.id, { signal })
     if (!isCurrent(session) || signal.aborted) return
     if (String(data.id) !== String(session.id)) throw new Error('执行记录 ID 不匹配')
+    session.retries = 0
     log.value = data
     output.value = data.output || ''
     lastSeq.value = Number(data.last_seq) || 0
@@ -238,6 +255,10 @@ async function load(session) {
   } catch (error) {
     if (isCurrent(session) && !signal.aborted) {
       streamError.value = error.message || '加载执行记录失败'
+      if (error.status === 503) {
+        canReload.value = true
+        if (scheduleRetry(session, load)) streamError.value = '执行日志暂时无法读取，正在重试…'
+      }
     }
   } finally {
     if (isCurrent(session)) loading.value = false
@@ -298,16 +319,11 @@ function startStream(session) {
     if (!active()) return
     session.controller.abort()
     streaming.value = false
-    if (session.retries >= 3) {
+    if (!scheduleRetry(session, startStream)) {
       confirmResult(session)
       return
     }
-    session.retries += 1
     streamError.value = `连接中断，正在从日志序号 ${lastSeq.value} 补读…`
-    const timer = window.setTimeout(() => {
-      if (session.timer === timer) startStream(session)
-    }, 1000 * session.retries)
-    session.timer = timer
   }
 
   streamExecutionLog(session.id, {
@@ -334,7 +350,8 @@ function startStream(session) {
 function reconnect() {
   if (!activeLoad) return
   activeLoad.retries = 0
-  startStream(activeLoad)
+  if (log.value) startStream(activeLoad)
+  else load(activeLoad)
 }
 
 function startTick() {

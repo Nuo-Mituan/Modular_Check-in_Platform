@@ -6,27 +6,16 @@ import asyncio
 import logging
 import os
 import re
-import shutil
 import secrets
+import shutil
 import stat
-import tempfile
+import uuid
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-
-from fastapi import UploadFile
+from typing import BinaryIO, Protocol
 
 from ..config import settings
-
-logger = logging.getLogger(__name__)
-
-
-def _close_quietly(handle: object) -> None:
-    try:
-        handle.close()  # type: ignore[attr-defined]
-    except Exception:
-        logger.debug("关闭模块上传临时文件失败", exc_info=True)
-from ..services.remote_url import RemoteUrlError, normalize_remote_url
-from .icon_policy import IconPolicyError, validate_file_extension_format
 from ..module_loader import (
     MODULE_KEY_PATTERN,
     ModuleConfig,
@@ -34,14 +23,40 @@ from ..module_loader import (
     parse_config_file,
     validate_module_key,
 )
+from .icon_policy import IconPolicyError, validate_file_extension_format
+from .module_directories import directory_changes, finish_before_cancel
+from .remote_url import RemoteUrlError, normalize_remote_url
+
+logger = logging.getLogger(__name__)
 
 MAX_FILES = 500
 MAX_TOTAL_UNCOMPRESSED = 64 * 1024 * 1024
 MAX_SINGLE_UNCOMPRESSED = 24 * 1024 * 1024
+UPLOAD_MARKER_PREFIX = "module_upload:"
+UPLOAD_TOKEN = re.compile(r"[0-9a-f]{32}")
 
 
 class ModuleUploadError(ValueError):
     pass
+
+
+def _close_quietly(handle: BinaryIO) -> None:
+    try:
+        handle.close()
+    except OSError:
+        logger.debug("关闭模块上传临时文件失败", exc_info=True)
+
+
+class UploadedArchive(Protocol):
+    filename: str | None
+    file: BinaryIO
+
+
+@dataclass(frozen=True)
+class ArchiveContents:
+    key: str
+    prefix: tuple[str, ...]
+    files: list[tuple[zipfile.ZipInfo, PurePosixPath]]
 
 
 def _sanitize_key(raw: str) -> str:
@@ -113,25 +128,35 @@ def _validate_archive(zf: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, PurePo
     return files
 
 
-def _resolve_upload_target(
-    files,
-    zip_filename: str,
-    requested_name: str | None,
-    overwrite: bool,
-    directory_name: str | None,
-    modules_dir: Path,
-) -> tuple[tuple[str, ...], str, str, Path]:
-    config_entry = next(item for item in files if item[1].name == "config.json")
-    prefix_parts = config_entry[1].parent.parts
+def inspect_archive(
+    stream: BinaryIO, filename: str, requested_name: str | None,
+) -> ArchiveContents:
+    """Read the seekable multipart spool before consulting the directory mapping."""
+    if not filename.lower().endswith(".zip"):
+        raise ModuleUploadError("目前仅支持上传 .zip 格式的模块压缩包")
+    size = stream.seek(0, os.SEEK_END)
+    if not size:
+        raise ModuleUploadError("上传的文件为空")
+    if size > settings.upload_max_mb * 1024 * 1024:
+        raise ModuleUploadError(f"压缩包超过 {settings.upload_max_mb} MB 上传限制")
+    try:
+        with zipfile.ZipFile(stream) as zf:
+            files = _validate_archive(zf)
+    except zipfile.BadZipFile as exc:
+        raise ModuleUploadError("上传的文件不是有效的 ZIP 压缩包") from exc
+    prefix = next(path.parent.parts for _, path in files if path.name == "config.json")
     if requested_name and requested_name.strip():
         key = validate_module_key(requested_name.strip())
-    elif prefix_parts:
-        key = _sanitize_key(prefix_parts[-1])
     else:
-        key = _sanitize_key(Path(zip_filename).stem)
-    physical_directory = validate_module_key(directory_name or key)
-    target = modules_dir / physical_directory
-    key_directory = modules_dir / key
+        key = _sanitize_key(prefix[-1] if prefix else Path(filename).stem)
+    return ArchiveContents(key, prefix, files)
+
+
+def _check_destination(key: str, target: Path, overwrite: bool) -> None:
+    physical_directory = target.name
+    key_directory = target.parent / key
+    if target.is_symlink() or (target.exists() and not target.is_dir()):
+        raise ModuleUploadError("目标路径不是有效的模块目录")
     if physical_directory != key and key_directory.exists():
         if not target.exists():
             raise ModuleUploadError(
@@ -143,10 +168,7 @@ def _resolve_upload_target(
             "请先清理冲突目录"
         )
     if target.exists() and not overwrite:
-        raise ModuleUploadError(
-            f"模块标识「{key}」已存在。如需覆盖，请勾选“覆盖同名模块”。"
-        )
-    return prefix_parts, key, physical_directory, target
+        raise ModuleUploadError(f"模块标识「{key}」已存在。如需覆盖，请勾选“覆盖同名模块”。")
 
 
 def _extract_archive_files(zf: zipfile.ZipFile, files, prefix_parts, temp_root: Path) -> None:
@@ -203,6 +225,88 @@ def _validate_extracted_module(temp_root: Path) -> ModuleConfig:
     return config
 
 
+@dataclass(frozen=True)
+class StagedModule:
+    """Keep new and previous trees on the same filesystem until commit is known."""
+
+    target: Path
+    token: str
+
+    @classmethod
+    def create(cls, directory: str) -> StagedModule:
+        if validate_module_key(directory) != directory:
+            raise ModuleUploadError("模块物理目录名不能包含首尾空格")
+        return cls(settings.modules_dir / directory, uuid.uuid4().hex)
+
+    @property
+    def stage(self) -> Path:
+        return self.target.parent / f".upload-{self.token}-{self.target.name}"
+
+    @property
+    def marker(self) -> str:
+        return UPLOAD_MARKER_PREFIX + self.token
+
+    def extract(self, stream: BinaryIO, archive: ArchiveContents) -> ModuleConfig:
+        self.stage.mkdir(mode=0o700, parents=True)
+        payload = self.stage / "new"
+        payload.mkdir()
+        with zipfile.ZipFile(stream) as zf:
+            _extract_archive_files(zf, archive.files, archive.prefix, payload)
+        stream.seek(0, os.SEEK_END)
+        config = _validate_extracted_module(payload)
+        if config.directory_name and config.directory_name != self.target.name:
+            raise ModuleUploadError(
+                f"directory_name={config.directory_name} 与实际目录 {self.target.name} 不一致"
+            )
+        return config
+
+    def publish(self, key: str, overwrite: bool) -> None:
+        _check_destination(key, self.target, overwrite)
+        if self.target.exists():
+            os.replace(self.target, self.stage / "old")
+        else:
+            (self.stage / "creating").touch()
+        os.replace(self.stage / "new", self.target)
+
+    def finish(self, committed: bool) -> None:
+        """Rollback is restartable even if interrupted between the two renames."""
+        if not self.stage.exists():
+            return
+        old, new = self.stage / "old", self.stage / "new"
+        if not committed:
+            if old.exists() or (self.stage / "creating").exists():
+                if self.target.exists() and not new.exists():
+                    os.replace(self.target, new)
+                if old.exists():
+                    if self.target.exists():
+                        raise OSError("模块目录发生变化，无法安全恢复备份")
+                    os.replace(old, self.target)
+        # Never interpret a partially removed tree as an unfinished publication.
+        retired = self.target.parent / f".upload-clean-{self.token}"
+        os.replace(self.stage, retired)
+        shutil.rmtree(retired)
+
+
+def recover_staged_directories(committed: dict[str, str]) -> None:
+    """Only handle our own transaction directories, before the first startup scan."""
+    root = settings.modules_dir
+    if not root.is_dir():
+        return
+    for path in list(root.iterdir()):
+        if not path.name.startswith(".upload-") or path.is_symlink() or not path.is_dir():
+            continue
+        token, _, directory = path.name.removeprefix(".upload-").partition("-")
+        if token == "clean" and UPLOAD_TOKEN.fullmatch(directory):
+            try:
+                shutil.rmtree(path)
+            except OSError:
+                logger.exception("暂存目录已退出安装流程，将在下次启动时清理：%s", path)
+            continue
+        if UPLOAD_TOKEN.fullmatch(token) and MODULE_KEY_PATTERN.fullmatch(directory):
+            staged = StagedModule(root / directory, token)
+            staged.finish(committed.get(staged.marker) == directory)
+
+
 def _install_zip_sync(
     zip_path: Path,
     zip_filename: str,
@@ -210,99 +314,43 @@ def _install_zip_sync(
     overwrite: bool,
     directory_name: str | None = None,
 ) -> tuple[str, ModuleConfig]:
-    modules_dir = settings.modules_dir.resolve()
-    modules_dir.mkdir(parents=True, exist_ok=True)
+    """Filesystem-only installer for callers without a module catalog."""
+    stream = zip_path.open("rb")
     try:
-        zf = zipfile.ZipFile(zip_path)
-    except zipfile.BadZipFile as exc:
-        raise ModuleUploadError("上传的文件不是有效的 ZIP 压缩包") from exc
-
-    temp_root: Path | None = None
-    backup_path: Path | None = None
-    target: Path = modules_dir
-    try:
-        with zf:
-            files = _validate_archive(zf)
-            prefix_parts, key, physical_directory, target = _resolve_upload_target(
-                files, zip_filename, requested_name, overwrite, directory_name,
-                modules_dir,
-            )
-            temp_root = Path(
-                tempfile.mkdtemp(prefix=".upload-", dir=str(modules_dir))
-            )
-            _extract_archive_files(zf, files, prefix_parts, temp_root)
-        config = _validate_extracted_module(temp_root)
-        if target.exists():
-            backup_path = modules_dir / f".backup-{physical_directory}-{secrets.token_hex(4)}"
-            os.replace(target, backup_path)
+        archive = inspect_archive(stream, zip_filename, requested_name)
+        staged = StagedModule.create(directory_name or archive.key)
+        installed = False
         try:
-            os.replace(temp_root, target)
-            temp_root = None
-        except OSError:
-            if backup_path is not None and backup_path.exists() and not target.exists():
-                os.replace(backup_path, target)
-                backup_path = None
-            raise
-        if backup_path is not None and backup_path.exists():
-            shutil.rmtree(backup_path, ignore_errors=True)
-            backup_path = None
-        return key, config
+            config = staged.extract(stream, archive)
+            staged.publish(archive.key, overwrite)
+            installed = True
+            return archive.key, config
+        finally:
+            staged.finish(installed)
     finally:
-        if temp_root is not None and temp_root.exists():
-            shutil.rmtree(temp_root, ignore_errors=True)
-        if backup_path is not None and backup_path.exists() and target is not None:
-            if not target.exists():
-                os.replace(backup_path, target)
+        _close_quietly(stream)
 
 
 async def install_module_upload(
-    upload: UploadFile,
+    upload: UploadedArchive,
     requested_name: str | None,
     overwrite: bool,
     directory_name: str | None = None,
 ) -> tuple[str, ModuleConfig]:
-    filename = upload.filename or "module.zip"
-    if not filename.lower().endswith(".zip"):
-        raise ModuleUploadError("目前仅支持上传 .zip 格式的模块压缩包")
-
-    max_bytes = settings.upload_max_mb * 1024 * 1024
-    temp_file = await asyncio.to_thread(
-        tempfile.NamedTemporaryFile,
-        prefix="module-upload-",
-        suffix=".zip",
-        dir=str(settings.data_dir),
-        delete=False,
-    )
-    temp_path = Path(temp_file.name)
-    total = 0
-    try:
-        while True:
-            chunk = await upload.read(1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise ModuleUploadError(
-                    f"压缩包超过 {settings.upload_max_mb} MB 上传限制"
-                )
-            await asyncio.to_thread(temp_file.write, chunk)
-        await asyncio.to_thread(temp_file.close)
-        if total == 0:
-            raise ModuleUploadError("上传的文件为空")
-        return await asyncio.to_thread(
-            _install_zip_sync,
-            temp_path,
-            filename,
-            requested_name,
-            overwrite,
-            directory_name,
-        )
-    finally:
-        await asyncio.to_thread(_close_quietly, temp_file)
+    """Filesystem-only compatibility entry point. API uploads use install_and_sync."""
+    archive = await finish_before_cancel(asyncio.to_thread(
+        inspect_archive, upload.file, upload.filename or "module.zip", requested_name,
+    ))
+    staged = StagedModule.create(directory_name or archive.key)
+    async with directory_changes.mutation():
+        installed = False
         try:
-            await asyncio.to_thread(temp_path.unlink, missing_ok=True)
-        except OSError:
-            pass
+            config = await finish_before_cancel(asyncio.to_thread(staged.extract, upload.file, archive))
+            await finish_before_cancel(asyncio.to_thread(staged.publish, archive.key, overwrite))
+            installed = True
+            return archive.key, config
+        finally:
+            await finish_before_cancel(asyncio.to_thread(staged.finish, installed))
 
 
 def remove_module_directory(key: str) -> bool:

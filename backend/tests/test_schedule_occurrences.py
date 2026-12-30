@@ -501,15 +501,13 @@ async def test_early_result_uses_real_delivery_and_only_the_old_date(env, monkey
 async def test_group_arriving_during_timeout_delivery_uses_group_supplement(env, monkeypatch):
     cycle = "2026-04-03"
     config = {"channel": "mock", "config": {}, "title_template": "{module_name}", "body_template": "{details}"}
-    monkeypatch.setattr(push, "load_push_config", AsyncMock(return_value=config))
-    monkeypatch.setattr(push, "ring_log", Mock())
+    monkeypatch.setattr(push_delivery, "load_push_config", AsyncMock(return_value=config))
     monkeypatch.setattr(push_delivery, "ring_log", Mock())
     monkeypatch.setattr(push_delivery, "_load_push_config", AsyncMock(return_value=config))
     monkeypatch.setattr(push_delivery, "drain_outbox", AsyncMock())
     monkeypatch.setattr(settings, "push_after_flush_mode", "single")
     supplement = AsyncMock(return_value={"sent": True, "channel": "mock"})
     module_supplement = AsyncMock()
-    monkeypatch.setattr(push, "send_message", supplement)
     monkeypatch.setattr(push_delivery, "_supplement_after_flush", module_supplement)
     with freeze_time("2026-04-03 23:59:00+08:00", real_asyncio=True) as frozen:
         job = await install(env, True, "23:59", unified=True)
@@ -524,6 +522,8 @@ async def test_group_arriving_during_timeout_delivery_uses_group_supplement(env,
             return execution.ExecutionOutcome("success", "ok")
 
         async def send(*_args, **_kwargs):
+            if str(_kwargs.get("idempotency_key")).startswith("supplement:"):
+                return await supplement(*_args, **_kwargs)
             sending.set()
             await sent.wait()
             return {"sent": True, "channel": "mock"}
@@ -543,6 +543,7 @@ async def test_group_arriving_during_timeout_delivery_uses_group_supplement(env,
             finally:
                 sent.set()
         supplement.assert_awaited_once()
+        assert supplement.await_args is not None and "本次组级结果" in supplement.await_args.args[3]
         module_supplement.assert_not_awaited()
         async with env.db() as db:
             assert (await db.scalars(select(PushBatch.status))).one() == "timeout"
@@ -550,3 +551,46 @@ async def test_group_arriving_during_timeout_delivery_uses_group_supplement(env,
                 ("unified", cycle), ("group_independent", cycle),
             ]
             assert await db.scalar(select(PushPool.id)) is None
+
+
+@pytest.mark.parametrize("cycle,sub,next_day", [
+    ("daily", "", "2026-04-04"), ("weekly", "1", "2026-04-06"),
+    ("monthly_15", "", "2026-04-15"), ("monthly", "2", "2026-05-02"),
+    ("yearly", "2-29", "2028-02-29"),
+])
+async def test_early_group_window_before_planner_runs_once(env, cycle, sub, next_day):
+    with freeze_time("2026-04-03 22:00:00+08:00", real_asyncio=True) as clock:
+        async with env.db.begin() as db:
+            db.add(Module(id=1, key="m", name="m", enabled=True))
+            db.add(ModuleGroup(id=1, name="early", type="execution", repeat_cycle=cycle,
+                               repeat_sub_value=sub, start_time="00:01", end_time="00:04"))
+            db.add(ModuleGroupMember(group_id=1, module_id=1, position=0))
+        job = await refresh(env, True)
+        assert job is not None
+        due = job.trigger.run_date.astimezone(settings.timezone_info)
+        assert due.date().isoformat() == next_day
+        assert 60 <= due.hour * 3600 + due.minute * 60 + due.second <= 240
+        clock.move_to(due.replace(hour=0, minute=0, second=0))
+        await env.service._retry_groups()
+        assert env.jobs.get_job("group:1:exec").trigger.run_date == due
+        clock.move_to(due)
+        await asyncio.gather(invoke(job), invoke(job))
+        env.perform.assert_awaited_once()
+        assert (await rows(env, True))[0].status == "executed"
+
+
+@pytest.mark.parametrize("second,expected", [(59, None), (56, None), (55, 60), (40, 45), (1, 30)])
+async def test_fallback_cannot_leave_window(env, monkeypatch, second, expected):
+    monkeypatch.setattr(settings, "schedule_min_lead_seconds", 5)
+    start = datetime.fromisoformat("2026-04-03T08:00:00+08:00")
+    with freeze_time(start + timedelta(seconds=second), real_asyncio=True):
+        async with env.db.begin() as db:
+            db.add(Module(id=1, key="m", name="m", enabled=True, start_time="08:00", end_time="08:01"))
+        await env.service._run_fallback(1)
+        job = env.jobs.get_job("module:1:exec")
+        if expected is None:
+            assert job is None and not await rows(env, False)
+        else:
+            assert job.trigger.run_date == start + timedelta(seconds=expected)
+            assert len(await rows(env, False)) == 1
+            assert (await schedules.apply_fallback(1))[1] is False

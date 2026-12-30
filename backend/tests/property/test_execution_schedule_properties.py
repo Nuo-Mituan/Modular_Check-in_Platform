@@ -8,7 +8,6 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -91,12 +90,13 @@ def test_loads_keep_their_own_local_imports(keys) -> None:
 @pytest.mark.property
 def test_group_source_and_suppression(scheduled, enabled) -> None:
     """ADR-INVARIANT: group-attempt-source"""
-    member = SimpleNamespace(id=7, enabled=enabled, load_error=None, push_unified=True)
+    member = Module(id=7, key="m7", name="module", enabled=enabled, load_error=None, push_unified=True)
+    membership = ModuleGroupMember(group_id=1, module_id=7, position=0)
     with (
-        patch.object(execution, "run_scheduled", return_value=None) as run,
+        patch.object(execution, "run_scheduled_result", return_value=None) as run,
         patch("app.services.push_pool.record_unified_result") as record,
     ):
-        assert asyncio.run(module_groups._run_group_members([(None, member)], scheduled=scheduled)) == 0
+        assert asyncio.run(module_groups._run_group_members([(membership, member)], scheduled=scheduled)) == 0
         if enabled:
             run.assert_awaited_once_with(7, suppress_push=True, trigger="schedule" if scheduled else "manual")
         else:

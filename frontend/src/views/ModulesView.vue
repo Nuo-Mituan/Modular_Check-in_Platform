@@ -277,7 +277,7 @@
             :disabled="isRunning(module) || Boolean(module.load_error)"
             @click="runNow(module)"
           >
-            <el-icon :class="{ 'is-loading': running[module.id] }">
+            <el-icon :class="{ 'is-loading': isRunning(module) }">
               <VideoPlay />
             </el-icon>
             {{ isRunning(module) ? '执行中' : '立即执行' }}
@@ -438,7 +438,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -470,12 +470,14 @@ import StatusTag from '@/components/StatusTag.vue'
 import RunLogDrawer from '@/components/RunLogDrawer.vue'
 import { groupsApi, modulesApi } from '@/api'
 import { useAppStore } from '@/stores/app'
+import { useModuleRuns } from '@/composables/useModuleRuns'
 import { cycleDayLabel, describeSchedule, scheduleStatusMeta } from '@/utils/schedule'
 import { formatDateTime, timeFromNow } from '@/utils/format'
 
 const router = useRouter()
 const appStore = useAppStore()
 const uploadMaxMb = computed(() => {
+  if (!appStore.metaLoaded) return null
   const limit = appStore.meta?.upload_max_mb
   return Number.isSafeInteger(limit) && limit > 0 ? limit : null
 })
@@ -492,11 +494,8 @@ const initialLoading = ref(true)
 const scanning = ref(false)
 const scanErrors = ref([])
 const toggling = reactive({})
-const running = reactive({})
-
-const logDrawerOpen = ref(false)
-const selectedLogId = ref(null)
-const activeLogTitle = ref('执行日志')
+const { logDrawerOpen, selectedLogId, activeLogTitle, isRunning, runNow, handleRunFinished } =
+  useModuleRuns(modules, () => load(true))
 
 const uploadDialogOpen = ref(false)
 const uploadSubmitting = ref(false)
@@ -545,20 +544,30 @@ function resetFilters() {
   filter.value = 'all'
 }
 
+let catalogRequest = 0
+let active = true
+onBeforeUnmount(() => { active = false })
+
 async function load(silent = false) {
+  if (!active) return false
+  const request = ++catalogRequest
   if (!silent) loading.value = true
   try {
     const [moduleList, groupList] = await Promise.all([
       modulesApi.list(),
       groupsApi.list(),
     ])
+    if (!active || request !== catalogRequest) return false
     modules.value = moduleList
     groups.value = groupList
+    return true
   } catch {
-    // The HTTP layer shows the error.
+    return false
   } finally {
-    loading.value = false
-    initialLoading.value = false
+    if (active && request === catalogRequest) {
+      loading.value = false
+      initialLoading.value = false
+    }
   }
 }
 
@@ -593,31 +602,6 @@ async function toggleModule(module) {
   } finally {
     toggling[module.id] = false
   }
-}
-
-function isRunning(module) {
-  return Boolean(running[module.id]) || module.last_status === 'running'
-}
-
-async function runNow(module) {
-  if (running[module.id]) return
-  running[module.id] = true
-  try {
-    const result = await modulesApi.run(module.id)
-    module.last_status = 'running'
-    module.last_run_at = new Date().toISOString()
-    selectedLogId.value = result.log_id
-    activeLogTitle.value = module.name
-    logDrawerOpen.value = true
-  } catch {
-    // Error already displayed.
-  } finally {
-    running[module.id] = false
-  }
-}
-
-async function handleRunFinished() {
-  await load(true)
 }
 
 function goDetail(module) {
@@ -712,7 +696,7 @@ function goGroup(group) {
 }
 
 function openUpload() {
-  appStore.fetchMeta()
+  appStore.fetchMeta(true)
   uploadDialogOpen.value = true
 }
 

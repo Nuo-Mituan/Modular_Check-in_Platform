@@ -65,7 +65,7 @@ export const pushApi = {
 }
 
 export const logsApi = {
-  list: (params) => http.get('/logs', { params }),
+  list: (params, { signal, silent } = {}) => http.get('/logs', { params, signal, silent }),
   get: (id, { signal } = {}) => http.get(`/logs/${id}`, { signal, silent: true }),
   clear: (moduleId) =>
     http.delete('/logs', {

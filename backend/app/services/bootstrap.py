@@ -14,8 +14,13 @@ from ..database import SessionLocal
 from ..models import Module, User
 from ..module_loader import SyncResult, sync_modules
 from ..security import hash_password, verify_password
+from .module_installation import recover_module_uploads
 
 logger = logging.getLogger(__name__)
+
+
+class ModuleRecoveryError(RuntimeError):
+    """Startup cannot safely schedule a module with an unresolved installation."""
 
 
 async def seed_admin() -> bool:
@@ -67,4 +72,8 @@ async def load_all_modules() -> list[Module]:
 
 async def initialize_modules() -> SyncResult:
     async with SessionLocal() as db:
+        try:
+            await recover_module_uploads(db)
+        except Exception as exc:
+            raise ModuleRecoveryError("无法恢复模块安装，已保留暂存目录，请修复后重启") from exc
         return await sync_modules(db)

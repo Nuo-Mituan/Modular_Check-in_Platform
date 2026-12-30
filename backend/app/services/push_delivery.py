@@ -21,7 +21,7 @@ import logging
 from dataclasses import dataclass
 from enum import Enum
 from typing import Literal, cast
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
@@ -30,7 +30,7 @@ from .push_lock import get_cycle_lock as _lock
 from .push_plan import _timeout_at_for_cycle
 from .push_plan import cycle_id_for
 from ..models import (
-    TRIGGER_RETRY,
+    TRIGGER_SCHEDULE,
     PushBatch,
     PushPool,
     PushRecord,
@@ -38,15 +38,14 @@ from ..models import (
 from ..timeutils import utcnow
 from .push_outbox import drain as drain_outbox, enqueue as enqueue_outbox, make_idempotency_key
 from .push_summary import render_summary
+from . import push_supplements as supplements
 from .push import (
-    EVENT_LABELS,
     PushConfigError,
     load_push_config,
     load_unified_settings,
-    render_template,
     send_message,
 )
-from .redaction import redact_text
+from .redaction import redact_text, sensitive_values
 from .module_retries import batch_waiting_for_retries
 from .push_state import (
     BatchStatus,
@@ -60,6 +59,7 @@ from .push_state import (
     BATCH_FAILED,
     get_due_and_expire_batches,
     has_running_group,
+    awaiting_group_plans,
     has_active_delivery,
     can_deliver,
     fallback_finished,
@@ -88,184 +88,109 @@ FLUSH_TIMEOUT = "timeout"
 # ---------------------------------------------------------------------------
 
 
-async def _send_supplement(
-    module_id: int,
-    module_key: str,
-    module_name: str,
-    cycle_id: str,
-    status: str,
-    message: str,
+def _supplements_enabled() -> bool:
+    return settings.push_after_flush_mode == "single"
+
+
+async def _submit_supplement(
+    cycle_id: str, module_id: int | None, group_id: int | None,
+    module_key: str, module_name: str, status: str, message: str, details: str,
 ) -> bool:
-    if settings.push_after_flush_mode != "single":
-        return True
-    try:
-        async with SessionLocal() as db:
-            config = await load_push_config(db)
-    except PushConfigError as exc:
-        logger.warning("补发单条读取推送配置失败：%s", exc)
-        return False
-    if config["channel"] == "none":
-        return False
-    variables = {
-        "event": EVENT_LABELS.get("success" if status == "success" else "failure", status),
-        "module_name": module_name,
-        "module_key": module_key,
-        "account": "—",
-        "status": "成功" if status == "success" else "失败",
-        "result": message,
-        "duration": "—",
-        "error": "" if status == "success" else message,
-        "time": datetime.now(settings.timezone_info).strftime("%Y-%m-%d %H:%M:%S"),
-        "summary": message,
-        "details": f"批次 {cycle_id} 已汇总，补发本条手动补执行结果",
-    }
-    title = render_template(config["title_template"], variables)  # type: ignore[arg-type]  # TypedDict value invariance; runtime only reads
-    body = render_template(config["body_template"], variables)  # type: ignore[arg-type]  # TypedDict value invariance; runtime only reads
-    key = make_idempotency_key("supplement", cycle_id, module_id, message, clock.time_ns())
-    async with SessionLocal() as db:
-        record = PushRecord(
-            kind="supplement",
-            channel=str(config["channel"]),
-            module_id=module_id,
-            module_key=module_key,
-            module_name=module_name,
-            cycle_id=cycle_id,
-            idempotency_key=key,
-            status="pending",
-            title=title,
-            body=body,
+    """Terminal callbacks use the same registration and lease as in-flight arrivals."""
+    config = await _load_push_config() if _supplements_enabled() else None
+    async with SessionLocal.begin() as db:
+        if config is None or config["channel"] == "none":
+            reason = "mode=none" if config is None else "未配置推送渠道"
+            await supplements.record_unhandled(db, cycle_id, module_id, group_id, reason)
+            return False
+        record_id = await supplements.register(
+            db, config, cycle_id=cycle_id, module_id=module_id, group_id=group_id,
+            module_key=module_key, module_name=module_name, status=status, message=message, details=details,
         )
-        db.add(record)
-        await db.commit()
-        record_id = record.id
-    result = await send_message(
-        config["channel"],
-        config["config"],  # type: ignore[arg-type]  # TypedDict value invariance; runtime only reads
-        title,
-        body,
-        idempotency_key=key,
-    )
-    async with SessionLocal() as db:
-        stored = await db.get(PushRecord, record_id)
-        if stored is not None:
-            # Keep failed supplements pending for recover_pending_supplements.
-            stored.status = "success" if result.get("sent") else "pending"
-            stored.response = redact_text(
-                json.dumps(result, ensure_ascii=False)[: settings.push_response_max_chars]
-            )
-            stored.error = (
-                None
-                if result.get("sent")
-                else redact_text(str(result.get("error") or ""))
-            )
-            await db.commit()
-    await asyncio.to_thread(
-        ring_log.append_push,
-        (
-            f"flush 后手动补发 cycle={cycle_id} module={module_key} "
-            f"sent={bool(result.get('sent'))}"
-        ),
-        "INFO" if result.get("sent") else "ERROR",
-    )
-    return bool(result.get("sent"))
+        if record_id is None:
+            return await db.scalar(select(PushRecord.status).where(
+                PushRecord.idempotency_key == supplements.business_key(cycle_id, module_id, group_id),
+            )) == "success"
+    return await _deliver_supplement(record_id) is True
 
 
-async def recover_pending_supplements() -> int:
-    """Re-send stale pending supplement records with short transactions."""
-    cutoff = datetime.now(timezone.utc) - timedelta(minutes=5)
-    async with SessionLocal() as db:
-        rows = list(
-            (
-                await db.execute(
-                    select(PushRecord).where(
-                        PushRecord.kind == "supplement",
-                        PushRecord.status == "pending",
-                        PushRecord.created_at < cutoff,
-                    ).limit(50)
-                )
-            ).scalars()
-        )
-        if not rows:
-            return 0
-        try:
-            config = await load_push_config(db)
-        except Exception:
-            logger.exception(
-                "推送恢复读取配置失败，本轮跳过，PENDING 记录下轮重试"
-            )
-            return 0
-        if config["channel"] == "none":
-            return 0
-        pending = [
-            (r.id, r.title or "", r.body or "", r.idempotency_key or "",
-             r.created_at)
-            for r in rows
-        ]
-    retried = 0
-    for record_id, title, body, key, created_at in pending:
-        try:
-            result = await send_message(
-                config["channel"], config["config"], title, body,  # type: ignore[arg-type]  # TypedDict value invariance
-                idempotency_key=key,
-            )
-            async with SessionLocal() as db:
-                row = await db.get(PushRecord, record_id)
-                if row is None:
-                    continue
-                row.response = redact_text(
-                    json.dumps(result, ensure_ascii=False)[: settings.push_response_max_chars]
-                )
-                if result.get("sent"):
-                    row.status = "success"
-                    row.error = None
-                elif datetime.now(timezone.utc) - created_at > timedelta(hours=24):
-                    row.status = "failed"
-                    row.error = redact_text(str(result.get("error") or "重发超过 24 小时"))
-                if row.status != "pending" and row.cycle_id is not None:
-                    await db.execute(
-                        delete(PushPool).where(
-                            PushPool.cycle_id == row.cycle_id,
-                            PushPool.module_id == row.module_id,
-                            PushPool.group_id.is_(None),
-                        )
-                    )
-                    if await details_cleared(db, row.cycle_id):
-                        await db.execute(update(PushBatch).where(
-                            PushBatch.cycle_id == row.cycle_id,
-                        ).values(details_cleared=True))
-                await db.commit()
-            retried += 1
-        except Exception:
-            logger.exception("补发 PENDING 记录恢复失败 id=%s", record_id)
-            continue
-    return retried
+async def _send_group_supplement(
+    group_id: int, group_name: str, cycle_id: str, status: str, message: str, details: str,
+) -> bool:
+    return await _submit_supplement(
+        cycle_id, None, group_id, f"group:{group_id}", group_name, status, message, details,
+    )
 
 
 async def _supplement_after_flush(
-    module_id: int,
-    module_key: str,
-    module_name: str,
-    cycle_id: str,
-    trigger: str,
-    status: str,
-    message: str,
+    module_id: int, module_key: str, module_name: str, cycle_id: str,
+    trigger: str, status: str, message: str,
 ) -> bool:
-    """Return True only when the late result was actually delivered.
-
-    mode=none intentionally sends nothing, so callers must keep the pool row
-    instead of treating the result as consumed.
-    """
-    if trigger != "schedule":
+    if trigger != TRIGGER_SCHEDULE:
         return False
-    if settings.push_after_flush_mode == "single":
-        return await _send_supplement(
-            module_id, module_key, module_name, cycle_id, status, message
-        )
-    logger.warning(
-        "push_after_flush_mode=none：迟到结果保留池明细 cycle=%s module=%s",
-        cycle_id, module_key,
+    return await _submit_supplement(
+        cycle_id, module_id, None, module_key, module_name, status, message, "",
     )
-    return False
+
+
+async def _deliver_supplement(record_id: int) -> bool | None:
+    """Return None if no network attempt was made. Never hold a DB writer during I/O."""
+    if not _supplements_enabled():
+        return None
+    async with SessionLocal.begin() as db:
+        record = await supplements.claim(db, record_id)
+    if record is None:
+        return None
+    try:
+        async with SessionLocal() as db:
+            config = await load_push_config(db)
+        paused = supplements.destination_error(record, config)
+    except Exception:
+        logger.exception("读取补发渠道失败 id=%s", record_id)
+        paused = "推送渠道配置暂不可用，暂停补发"
+    if paused:
+        async with SessionLocal.begin() as db:
+            await supplements.finish(db, record, None, paused=paused)
+        return None
+    with sensitive_values([str(value) for value in config["config"].values()]):
+        try:
+            result = await send_message(
+                record.channel, cast(dict[str, object], config["config"]), record.title or "",
+                record.body or "", idempotency_key=record.idempotency_key,
+            )
+        except Exception as exc:
+            logger.exception("补发渠道发送异常 id=%s", record_id)
+            result = {"sent": False, "error": f"补发异常：{type(exc).__name__}"}
+        async with SessionLocal.begin() as db:
+            sent = await supplements.finish(db, record, result)
+    if record.supplement_pool_id is None:
+        try:
+            await asyncio.to_thread(
+                ring_log.append_push,
+                f"补发 cycle={record.cycle_id} module={record.module_key} sent={sent}",
+                "INFO" if sent else "ERROR",
+            )
+        except Exception:
+            logger.exception("补发结果已提交，记录日志失败 id=%s", record_id)
+    return sent
+
+
+async def recover_pending_supplements() -> int:
+    """The sender and the recovery sweep contend for the same durable claim."""
+    if not _supplements_enabled():
+        return 0
+    async with SessionLocal() as db:
+        pending = await supplements.candidates(db)
+    retried = 0
+    for record_id in pending:
+        try:
+            if await _deliver_supplement(record_id) is not None:
+                retried += 1
+        except Exception:
+            logger.exception("补发记录恢复失败 id=%s", record_id)
+    return retried
+
+
 # ---------------------------------------------------------------------------
 # Main / timeout flush execution
 # ---------------------------------------------------------------------------
@@ -383,9 +308,13 @@ async def _prepare_flush(
             batch.trigger_at is None or (batch.timeout_at is not None and batch.timeout_at <= now)
         ):
             return None
+        resuming = batch.delivery_started_at is not None
         token = await _claim_batch(db, batch, now, timeout)
         if token is None:
             return _FlushResult.CONTENDED
+        if not timeout and not resuming and await awaiting_group_plans(db, cycle_id):
+            # The uncommitted claim rolls back even for an all-skipped snapshot.
+            return None
         rows = list(await db.scalars(
             select(PushPool).where(PushPool.cycle_id == cycle_id).order_by(PushPool.id)
         ))
@@ -461,63 +390,41 @@ async def _flush_result(
         if batch is None:
             logger.warning("忽略失去发送租约的批次 cycle=%s", cycle_id)
             return _FlushResult.CONTENDED
-        claim_at = batch.delivery_started_at
-        await _finalize_flush(db, batch, prepared.counts, prepared.summary, config, result, mode=mode)
+        pending = await _finalize_flush(db, batch, prepared.counts, prepared.summary, config, result, mode=mode)
     await _drain_committed_audits()
     if not result.sent:
         return _FlushResult.FAILED
-    if claim_at is not None and not batch.details_cleared:
+    for record_id in pending:
         try:
-            await _deliver_late_rows(cycle_id, prepared.batch_id, claim_at)
+            await _deliver_supplement(record_id)
         except Exception:
-            logger.exception("汇总已送达，补发处理未完成 cycle=%s", cycle_id)
+            logger.exception("汇总已送达，补发待恢复 cycle=%s record=%s", cycle_id, record_id)
     return _FlushResult.SENT
 
 
-async def _deliver_late_row(row: PushPool) -> bool:
-    message = row.message or row.details or ""
-    if row.group_id is not None:
-        from .push_pool import _send_group_supplement
-
-        return await _send_group_supplement(
-            row.group_id, row.module_name, row.cycle_id, row.status, message, row.details or "",
+async def _register_late_rows(db: AsyncSession, batch: PushBatch, config: dict[str, object]) -> list[int]:
+    """Remove the sent snapshot and register remaining scheduled results before commit."""
+    stmt = delete(PushPool).where(PushPool.cycle_id == batch.cycle_id)
+    if batch.delivery_started_at is not None:
+        stmt = stmt.where(or_(
+            PushPool.updated_at <= batch.delivery_started_at,
+            PushPool.trigger != TRIGGER_SCHEDULE,
+        ))
+    await db.execute(stmt)
+    if batch.delivery_started_at is None or not _supplements_enabled():
+        return []
+    rows = await db.scalars(select(PushPool).where(PushPool.cycle_id == batch.cycle_id).order_by(PushPool.id))
+    pending = []
+    for row in rows:
+        record_id = await supplements.register(
+            db, config, cycle_id=batch.cycle_id, module_id=row.module_id, group_id=row.group_id,
+            module_key=row.module_key, module_name=row.module_name, status=row.status,
+            message=row.message or row.details or "", details=row.details or "",
+            batch_id=batch.id, pool_id=row.id,
         )
-    return await _supplement_after_flush(
-        row.module_id, row.module_key, row.module_name, row.cycle_id, "schedule", row.status, message,
-    )
-
-
-async def _deliver_late_rows(cycle_id: str, batch_id: int, claim_at: datetime) -> None:
-    async with SessionLocal() as db:
-        late_rows = list(await db.scalars(select(PushPool).where(
-            PushPool.cycle_id == cycle_id,
-            PushPool.updated_at > claim_at,
-            PushPool.trigger != TRIGGER_RETRY,
-        )))
-    sent_ids: list[int] = []
-    for row in late_rows:
-        try:
-            handled = await _deliver_late_row(row)
-        except Exception:
-            logger.exception("迟到结果补发异常 id=%s cycle=%s", row.id, cycle_id)
-            handled = False
-        if handled:
-            sent_ids.append(row.id)
-        else:
-            logger.error("迟到结果补发失败，保留池明细 id=%s cycle=%s", row.id, cycle_id)
-            async with SessionLocal.begin() as db:
-                enqueue_outbox(
-                    db, idempotency_key=make_idempotency_key("late-supplement-failed", cycle_id, row.id),
-                    kind="supplement_failed", message=f"迟到结果补发失败 cycle={cycle_id} pool_id={row.id}",
-                    level="ERROR", batch_id=batch_id,
-                )
-    if sent_ids:
-        async with _lock(cycle_id), SessionLocal.begin() as db:
-            await db.execute(delete(PushPool).where(
-                PushPool.cycle_id == cycle_id, PushPool.id.in_(sent_ids),
-            ))
-            if await details_cleared(db, cycle_id):
-                await db.execute(update(PushBatch).where(PushBatch.id == batch_id).values(details_cleared=True))
+        if record_id is not None:
+            pending.append(record_id)
+    return pending
 
 
 async def maybe_flush_batch(cycle_id: str | None = None) -> bool:
@@ -626,7 +533,7 @@ async def _finalize_flush(
     result: SendOutcome,
     *,
     mode: str,
-) -> None:
+) -> list[int]:
     timeout = mode == FLUSH_TIMEOUT
     success = result.sent
     if timeout:
@@ -680,18 +587,13 @@ async def _finalize_flush(
             f"skipped={counts['skipped']} timeout={counts['timeout']}"
         ),
     )
-    if success:
-        stmt = delete(PushPool).where(PushPool.cycle_id == batch.cycle_id)
-        if batch.delivery_started_at is not None:
-            stmt = stmt.where(or_(
-                PushPool.updated_at <= batch.delivery_started_at,
-                PushPool.trigger == TRIGGER_RETRY,
-            ))
-        await db.execute(stmt)
+    await db.flush()
+    pending = await _register_late_rows(db, batch, config) if success else []
     batch.details_cleared = await details_cleared(db, batch.cycle_id)
     batch.delivery_started_at = None
     batch.delivery_claim_token = None
     await db.commit()
+    return pending
 
 
 # ---------------------------------------------------------------------------

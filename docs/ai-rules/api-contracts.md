@@ -57,15 +57,24 @@
 
 ### 扫描、暂停与分组归属
 
+- 扫描写入前核对目录是否发生变更。若读盘期间发生删除、安装或回滚，扫描会重新读盘。物理目录取 `directory_name`，空值或空字符串回退到 `key`。
 - 已识别模块的扫描错误以 API key 报告，并同步写入 `load_error`。扫描异常时保留 `enabled` 并撤销任务，修复重扫后仅恢复仍启用模块的有效计划。列表和详情不展示被挂起的待执行时间。
 - 列表与详情允许暂停加载异常的已启用模块。PATCH 暂停无需读取磁盘配置，禁用、取消待执行计划和删除重试一起提交。异常模块暂停后不能再次启用，直到文件修复并重扫成功。
 - `POST /api/groups/{group_id}/modules` 重复加到同组返回原组详情，已有其他执行分组时返回 HTTP 400。普通分组可多选。成员增删及分组删除遇到分组或模块锁忙时返回 HTTP 409。详见[分组契约](../API_CONTRACTS.md#模块分组)。
+
+- 执行分组成员请求单独重新生成计划时返回 HTTP 409，退出执行分组后恢复独立规划。
+
+### ZIP 安装
+
+- `POST /api/modules/upload` 优先使用表单 `name` 作为 API key，省略时依次从配置所在的一级目录、ZIP 文件名推导。已有记录始终沿用其物理目录。上传前后目录归属或目标身份变化、目录有其他所有者时返回 HTTP 409，`overwrite=true` 也不能覆盖其他模块。
+- 声明的 `directory_name` 与目标不符、目标扫描异常或 `load_error` 非空时返回 HTTP 400。无关模块的扫描错误不影响目标安装。确认提交后返回原有 `UploadResponse`，包含 `message` 和 `module`。提交结果暂时无法确认时返回 HTTP 503，并保留恢复所需的文件。
 
 ### 模块删除与执行
 
 - `POST /api/groups/{group_id}/run` 默认同步返回 200。`?background=true` 返回 202 和 `GroupRunOut`，重复请求复用正在运行的任务。刷新从详情的 `active_run` 恢复，按 `GET /api/groups/{group_id}/run?run_id=…` 查询。只有 `completed` 才能用返回的统计更新页面。详见[手动执行与进度查询](../API_CONTRACTS.md#手动执行与进度查询)。
 - 模块目录和两类分组详情统一使用 `module_query_service` 的输出。计划按模块和本期执行日配对，普通分组也显示模块的实际执行分组归属。
 - 删除和执行启动互斥。模块正在执行、所属执行分组忙，或删除前复核发现模块身份或执行分组已经改变时，删除返回 HTTP 409。重复启动运行中的模块也返回 HTTP 409。
+- 默认 `delete_files=true`。物理目录还有其他所有者时返回 HTTP 409 并保留所有记录及文件。显式传入 `delete_files=false` 可仅删除当前模块及其关联记录。
 - 删除事务同时清理执行记录和对应正文、计划、重试、分组关系及 `chrome_sync:{module_id}`。提交后才撤销调度并清理同步缓存。删除回滚时保留原记录和调度，重建同编号的模块默认关闭同步。
 
 ### Chrome 同步
@@ -137,7 +146,7 @@
 | POST | /api/push/drivers/{key}/rollback | 是 | Path: key；Body: DriverRollbackRequest | dict | 回滚驱动 |
 | DELETE | /api/push/drivers/{key} | 是 | Path: key | dict | 删除驱动 |
 
-`GET /api/push/records` 的筛选和展示共用同一组取值。`group_independent` 为分组独立推送，`supplement` 的 `pending` 表示等待补发，未知状态显示原值。批次状态单独解释。
+`GET /api/push/records` 的筛选和展示共用同一组取值。`group_independent` 含分组独立推送和分组补发，`supplement` 为模块补发。两类的 `pending` 表示等待补发。渠道或目标已变更时，`error` 给出暂停原因。修订和认领字段仅供内部使用，未知状态显示原值。批次状态单独解释。
 
 `PUT /api/push/unified-settings` 先提交 `timeout_enabled` 和 `timeout_time`，再刷新日报计划。保存成功后返回 HTTP 200。若计算计划、注册主任务或刷新后续检查失败，`plan_refresh_pending=true`，前端提示设置已保存并重新读取配置。调度器在下次检查时重试。正常刷新和当天无任务时返回 `false`。
 
@@ -164,9 +173,13 @@
 
 `GET /api/meta` 的 `upload_max_mb` 与模块 ZIP 接口使用同一配置。上限按 `1024 × 1024` 字节换算，等于上限可上传。缺字段时由服务端校验。
 
-`GET /api/logs` 的 `trigger` 按实际来源筛选。手动分组成员为 `manual`，定时分组成员为 `schedule`，网络超时重试为 `retry`。手动分组及其重试保持静默，不消耗定时计划。分组计划正在执行或已执行时，`POST /api/groups/{group_id}/schedule/regenerate` 返回 HTTP 409。
+`GET /api/logs` 的 `trigger` 按实际来源筛选。手动执行为 `manual`，定时执行为 `schedule`，分组成员沿用分组的触发方式。网络超时重试为 `retry`，开发者测试执行为 `test`。省略该参数时不限制来源，未知值返回 HTTP 422。手动分组及其重试保持静默，不消耗定时计划。分组计划正在执行或已执行时，`POST /api/groups/{group_id}/schedule/regenerate` 返回 HTTP 409。
+
+`GET /api/logs/{log_id}` 在记录不存在时返回 HTTP 404。成功读取到空正文时 `output` 为空字符串，`last_seq` 为 0。环形日志读取失败返回 HTTP 503，`detail` 为“执行日志暂时无法读取，请稍后重试”。首次加载详情遇到 503 时，抽屉依次等待 1、2、3 秒重试，也可手动重新加载。
 
 `DELETE /api/logs` 在清理开始时固定符合条件的已完成执行 ID，排空待写日志后，在同一事务中分批删除这些 ID 对应的正文和元数据。提交失败时两者均保留。开始清理时仍在运行的任务即使随后完成，也不属于本次删除范围。
+
+启动、定时清理及 `PUT /api/settings/logs` 采用同样的清理顺序，只选取 `started_at` 严格早于保留期边界的已完成执行。按片段时间清理时跳过仍有关联执行记录的正文。设置接口的 `removed_ring` 包含按执行 ID 删除的正文和按时间裁剪的片段，`removed_history` 统计删除的执行记录。容量配额仍在写入时生效。
 
 ## SSE 实时日志协议
 
@@ -203,6 +216,7 @@ data: {"status":"success|failed","message":"...","duration_ms":123,"last_seq":12
 - `chunk.data` 只有 `text`、`seq`，没有 `level` / `ts`；
 - 旧记录无环形日志时，`chunk` 的 `seq` 为 0；
 - 断点续读取 `last_seq` 查询参数和 `Last-Event-ID` 请求头中较大的有效值。全局序号跨日志跳号正常。某个订阅的队列丢弃片段后，从该订阅最后发送的位置补读仍保留的正文，按序号去重。发送 `done` 前再补读一次。
+- 首次回放、溢出补读或终态补读失败时，服务端释放订阅并关闭本次流，不发送 `done`。客户端从最后收到的序号重连。已完成且确实没有正文的执行仍会收到一次 `done`。
 - 抽屉只在接收正文后推进游标。未收到有效终态的断流保持执行中，依次等待 1、2、3 秒重连。收到新序号后重置连续重试次数。连续重连失败后读取详情核对，仍在运行或核对失败时保留手动重连入口。
 - 关闭或切换日志会取消本次详情读取、实时连接和重连定时器。跟踪执行时，只对当前日志已确认的 `success` 或 `failed` 发送一次 `finished`，包括首次读取时已结束的短任务。单纯浏览已完成的历史记录不会触发刷新。模块页完成刷新只合并摘要并更新列表，保留表单草稿。
 

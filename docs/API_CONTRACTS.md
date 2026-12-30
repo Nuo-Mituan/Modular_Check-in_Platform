@@ -72,9 +72,11 @@
 
 ## 执行日志与断点续读
 
-- `GET /api/logs/{log_id}` 返回执行状态、环形日志保留的正文 `output` 及其最后一个序号 `last_seq`。首次查询不存在的记录时，详情和流接口均返回 HTTP 404。
+- `GET /api/logs` 的 `trigger` 支持 `manual`、`schedule`、`retry` 和 `test`。省略时查询全部触发方式，其他值返回 HTTP 422。
+- `GET /api/logs/{log_id}` 返回执行状态、环形日志保留的正文 `output` 及其最后一个序号 `last_seq`。成功读取到空正文时返回空字符串和 0。正文暂时不可读时返回 HTTP 503。首次查询不存在的记录时，详情和流接口均返回 HTTP 404。
 - `GET /api/logs/{log_id}/stream` 取 `last_seq` 和 `Last-Event-ID` 中较大的有效值，只回放该执行在游标之后仍保留的片段。序号全局分配，同一执行的序号可以不连续。订阅队列溢出时，服务端先补读再继续推送。
 - `done` 只表示已确认的 `success` 或 `failed`。连接结束时若未收到 `done`，客户端可从最后实际接收的片段重连，或读取同一条执行详情核对状态。断线和读取日志均不改变执行结果。详见 [SSE 实时日志协议](ai-rules/api-contracts.md#sse-实时日志协议)。
+- `PUT /api/settings/logs` 保存保留天数后立即清理。过期的已完成执行按开始时间选取，正文与记录一起删除。`removed_ring` 包含随执行删除的正文和按时间清理的其他片段，`removed_history` 只统计已删除的执行记录。
 
 ## 版本检查响应
 
@@ -124,6 +126,8 @@
 ## 模块 ZIP 上传限制
 
 `GET /api/meta` 返回正整数 `upload_max_mb`，取自 `UPLOAD_MAX_MB`。`POST /api/modules/upload` 按 ZIP 文件的字节数判断，允许等于 `upload_max_mb × 1024 × 1024`。元数据不可用或旧服务未返回此字段时，页面不预设大小上限，由上传接口校验。解压后的文件限制另行生效。
+
+上传目标按表单 `name`、模块所在的一级目录名、ZIP 文件名的顺序确定。更新已改名的模块时，填写原 API key 并传 `overwrite=true`。声明目录与物理目录不一致或目标加载异常时返回 HTTP 400。物理目录已有其他所有者时，覆盖上传和默认删除都返回 HTTP 409。仅删除记录可用 `DELETE /api/modules/{module_id}?delete_files=false`。详见[安装与删除示例](MODULE_DEVELOPMENT.md#10-打包上传与更新)。
 
 ## 模块分组
 

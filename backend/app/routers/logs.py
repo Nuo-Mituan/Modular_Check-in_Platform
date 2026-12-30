@@ -23,7 +23,7 @@ from ..models import STATUS_FAILED, STATUS_RUNNING, STATUS_SUCCESS, ExecutionLog
 from ..schemas import LogDetail, LogOut, LogPage, MessageResponse
 from ..services.hub import StreamQueue, hub
 from ..services.maintenance import delete_execution_history
-from ..services.ring_log import ring_log
+from ..services.ring_log import RingLogReadError, ring_log
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ router = APIRouter(
 )
 
 LogStatus = Literal["running", "success", "failed"]
-LogTrigger = Literal["manual", "schedule", "retry"]
+LogTrigger = Literal["manual", "schedule", "retry", "test"]
 
 _SSE_HEADERS = {
     "Cache-Control": "no-cache, no-transform",
@@ -133,7 +133,11 @@ async def get_log(log_id: int, db: AsyncSession = Depends(get_db)) -> LogDetail:
     log = await db.get(ExecutionLog, log_id)
     if log is None:
         raise HTTPException(status_code=404, detail="执行记录不存在")
-    output, last_seq = await asyncio.to_thread(ring_log.read_execution_text, log_id)
+    try:
+        output, last_seq = await asyncio.to_thread(ring_log.read_execution_text, log_id)
+    except RingLogReadError as exc:
+        logger.warning("读取执行日志失败 log_id=%s", log_id, exc_info=True)
+        raise HTTPException(status_code=503, detail="执行日志暂时无法读取，请稍后重试") from exc
     detail = LogDetail.model_validate(log)
     return detail.model_copy(update={"output": output, "last_seq": last_seq})
 
@@ -270,6 +274,10 @@ async def _event_stream(
         elif snapshot.status in (STATUS_SUCCESS, STATUS_FAILED):
             async for frame in _completed_frames(snapshot, state):
                 yield frame
+    except RingLogReadError:
+        # The response has started. EOF without done lets the client resume
+        # from the last chunk it received, including after a failed final read.
+        logger.warning("执行日志补读失败 log_id=%s last_seq=%s", log_id, state.cursor, exc_info=True)
     finally:
         if subscription is not None and subscription.queue is not None:
             hub.unsubscribe(log_id, subscription.queue)

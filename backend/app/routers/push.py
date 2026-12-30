@@ -34,6 +34,7 @@ from ..services.push_pool import list_batches, list_records
 from ..services.auth_sessions import invalidate_all_sessions
 from ..services.push import (
     PushConfigError,
+    channel_specs,
     load_push_config,
     public_push_config,
     save_push_config,
@@ -57,7 +58,7 @@ async def get_push_config(db: AsyncSession = Depends(get_db)) -> PushConfigOut:
         data = await load_push_config(db)
     except PushConfigError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return PushConfigOut(**public_push_config(data))  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
+    return PushConfigOut(**await asyncio.to_thread(public_push_config, data))
 
 
 @router.get(
@@ -102,6 +103,7 @@ async def update_push_config(
     context: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db),
 ) -> PushConfigOut:
+    specs = await asyncio.to_thread(channel_specs)
     try:
         data = await save_push_config(
             db,
@@ -109,12 +111,13 @@ async def update_push_config(
             payload.config,
             payload.title_template,
             payload.body_template,
+            specs=specs,
         )
     except PushConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     await invalidate_all_sessions(db, current_user.id, exclude_session_id=context.session.id)
     await db.commit()
-    return PushConfigOut(**public_push_config(data))
+    return PushConfigOut(**public_push_config(data, specs=specs))
 
 
 @router.post(
@@ -180,7 +183,7 @@ async def test_push() -> PushTestResponse:
 
 @router.get("/drivers", summary="推送驱动列表")
 async def list_push_drivers() -> list[dict]:
-    return driver_registry.list_drivers()
+    return await driver_registry.list_drivers_async()
 
 
 @router.post("/drivers/upload", summary="上传并热加载自定义推送驱动")
@@ -222,9 +225,10 @@ async def rollback_push_driver(
 async def delete_push_driver(
     key: str, db: AsyncSession = Depends(get_db)
 ) -> dict:
-    if any(item["key"] == key and item["builtin"] for item in driver_registry.list_drivers()):
+    drivers = await driver_registry.list_drivers_async()
+    if any(item["key"] == key and item["builtin"] for item in drivers):
         raise HTTPException(status_code=400, detail="内置驱动不可删除")
-    if not any(item["key"] == key for item in driver_registry.list_drivers()):
+    if not any(item["key"] == key for item in drivers):
         raise HTTPException(status_code=404, detail="驱动不存在")
     try:
         config = await load_push_config(db)

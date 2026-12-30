@@ -14,11 +14,15 @@ import hmac
 import json
 import logging
 import time
+from collections.abc import Mapping
 from datetime import datetime
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import httpx
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from ..config import settings
 from ..contracts import PushConfigData, PushSendResult
@@ -31,6 +35,7 @@ from ..crypto import (
 )
 from ..database import SessionLocal
 from ..models import Module, PushConfig, PushRecord
+from ..timeutils import utcnow
 from .ownership import owner_user_id
 from .redaction import redact_text
 from .ring_log import ring_log
@@ -131,27 +136,37 @@ def channel_specs() -> list[dict[str, object]]:
     return specs
 
 
-def channel_fields(channel: str) -> dict[str, dict[str, object]]:
+def channel_fields(
+    channel: str, specs: list[dict[str, object]] | None = None,
+) -> dict[str, dict[str, object]]:
     if channel in CHANNEL_FIELDS:
         return CHANNEL_FIELDS[channel]
-    return driver_registry.fields_for(channel)
+    if specs is None:
+        return driver_registry.fields_for(channel)
+    fields = next((item["fields"] for item in specs if item["channel"] == channel), [])
+    return {str(field["key"]): field for field in fields} if isinstance(fields, list) else {}
 
 
 def supported_channels() -> set[str]:
     return {"none"} | {spec["channel"] for spec in channel_specs()}  # type: ignore[misc]  # TODO(v1.0.3): fix typing
 
 
-def normalize_push_config(channel: str, raw_config: dict[str, object] | None) -> dict[str, str]:
+def normalize_push_config(
+    channel: str, raw_config: dict[str, object] | None, *, specs: list[dict[str, object]] | None = None,
+) -> dict[str, str]:
     channel = (channel or "none").strip().lower()
-    if channel != "none" and channel not in supported_channels():
-        raise PushConfigError("不支持的推送渠道")
+    if channel not in CHANNEL_FIELDS:
+        if specs is None:
+            specs = channel_specs()
+        if not any(item["channel"] == channel for item in specs):
+            raise PushConfigError("不支持的推送渠道")
     raw = raw_config or {}
     if not isinstance(raw, dict):
         raise PushConfigError("推送配置必须是对象")
     if channel == "none":
         return {}
 
-    fields = channel_fields(channel)
+    fields = channel_fields(channel, specs)
     normalized: dict[str, str] = {}
     for key, spec in fields.items():
         value = str(raw.get(key) or "").strip()
@@ -202,35 +217,93 @@ async def get_push_config_row(db: AsyncSession) -> PushConfig | None:
     return await db.get(PushConfig, 1)
 
 
+async def _upgrade_push_cipher(
+    db: AsyncSession, row: PushConfig, encrypted: str,
+) -> PushConfig | None:
+    """Upgrade only the snapshot we decrypted, without committing the caller's work."""
+    engine = db.bind
+    if not isinstance(engine, AsyncEngine) or row in db.dirty or row in db.deleted:
+        return row
+    if engine.dialect.name == "sqlite":
+        connection = await db.connection()
+        raw = await connection.get_raw_connection()
+        if raw.driver_connection.in_transaction:
+            # A second SQLite writer could wait on our own transaction. Retry on a later read.
+            return row
+    async with engine.begin() as conn:
+        await conn.execute(
+            update(PushConfig)
+            .where(
+                PushConfig.id == row.id,
+                PushConfig.channel == row.channel,
+                PushConfig.config_encrypted == row.config_encrypted,
+            )
+            .values(config_encrypted=encrypted)
+        )
+    # Refresh the whole snapshot without flushing unrelated changes in the reader.
+    with db.no_autoflush:
+        current = await db.get(PushConfig, row.id, populate_existing=True)
+    if current is None:
+        db.expunge(row)
+    return current
+
+
+def _empty_push_config() -> PushConfigData:
+    return {
+        "channel": "none",
+        "config": {},
+        "title_template": DEFAULT_TITLE_TEMPLATE,
+        "body_template": DEFAULT_BODY_TEMPLATE,
+        "updated_at": None,
+    }
+
+
+def _destination_revision(row: PushConfig) -> str:
+    # Ciphertext is randomized. The tag does not contain a second copy of credentials.
+    return make_idempotency_key("destination", row.channel, row.config_encrypted or "")
+
+
 async def load_push_config(db: AsyncSession) -> PushConfigData:
-    row = await get_push_config_row(db)
-    if row is None:
-        return {
-            "channel": "none",
-            "config": {},
-            "title_template": DEFAULT_TITLE_TEMPLATE,
-            "body_template": DEFAULT_BODY_TEMPLATE,
-            "updated_at": None,
-        }
-    context = EncryptionContext(
-        user_id=await owner_user_id(db),
-        module_key="__push_config__",
-        account_index=-1,
-    )
+    with db.no_autoflush:
+        row = await get_push_config_row(db)
+        if row is None:
+            return _empty_push_config()
+        context = EncryptionContext(user_id=await owner_user_id(db), module_key="__push_config__")
     try:
         config = parameter_cipher.decrypt(row.config_encrypted, context)
+        if row.config_encrypted and not parameter_cipher.is_v2(row.config_encrypted):
+            row = await _upgrade_push_cipher(db, row, parameter_cipher.encrypt(config, context))
+            if row is None:
+                return _empty_push_config()
+            config = parameter_cipher.decrypt(row.config_encrypted, context)
     except ParameterDecryptionError as exc:
         raise PushConfigError(str(exc)) from exc
-    if row.config_encrypted and not parameter_cipher.is_v2(row.config_encrypted):
-        row.config_encrypted = parameter_cipher.encrypt(config, context)
-        await db.commit()
     return {
         "channel": row.channel or "none",
         "config": config,
         "title_template": row.title_template or DEFAULT_TITLE_TEMPLATE,
         "body_template": row.body_template or DEFAULT_BODY_TEMPLATE,
         "updated_at": row.updated_at,
+        "config_revision": _destination_revision(row),
     }
+
+
+async def _upsert_push_settings(db: AsyncSession, **fields: object) -> PushConfig:
+    """Create the singleton or update only the fields owned by this settings form."""
+    # Save paths commit this session. Flush first so populate_existing cannot discard edits.
+    await db.flush()
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    # ON CONFLICT does not apply the column's Python onupdate callback.
+    fields["updated_at"] = utcnow()
+    stmt = insert(PushConfig).values(id=1, **fields)
+    upsert = stmt.on_conflict_do_update(
+        index_elements=[PushConfig.id],
+        set_={key: stmt.excluded[key] for key in fields},
+    )
+    result = await db.execute(
+        upsert.returning(PushConfig), execution_options={"populate_existing": True}
+    )
+    return result.scalar_one()
 
 
 async def save_push_config(
@@ -239,8 +312,11 @@ async def save_push_config(
     raw_config: dict[str, object] | None,
     title_template: str | None,
     body_template: str | None,
+    *, specs: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     channel = (channel or "none").strip().lower()
+    if specs is None and channel not in CHANNEL_FIELDS:
+        specs = await asyncio.to_thread(channel_specs)
     raw = dict(raw_config or {})
     row = await get_push_config_row(db)
     context = EncryptionContext(
@@ -248,6 +324,7 @@ async def save_push_config(
         module_key="__push_config__",
         account_index=-1,
     )
+    previous = None
     # The API returns masked credentials.  An unchanged mask, blank value or
     # missing key keeps the previous secret instead of overwriting it with stars.
     if row is not None and row.channel == channel and row.config_encrypted:
@@ -259,34 +336,37 @@ async def save_push_config(
             raise PushConfigError(
                 "原推送配置无法解密，请先恢复 SECRET_KEY 或清空并重新填写配置"
             ) from exc
-        for key, spec in channel_fields(channel).items():
+        for key in channel_fields(channel, specs):
             old_value = previous.get(key)
             if old_value in (None, ""):
                 continue
             if raw.get(key) in (None, "", mask_secret(old_value)):
                 raw[key] = old_value
-    normalized_config = normalize_push_config(channel, raw)
+    normalized_config = normalize_push_config(channel, raw, specs=specs)
     title, body = normalize_templates(title_template, body_template)
-    if row is None:
-        row = PushConfig(id=1)
-        db.add(row)
-    row.channel = channel
-    row.config_encrypted = (
-        parameter_cipher.encrypt(normalized_config, context)
-        if normalized_config
-        else None
+    # A template-only edit must not invalidate an already queued supplement.
+    if (row is not None and row.config_encrypted and normalized_config == previous
+            and parameter_cipher.is_v2(row.config_encrypted)):
+        encrypted = row.config_encrypted
+    else:
+        encrypted = parameter_cipher.encrypt(normalized_config, context) if normalized_config else None
+    row = await _upsert_push_settings(
+        db,
+        channel=channel,
+        config_encrypted=encrypted,
+        title_template=title,
+        body_template=body,
     )
-    row.title_template = title
-    row.body_template = body
-    await db.commit()
-    await db.refresh(row)
-    return {
+    saved = {
         "channel": row.channel,
         "config": normalized_config,
         "title_template": row.title_template,
         "body_template": row.body_template,
         "updated_at": row.updated_at,
+        "config_revision": _destination_revision(row),
     }
+    await db.commit()
+    return saved
 
 
 def _safe_error(exc: BaseException, secrets: list[str]) -> str:
@@ -544,13 +624,19 @@ async def send_test_notification() -> dict[str, object]:
     )
 
 
-def public_push_config(data: dict[str, object]) -> dict[str, object]:
+def public_push_config(
+    data: Mapping[str, object], *, specs: list[dict[str, object]] | None = None,
+) -> dict[str, object]:
+    if specs is None:
+        specs = channel_specs()
     channel = str(data.get("channel", "none"))
-    raw_config = data.get("config", {}) or {}
-    fields = channel_fields(channel)
+    raw_config = data.get("config")
+    if not isinstance(raw_config, Mapping):
+        raw_config = {}
+    fields = channel_fields(channel, specs)
     masked_config = {
         key: mask_secret(value) if fields.get(key, {}).get("secret") else value
-        for key, value in raw_config.items()  # type: ignore[attr-defined]  # TODO(v1.0.3): fix typing
+        for key, value in raw_config.items()
     }
     return {
         "channel": channel,
@@ -559,14 +645,14 @@ def public_push_config(data: dict[str, object]) -> dict[str, object]:
         "body_template": data.get("body_template") or DEFAULT_BODY_TEMPLATE,
         "updated_at": data.get("updated_at"),
         "available_variables": PUSH_VARIABLES,
-        "channels": channel_specs(),
+        "channels": specs,
         "default_title_template": DEFAULT_TITLE_TEMPLATE,
         "default_body_template": DEFAULT_BODY_TEMPLATE,
     }
 
 
-def _independent_message(
-    config_data: dict[str, object],
+def render_independent_message(
+    config_data: Mapping[str, object],
     module_name: str,
     module_key: str,
     *,
@@ -599,8 +685,8 @@ def _independent_message(
         "summary": summary,
         "details": details,
     }
-    title = render_template(str(config_data["title_template"]), variables)  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-    body = render_template(str(config_data["body_template"]), variables)  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
+    title = render_template(str(config_data.get("title_template") or DEFAULT_TITLE_TEMPLATE), variables)  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
+    body = render_template(str(config_data.get("body_template") or DEFAULT_BODY_TEMPLATE), variables)  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
     return title, body, None
 
 
@@ -680,7 +766,7 @@ async def send_independent_module(
         logger.warning("读取独立推送配置失败：%s", exc)
         return {"sent": False, "reason": "读取推送配置失败"}
 
-    title, body, empty_result = _independent_message(
+    title, body, empty_result = render_independent_message(
         config_data,  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
         module_name,
         module_key,
@@ -735,7 +821,7 @@ async def send_independent_group(
         logger.warning("读取独立推送配置失败：%s", exc)
         return {"sent": False, "reason": "读取推送配置失败"}
     failed = status != "success"
-    title, body, empty_result = _independent_message(
+    title, body, empty_result = render_independent_message(
         config_data,
         group_name,
         f"group:{group_id}",
@@ -788,14 +874,12 @@ async def load_unified_settings(db: AsyncSession) -> dict[str, object]:
 async def save_unified_settings(
     db: AsyncSession, *, timeout_enabled: bool, timeout_time: str
 ) -> dict[str, object]:
-    row = await get_push_config_row(db)
-    if row is None:
-        row = PushConfig(id=1, channel="none")
-        db.add(row)
-    row.unified_timeout_enabled = timeout_enabled
-    row.unified_timeout_time = timeout_time
-    await db.commit()
-    return {
+    row = await _upsert_push_settings(
+        db, unified_timeout_enabled=timeout_enabled, unified_timeout_time=timeout_time,
+    )
+    saved = {
         "timeout_enabled": bool(row.unified_timeout_enabled),
         "timeout_time": row.unified_timeout_time,
     }
+    await db.commit()
+    return saved

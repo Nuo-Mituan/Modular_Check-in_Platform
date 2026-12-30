@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import sqlite3
+import threading
+import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from app.config import settings
 from app.database import SessionLocal, init_db
 from app.models import ExecutionLog, Module
+from app.services import capture
+from app.services.hub import ExecutionHub
 from app.services.maintenance import purge_old_logs
-from app.services.ring_log import ring_log
+from app.services.ring_log import RingLogReadError, RingLogStore, _QueuedWrite, ring_log
 
 
 def _scope(prefix: str) -> str:
@@ -104,10 +114,11 @@ async def test_retention_immediate_and_validation() -> None:
     old_days = ring_log.get_retention_days()
     try:
         old = datetime.now(settings.timezone_info) - timedelta(days=3)
+        # An unlinked legacy body is eligible for timestamp-based trimming.
         ring_log.append_execution(
-            module_key=scope, log_id=4, text="expired\n", created_at=old
+            module_key=scope, log_id=-4, text="expired\n", created_at=old
         )
-        ring_log.append_execution(module_key=scope, log_id=4, text="fresh\n")
+        ring_log.append_execution(module_key=scope, log_id=-4, text="fresh\n")
         removed = ring_log.set_retention_days(1)
         assert removed >= 1
         rows = ring_log.read_scope("module", scope)
@@ -179,23 +190,238 @@ async def test_startup_retention_purges_old_history_and_files() -> None:
     assert not legacy_file.exists()
 
 
-@pytest.mark.asyncio
-async def test_capture_async_path_does_not_block_on_full_queue() -> None:
-    import asyncio
-    import queue
-    import time
-
-    from app.services.capture import OutputCapture
-    from app.services.hub import hub
-    from app.services.ring_log import ring_log
-
-    old_queue = ring_log._queue
-    ring_log._queue = queue.Queue(maxsize=1)
-    ring_log._queue.put_nowait("full")
-    capture = OutputCapture(hub, 999001, 1000, "nonblocking")
-    started = time.perf_counter()
+@pytest.fixture
+async def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[RingLogStore]:
+    path = tmp_path / "ring.db"
+    monkeypatch.setattr(settings, "database_url", f"sqlite+aiosqlite:///{path}")
+    monkeypatch.setattr(settings, "ring_queue_max", 1)
+    await asyncio.to_thread(path.touch)
+    isolated = RingLogStore()
+    await asyncio.to_thread(isolated.initialize)
+    monkeypatch.setattr(capture, "ring_log", isolated)
     try:
-        await asyncio.to_thread(capture.write, "payload")
+        yield isolated
     finally:
-        ring_log._queue = old_queue
-    assert (time.perf_counter() - started) < 0.1
+        await asyncio.to_thread(isolated.close)
+
+
+def _prepare_audit(store: RingLogStore) -> None:
+    with closing(store._connect()) as conn:
+        conn.execute("CREATE TABLE push_outbox (idempotency_key, claim_token, status, audit_seq)")
+        conn.execute("INSERT INTO push_outbox VALUES ('event', 'token', 'processing', NULL)")
+
+
+@pytest.mark.asyncio
+async def test_capture_async_path_does_not_block_on_full_queue(
+    store: RingLogStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await asyncio.to_thread(_prepare_audit, store)
+    writing, waiting, committing = threading.Event(), threading.Event(), threading.Event()
+    resume, commit = threading.Event(), threading.Event()
+    write = store._write_batch
+    capacity = store._queue.not_full
+    wait = capacity.wait
+
+    def observe_wait(timeout: float | None = None) -> bool:
+        waiting.set()
+        return wait(timeout)
+
+    def pause(items: list[_QueuedWrite]) -> None:
+        if not writing.is_set():
+            writing.set()
+            assert resume.wait(5)
+        if items[0].receipt is not None:
+            committing.set()
+            assert commit.wait(5)
+        write(items)
+
+    monkeypatch.setattr(store, "_write_batch", pause)
+    monkeypatch.setattr(capacity, "wait", observe_wait)
+    assert store.append_system("INFO", "first", block=False) == 1
+    assert await asyncio.to_thread(writing.wait, 2)
+    assert store.append_system("INFO", "full", block=False) == 2
+    audit = asyncio.create_task(
+        asyncio.to_thread(
+            store.append_push,
+            "audit",
+            audit_event=("event", "token"),
+        )
+    )
+    output = capture.OutputCapture(ExecutionHub(), 999001, 1000, "nonblocking")
+    watchdog = threading.Timer(2, resume.set)
+    try:
+        assert await asyncio.to_thread(waiting.wait, 2)
+        watchdog.start()
+        # Call from the loop itself. Only the watchdog can unblock a broken writer.
+        output.write("payload")
+        await asyncio.sleep(0)
+        assert not resume.is_set() and not audit.done()
+        assert output.ring_failed and output.last_seq == 0 and output.getvalue() == "payload"
+        assert store._dropped == 1 and store._queue.next_seq == 3
+        resume.set()
+        assert await asyncio.to_thread(committing.wait, 2)
+        assert not audit.done()
+    finally:
+        watchdog.cancel()
+        resume.set()
+        commit.set()
+        seq = await audit
+    assert seq == 3
+    rows, total = await store.read_page_async(page=1, page_size=10)
+    assert total == 3 and [row["seq"] for row in rows] == [3, 2, 1]
+
+
+@pytest.mark.asyncio
+async def test_writer_recovers_without_audit_after_idle_failure(
+    store: RingLogStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts: list[float] = []
+    restored = threading.Event()
+    write = store._write_batch
+
+    def outage(items: list[_QueuedWrite]) -> None:
+        attempts.append(time.monotonic())
+        if not restored.is_set():
+            raise sqlite3.OperationalError("temporary disk failure")
+        write(items)
+
+    monkeypatch.setattr(store, "_write_batch", outage)
+    assert store.append_system("INFO", "failed", block=False) == 1
+    await store.flush_async()
+    assert store._writer_failed and store._queue.empty()
+    async with asyncio.timeout(3):
+        while len(attempts) < 3:
+            await asyncio.sleep(0.01)
+    assert attempts[1] - attempts[0] >= 0.05 and attempts[2] - attempts[1] >= 0.1
+    assert store.append_system("INFO", "still unavailable", block=False) == 0
+    restored.set()
+    async with asyncio.timeout(3):
+        while store._writer_failed:
+            await asyncio.sleep(0.01)
+    assert store.append_system("INFO", "recovered", block=False) == 2
+    rows = await store.read_scope_async("system", "system")
+    assert [(row["seq"], row["text"]) for row in rows] == [(2, "recovered")]
+
+
+@pytest.mark.asyncio
+async def test_normal_write_can_recover_immediately(
+    store: RingLogStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "_connect", Mock(side_effect=sqlite3.OperationalError("disk error")))
+        assert store.append_system("INFO", "failed", block=False) == 1
+        await store.flush_async()
+        assert store._writer_failed
+    assert store.append_execution(module_key="test", log_id=1, text="ok", block=False) == 2
+    assert [row["text"] for row in await store.read_execution_async(1)] == ["ok"]
+    assert not store._writer_failed
+
+
+async def test_shutdown_wakes_capacity_waiters_and_commits_accepted_audit(
+    store: RingLogStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await asyncio.to_thread(_prepare_audit, store)
+    active, resume = threading.Event(), threading.Event()
+    queued, waiting = threading.Event(), threading.Event()
+    write = store._write_batch
+    put, wait = store._queue.put_nowait, store._queue.not_full.wait
+
+    def pause(items: list[_QueuedWrite]) -> None:
+        active.set()
+        assert resume.wait(5)
+        write(items)
+
+    def observe_put(item: _QueuedWrite) -> None:
+        put(item)
+        if item.receipt is not None:
+            queued.set()
+
+    def observe_wait(timeout: float | None = None) -> bool:
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(store, "_write_batch", pause)
+    monkeypatch.setattr(store._queue, "put_nowait", observe_put)
+    monkeypatch.setattr(store._queue.not_full, "wait", observe_wait)
+    assert store.append_system("INFO", "first", block=False) == 1
+    assert await asyncio.to_thread(active.wait, 2)
+    writer = store._writer
+    try:
+        audit = asyncio.create_task(
+            asyncio.to_thread(
+                store.append_push,
+                "audit",
+                block=False,
+                audit_event=("event", "token"),
+            )
+        )
+        assert await asyncio.to_thread(queued.wait, 2)
+        pending = asyncio.create_task(asyncio.to_thread(store.append_system, "INFO", "waiting"))
+        assert await asyncio.to_thread(waiting.wait, 2)
+        shutdown = asyncio.create_task(asyncio.to_thread(store.close))
+        assert await asyncio.wait_for(pending, 2) == 0
+        assert not audit.done() and not shutdown.done()
+    finally:
+        resume.set()
+    async with asyncio.timeout(3):
+        assert await audit == 2
+        await shutdown
+    assert writer is not None and not writer.is_alive()
+    await asyncio.to_thread(store.initialize)
+    assert store.append_system("INFO", "restart", block=False) == 3
+    rows, total = await store.read_page_async(page=1, page_size=5)
+    assert total == 3 and [row["text"] for row in rows] == ["restart", "audit", "first"]
+
+
+async def test_close_interrupts_degraded_writer_backoff(
+    store: RingLogStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "ring_write_retries", 1)
+    monkeypatch.setattr(store, "_connect", Mock(side_effect=OSError("persistent failure")))
+    writer = store._writer
+    assert store.append_system("INFO", "unavailable", block=False)
+    await store.flush_async()
+    async with asyncio.timeout(2):
+        while store._write_failures < 2:
+            await asyncio.sleep(0.01)
+        await asyncio.to_thread(store.close)
+    assert writer is not None and not writer.is_alive()
+    assert not store._writer_failed and store._queue.empty()
+
+
+async def test_idle_writer_recovers_after_real_sqlite_lock(
+    store: RingLogStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "ring_busy_timeout_seconds", 0.03)
+    other = await asyncio.to_thread(store._connect)
+    try:
+        await asyncio.to_thread(other.execute, "BEGIN IMMEDIATE")
+        assert store.append_system("INFO", "locked", block=False) == 1
+        await store.flush_async()
+        async with asyncio.timeout(2):
+            while store._write_failures < 2:
+                await asyncio.sleep(0.01)
+        assert store._queue.empty() and store._writer_failed
+    finally:
+        await asyncio.to_thread(other.close)
+    async with asyncio.timeout(2):
+        while store._writer_failed:
+            await asyncio.sleep(0.01)
+    assert store.append_system("INFO", "restored", block=False) == 2
+    assert [r["text"] for r in await store.read_scope_async("system", "system")] == ["restored"]
+
+
+def test_connection_setup_failure_releases_handle(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = Mock()
+    conn.execute.side_effect = sqlite3.OperationalError("setup failure")
+    monkeypatch.setattr(sqlite3, "connect", Mock(return_value=conn))
+    with pytest.raises(RingLogReadError) as error:
+        RingLogStore().read_execution(1)
+    assert isinstance(error.value.__cause__, sqlite3.OperationalError)
+    conn.close.assert_called_once_with()

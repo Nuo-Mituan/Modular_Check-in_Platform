@@ -7,6 +7,7 @@ import importlib.util
 import inspect
 import json
 import logging
+import os
 from types import ModuleType
 import shutil
 import threading
@@ -68,10 +69,17 @@ class DriverRegistry:
 
     def _write_active(self, key: str, version: str) -> None:
         base = self._driver_dir(key)
-        (base / "active.json").write_text(
-            json.dumps({"version": version}, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        staged = base / f".active-{uuid.uuid4().hex}.tmp"
+        try:
+            staged.write_text(json.dumps({"version": version}, ensure_ascii=False), encoding="utf-8")
+            os.replace(staged, base / "active.json")
+        except OSError as exc:
+            raise DriverLoadError("无法发布驱动活动版本，原版本保持不变") from exc
+        finally:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("清理驱动活动版本临时文件失败：%s", key, exc_info=True)
 
     def _load_module(self, key: str, version: str) -> ModuleType:
         directory = self._driver_dir(key) / version
@@ -100,6 +108,9 @@ class DriverRegistry:
             manifest = validate_driver_directory(self._driver_dir(key) / version)
         except DriverValidationError:
             return None
+        return self._record(key, version, manifest)
+
+    def _record(self, key: str, version: str, manifest: dict[str, object]) -> DriverRecord:
         return DriverRecord(
             key=key,
             name=manifest["name"],  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
@@ -110,6 +121,18 @@ class DriverRegistry:
             active_version=version,
             versions=self._versions(key),
         )
+
+    def _activate(self, key: str, version: str) -> DriverRecord:
+        """Caller holds the registry lock. No fallible reads after publication."""
+        module = self._load_module(key, version)
+        manifest = validate_driver_directory(self._driver_dir(key) / version)
+        if manifest["version"] != version:
+            raise DriverLoadError("manifest.version 与目录名不一致")
+        record = self._record(key, version, manifest)
+        self._write_active(key, version)
+        self._modules[key] = module
+        self._records[key] = record
+        return record
 
     def builtin_records(self) -> list[DriverRecord]:
         from .builtin_specs import CHANNEL_SPECS
@@ -138,6 +161,9 @@ class DriverRegistry:
                     records.append(record.public())
             return records
 
+    async def list_drivers_async(self) -> list[dict[str, object]]:
+        return await asyncio.to_thread(self.list_drivers)
+
     def _versions_set(self) -> set[str]:
         if not self._root.is_dir():
             return set()
@@ -148,7 +174,8 @@ class DriverRegistry:
         }
 
     def fields_for(self, key: str) -> dict[str, dict[str, object]]:
-        record = self._read_record(key)
+        with self._lock:
+            record = self._read_record(key)
         if record is None:
             return {}
         return {field["key"]: field for field in record.fields}  # type: ignore[misc]  # TODO(v1.0.3): fix typing
@@ -239,41 +266,33 @@ class DriverRegistry:
                     )
                 else:
                     raise DriverValidationError("只支持 .py 或 .zip 驱动包")
-                driver_key = manifest["key"]
-                driver_version = manifest["version"]
-                target = self._driver_dir(driver_key) / driver_version  # type: ignore[arg-type, operator]  # TODO(v1.0.3): fix typing
-                if target.exists():
+                driver_key = str(manifest["key"])
+                driver_version = str(manifest["version"])
+                target = self._driver_dir(driver_key) / driver_version
+                try:
+                    target.mkdir(parents=True, exist_ok=False)
+                except FileExistsError as exc:
                     raise DriverValidationError(
                         f"驱动 {driver_key} 版本 {driver_version} 已存在"
-                    )
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(staging, target)
+                    ) from exc
+                try:
+                    shutil.copytree(staging, target, dirs_exist_ok=True)
+                    record = self._activate(driver_key, driver_version)
+                except BaseException:
+                    # Only this installation owns target. The previous module and
+                    # active.json have never been changed if publication failed.
+                    shutil.rmtree(target, ignore_errors=True)
+                    raise
             finally:
                 shutil.rmtree(staging, ignore_errors=True)
 
-            old_version = self._active_version(driver_key)  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
             try:
-                module = self._load_module(driver_key, driver_version)  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-            except Exception:
-                shutil.rmtree(target, ignore_errors=True)
-                if old_version:
-                    self._load_module(driver_key, old_version)  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-                raise
-            self._modules[driver_key] = module  # type: ignore[index]  # TODO(v1.0.3): fix typing
-            self._write_active(driver_key, driver_version)  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-            self._records[driver_key] = self._read_record(driver_key) or DriverRecord(  # type: ignore[arg-type, index]  # TODO(v1.0.3): fix typing
-                key=driver_key,  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-                name=manifest["name"],  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-                version=driver_version,  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-                description=manifest["description"],  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-                fields=manifest["fields"],  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-                builtin=False,
-                active_version=driver_version,  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-                versions=self._versions(driver_key),  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-            )
-            self._prune_versions(driver_key, keep=settings.push_driver_max_versions)  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
+                self._prune_versions(driver_key, keep=settings.push_driver_max_versions)
+                record.versions = self._versions(driver_key)
+            except OSError:
+                logger.warning("驱动已发布，清理旧版本失败：%s", driver_key, exc_info=True)
             logger.info("自定义推送驱动已加载：%s@%s", driver_key, driver_version)
-            return self._records[driver_key]  # type: ignore[index]  # TODO(v1.0.3): fix typing
+            return record
 
     def _prune_versions(self, key: str, keep: int) -> None:
         versions = self._versions(key)
@@ -297,12 +316,7 @@ class DriverRegistry:
                 target = candidates[0]
             else:
                 raise DriverLoadError("没有可回滚的历史版本")
-            module = self._load_module(key, target)
-            self._modules[key] = module
-            self._write_active(key, target)
-            record = self._read_record(key)
-            if record is None:
-                raise DriverLoadError("回滚后的 manifest 无法读取")
+            record = self._activate(key, target)
             logger.info("自定义推送驱动已回滚：%s -> %s", key, target)
             return record
 
@@ -314,9 +328,7 @@ class DriverRegistry:
             logger.info("自定义推送驱动已删除：%s", key)
 
     # ---------------------------------------------------------------- dispatch
-    async def send(
-        self, key: str, config: dict[str, object], title: str, body: str
-    ) -> dict[str, object]:
+    def _sender(self, key: str) -> ModuleType:
         with self._lock:
             module = self._modules.get(key)
             if module is None:
@@ -325,6 +337,12 @@ class DriverRegistry:
                     raise DriverLoadError(f"推送驱动不存在：{key}")
                 module = self._load_module(key, version)
                 self._modules[key] = module
+            return module
+
+    async def send(
+        self, key: str, config: dict[str, object], title: str, body: str
+    ) -> dict[str, object]:
+        module = await asyncio.to_thread(self._sender, key)
         try:
             if inspect.iscoroutinefunction(module.send):
                 result = await module.send(config, title, body)

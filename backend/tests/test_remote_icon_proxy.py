@@ -256,3 +256,108 @@ async def test_fetch_rejects_dangerous_remote_svg(monkeypatch) -> None:
     with pytest.raises(RemoteIconError) as exc:
         await icon._fetch("https://example.com/icon.svg")
     assert exc.value.status_code == 415
+
+
+@pytest.mark.asyncio
+async def test_cancel_one_icon_waiter_does_not_cancel_download(monkeypatch):
+    started, release = asyncio.Event(), asyncio.Event()
+    key = (410, "https://same/icon.png")
+    calls = 0
+
+    async def fetch(url):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return b"data", "image/png", "hash"
+
+    monkeypatch.setattr(icon, "_fetch", fetch)
+    first, second = [asyncio.create_task(get_remote_icon(*key)) for _ in range(2)]
+    await asyncio.wait_for(started.wait(), 2)
+    first.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert key in icon._INFLIGHT and not second.done()
+    finally:
+        release.set()
+        await asyncio.gather(second, return_exceptions=True)
+    assert second.result() == (b"data", "image/png", "hash")
+    assert key not in icon._INFLIGHT
+    assert await get_remote_icon(*key) == second.result()
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_download_finishes_after_all_icon_waiters_leave(monkeypatch, fail):
+    import gc
+
+    key = (411 + int(fail), "https://same/icon.png")
+    started, release, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = 0
+    loop = asyncio.get_running_loop()
+    unhandled = []
+    original = loop.get_exception_handler()
+
+    async def fetch(url):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        if fail:
+            raise RemoteIconError()
+        return b"data", "image/png", "hash"
+
+    monkeypatch.setattr(icon, "_fetch", fetch)
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    try:
+        waiters = [asyncio.create_task(get_remote_icon(*key)) for _ in range(2)]
+        await asyncio.wait_for(started.wait(), 2)
+        icon._INFLIGHT[key].add_done_callback(lambda _: done.set())
+        for waiter in waiters:
+            waiter.cancel()
+        assert all(isinstance(r, asyncio.CancelledError)
+                   for r in await asyncio.gather(*waiters, return_exceptions=True))
+        assert key in icon._INFLIGHT
+        release.set()
+        await asyncio.wait_for(done.wait(), 2)
+        await asyncio.sleep(0)
+        assert key not in icon._INFLIGHT
+        if fail:
+            assert key in icon._NEGATIVE
+            with pytest.raises(RemoteIconError):
+                await get_remote_icon(*key)
+        else:
+            assert await get_remote_icon(*key) == (b"data", "image/png", "hash")
+        assert calls == 1
+        await asyncio.to_thread(gc.collect)
+        assert not unhandled
+    finally:
+        release.set()
+        loop.set_exception_handler(original)
+
+
+@pytest.mark.asyncio
+async def test_old_download_cannot_remove_or_cache_over_replacement(monkeypatch):
+    key = (413, "https://same/icon.png")
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def fetch(url):
+        started.set()
+        await release.wait()
+        return b"old", "image/png", "hash"
+
+    monkeypatch.setattr(icon, "_fetch", fetch)
+    waiter = asyncio.create_task(get_remote_icon(*key))
+    await asyncio.wait_for(started.wait(), 2)
+    replacement = asyncio.create_task(asyncio.sleep(0, result=(b"new", "image/png", "new")))
+    icon._INFLIGHT[key] = replacement
+    try:
+        release.set()
+        await waiter
+        assert icon._INFLIGHT.get(key) is replacement
+        assert key not in icon._CACHE and key not in icon._NEGATIVE
+    finally:
+        await replacement
+        icon._INFLIGHT.pop(key, None)

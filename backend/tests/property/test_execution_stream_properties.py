@@ -11,6 +11,7 @@ from starlette.requests import Request
 from app.config import settings as config
 from app.routers import logs
 from app.services.hub import ExecutionHub
+from app.services.ring_log import RingLogReadError
 
 
 @settings(max_examples=30, deadline=None)
@@ -49,6 +50,46 @@ def test_stream_lifetime(length: int, cut: int, committed: bool) -> None:
             assert hub.active_streams() == int(cut <= length or committed)
             hub.unsubscribe(1, other.queue)
             assert hub.active_streams() == 0
+
+    asyncio.run(check())
+
+
+@settings(max_examples=35, deadline=None)
+@given(
+    seqs=st.lists(st.integers(1, 300), unique=True, min_size=1, max_size=18),
+    cut=st.integers(0, 18), resume=st.integers(0, 150),
+)
+@pytest.mark.property
+def test_read_failure_does_not_finalize_or_skip(seqs: list[int], cut: int, resume: int) -> None:
+    """ADR-INVARIANT: execution-stream-read-failure"""
+
+    async def check() -> None:
+        rows = [{"seq": n, "text": str(n)} for n in sorted(seqs) if n > resume]
+        before, after = rows[:cut], rows[cut:]
+        request = Request({"type": "http"})
+        finished = logs._LogSnapshot("success", None, 1, "")
+        running = logs._LogSnapshot("running", None, None, "")
+        hub = ExecutionHub()
+        hub.begin(1)
+        reads = ([before] if before else []) + [RingLogReadError("unavailable"), after]
+        with (
+            patch.object(logs, "hub", hub),
+            patch.object(logs.ring_log, "read_execution", side_effect=reads) as read,
+        ):
+            stream = logs._event_stream(1, request, running if before else finished, resume)
+            frames = [await anext(stream) for _ in before]
+            if before:
+                hub.finish(1, "success", None, 1)
+            async with asyncio.timeout(2):
+                assert [frame async for frame in stream] == []
+            assert hub.active_streams() == 0
+            cursor = json.loads(frames[-1].split("data: ")[1])["seq"] if frames else resume
+            retry = logs._event_stream(1, request, finished, cursor)
+            frames.extend([frame async for frame in retry])
+            read.assert_called_with(1, cursor)
+        assert [json.loads(f.split("data: ")[1]) for f in frames[:-1]] == rows
+        assert "event: done" in frames[-1]
+        assert json.loads(frames[-1].split("data: ")[1])["last_seq"] == max(resume, max(seqs))
 
     asyncio.run(check())
 

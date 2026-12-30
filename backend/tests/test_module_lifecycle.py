@@ -17,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from starlette.requests import Request
 
+from app import module_loader
 from app.config import settings
 from app.crypto import parameter_cipher
 from app.models import (
@@ -225,6 +226,57 @@ async def test_history_batch_failure_rolls_back_all_batches(sessions, monkeypatc
     async with sessions() as db:
         assert set(await db.scalars(select(ExecutionLog.id))) == set(ids)
         assert set(await db.scalars(select(RingLog.ref_id))) == set(ids)
+
+
+async def test_scan_cannot_recreate_a_deleted_module(sessions, monkeypatch) -> None:
+    module = await create_module(sessions)
+    scan = module_loader.scan_modules
+    loop = asyncio.get_running_loop()
+    paused, resume = asyncio.Event(), threading.Event()
+
+    def hold_snapshot():
+        items = scan()
+        if not resume.is_set():
+            loop.call_soon_threadsafe(paused.set)
+            assert resume.wait(5)
+        return items
+
+    monkeypatch.setattr(module_loader, "scan_modules", hold_snapshot)
+    async with sessions() as scanner, sessions() as deleter:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            pending = tasks.create_task(module_loader.sync_modules(scanner))
+            try:
+                await paused.wait()
+                assert not scanner.in_transaction()
+                await modules.delete_module(module.key, True, deleter)
+            finally:
+                resume.set()
+        assert pending.result().total == 0
+    assert not (settings.modules_dir / module.key).exists()
+    async with sessions() as db:
+        assert await db.scalar(select(Module.id)) is None
+
+
+@pytest.mark.parametrize("mapping", [None, "", "physical"])
+async def test_conflicting_directory_allows_only_record_deletion(sessions, mapping) -> None:
+    survivor = await create_module(sessions, "physical")
+    async with sessions.begin() as db:
+        (await db.get(Module, survivor.id)).directory_name = mapping
+        duplicate = Module(key="oldAPI", directory_name=survivor.key, name="duplicate")
+        db.add(duplicate)
+    async with sessions() as db:
+        log_id = await add_log(db, duplicate)
+        with pytest.raises(HTTPException) as caught:
+            await modules.delete_module(duplicate.key, True, db)
+        assert caught.value.status_code == 409 and "delete_files=false" in caught.value.detail
+        assert set(await db.scalars(select(Module.key))) == {duplicate.key, survivor.key}
+        assert await db.get(ExecutionLog, log_id) is not None
+        await modules.delete_module(duplicate.key, False, db)
+    async with sessions() as db:
+        assert (await db.scalars(select(Module.key))).all() == [survivor.key]
+        assert await db.get(ExecutionLog, log_id) is None
+        assert not (await module_loader.sync_modules(db)).invalid
+    assert (settings.modules_dir / survivor.key / "main.py").is_file()
 
 
 @pytest.mark.asyncio

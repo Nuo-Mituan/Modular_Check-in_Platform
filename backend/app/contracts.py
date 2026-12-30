@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 
 class SessionPayload(TypedDict):
@@ -34,6 +34,7 @@ class PushSendResult(TypedDict, total=False):
 
 
 class PushConfigData(TypedDict):
+    config_revision: NotRequired[str]
     channel: str
     config: dict[str, str]
     title_template: str

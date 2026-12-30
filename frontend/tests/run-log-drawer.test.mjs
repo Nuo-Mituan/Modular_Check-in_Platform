@@ -56,6 +56,64 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+const unavailable = () => Object.assign(new Error('执行日志暂时无法读取，请稍后重试'), { status: 503 })
+
+it('首次读取 503 后重试详情，空流与终态补读中断均从已交付的游标恢复', async () => {
+  const api = await vi.importActual('@/api')
+  streamExecutionLog.mockImplementation(api.streamExecutionLog)
+  logsApi.get.mockRejectedValueOnce(unavailable())
+    .mockResolvedValueOnce(detail(1, { output: '', last_seq: 0 }))
+  const chunk = 'event: chunk\ndata: {"seq":1,"text":"已保存"}\n\n'
+  const done = 'event: done\ndata: {"status":"success","last_seq":1}\n\n'
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(new Response(''))
+    .mockResolvedValueOnce(new Response(chunk))
+    .mockResolvedValueOnce(new Response(chunk + done)))
+  await open()
+  expect(wrapper.text()).toContain('暂时无法读取')
+  expect(wrapper.find('.terminal').exists()).toBe(false)
+  for (const seq of [0, 0, 1]) {
+    expect(wrapper.emitted('finished')).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(latest().lastSeq).toBe(seq)
+  }
+  expect(fetch).toHaveBeenLastCalledWith('/api/logs/1/stream?last_seq=1', expect.objectContaining({
+    headers: expect.objectContaining({ 'Last-Event-ID': '1' }),
+  }))
+  expect(output()).toBe('已保存')
+  expect(wrapper.emitted('finished')).toHaveLength(1)
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('详情 503 只自动重试三次，手动加载可以恢复已完成的详情', async () => {
+  logsApi.get.mockRejectedValue(unavailable())
+  await open()
+  for (const delay of [1000, 2000, 3000, 5000]) {
+    await vi.advanceTimersByTimeAsync(delay)
+  }
+  expect(logsApi.get).toHaveBeenCalledTimes(4)
+  expect(vi.getTimerCount()).toBe(0)
+  logsApi.get.mockResolvedValueOnce(detail(1, { status: 'success' }))
+  await wrapper.get('.empty-state button').trigger('click')
+  await flushPromises()
+  expect(output()).toBe('正文1')
+  expect(wrapper.emitted('finished')).toBeUndefined()
+})
+
+it('切换记录取消待重试的详情，404 不触发重试', async () => {
+  logsApi.get.mockRejectedValueOnce(unavailable())
+    .mockRejectedValueOnce(Object.assign(new Error('执行记录不存在'), { status: 404 }))
+  await open()
+  expect(wrapper.text()).toContain('正在重试')
+  await wrapper.setProps({ logId: 2 })
+  await vi.advanceTimersByTimeAsync(8000)
+  expect(logsApi.get).toHaveBeenCalledTimes(2)
+  expect(wrapper.text()).toContain('执行记录不存在')
+  expect(wrapper.find('.empty-state button').exists()).toBe(false)
+  expect(vi.getTimerCount()).toBe(0)
+})
+
 it('只收到正文就断流时仍显示执行中，从已显示的游标恢复，去重后只完成一次', async () => {
   const api = await vi.importActual('@/api')
   streamExecutionLog.mockImplementation(api.streamExecutionLog)

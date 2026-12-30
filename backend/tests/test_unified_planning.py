@@ -523,3 +523,162 @@ async def test_late_result_cannot_reinsert_a_removed_expectation(env, unavailabl
     assert batch.expected_count == batch.pending_count == 1
     await assert_plan(env, at("16:05"))
     env.send.assert_not_awaited()
+
+
+async def test_group_owned_module_plan_is_revoked_and_rejected(env):
+    from fastapi import HTTPException
+    from app.scheduling import ScheduleError
+
+    await install(env)
+    async with env.db.begin() as db:
+        db.add(ModuleGroup(id=1, name="managed", type="execution", start_time="11:00", end_time="11:00"))
+    async with env.db() as db:
+        await groups.add_group_module(1, GroupModuleAdd(module_id=1), db)
+        with pytest.raises(HTTPException) as error:
+            await modules.regenerate_schedule(1, db)
+        assert error.value.status_code == 409 and "执行分组" in error.value.detail
+    with pytest.raises(ScheduleError, match="执行分组"):
+        await schedules.regenerate_current_schedule(1)
+    assert (await schedules.apply_fallback(1))[1] is False
+    assert await schedules.ensure_current_schedule(1) is None
+    async with env.db() as db:
+        assert await db.scalar(select(ModuleSchedule.status)) == "cancelled"
+        assert env.jobs.get_job("module:1:exec") is None
+        await groups.remove_group_module(1, 1, db)
+        await modules.regenerate_schedule(1, db)
+    assert env.jobs.get_job("module:1:exec").trigger.run_date == at("10:00")
+
+
+@pytest.mark.parametrize("join_first", [True, False])
+async def test_join_and_regeneration_exclude_each_other(env, monkeypatch, join_first):
+    from fastapi import HTTPException
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    await install(env)
+    async with env.db.begin() as db:
+        db.add(ModuleGroup(id=1, name="managed", type="execution"))
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = AsyncSession.commit
+
+    async def stop(db):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        await original(db)
+
+    async def change(join):
+        async with env.db() as db:
+            if join:
+                await groups.add_group_module(1, GroupModuleAdd(module_id=1), db)
+            else:
+                await modules.regenerate_schedule(1, db)
+
+    monkeypatch.setattr(AsyncSession, "commit", stop)
+    first = asyncio.create_task(change(join_first))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        with pytest.raises(HTTPException) as busy:
+            await asyncio.wait_for(change(not join_first), 1)
+        assert busy.value.status_code == 409
+    finally:
+        release.set()
+        await asyncio.wait_for(first, 3)
+    if not join_first:
+        await change(True)
+    assert env.jobs.get_job("module:1:exec") is None
+    async with env.db() as db:
+        assert await db.scalar(select(ModuleSchedule.status)) == "cancelled"
+
+
+@pytest.mark.parametrize("count", [1, 24, 96])
+async def test_group_plan_snapshot_query_count_and_order(env, count, record_property):
+    from sqlalchemy import event
+
+    async with env.db.begin() as db:
+        for gid in range(1, count + 1):
+            db.add(ModuleGroup(id=gid, name=f"g{gid}", type="execution", push_unified=True))
+            db.add(ModuleGroupSchedule(group_id=gid, period_start=DAY, status="pending", scheduled_at=at("11:00")))
+            db.add(Module(id=gid, name=f"m{gid}", key=f"m{gid}", enabled=True,
+                          execution_timeout_seconds=gid, push_unified=True))
+            db.add(ModuleGroupMember(module_id=gid, group_id=gid, position=1))
+    statements = []
+    def count_query(_conn, _cursor, statement, *args):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+    engine = env.db.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", count_query)
+    try:
+        batch = await push_pool.configure_daily_batch(CYCLE)
+    finally:
+        event.remove(engine, "before_cursor_execute", count_query)
+    record_property("select_count", len(statements))
+    assert len(statements) <= 15
+    assert batch.pending_count == batch.expected_count == count
+    assert batch.trigger_at == at("11:00") + timedelta(seconds=count)
+    async with env.db.begin() as db:
+        db.add(Module(id=1000, name="first", key="first", enabled=True, execution_timeout_seconds=200))
+        db.add(ModuleGroupMember(module_id=1000, group_id=count, position=0))
+    async with env.db() as db:
+        ordered = dict((g.id, [m.id for m in members]) for g, members in await push_state._load_expected_groups(db, DAY))
+        assert ordered[count] == [1000, count]
+    assert (await push_pool.configure_daily_batch(CYCLE)).trigger_at == at("11:00") + timedelta(seconds=count + 200)
+
+
+async def test_midnight_waits_for_planning_then_sends_one_complete_report(env):
+    env.clock.move_to(at("00:00"))
+    await install(env, start="00:00")
+    async with env.db.begin() as db:
+        db.add(Module(id=2, key="member", name="member", enabled=True, push_unified=True))
+        db.add(ModuleGroup(id=1, name="later", type="execution", push_unified=True,
+                           start_time="08:00", end_time="08:00"))
+        db.add(ModuleGroupMember(group_id=1, module_id=2, position=0))
+    env.clock.move_to(at("00:00") + timedelta(seconds=10))
+    await result(1)
+    env.send.assert_not_awaited()
+    batch, rows = await state(env)
+    assert (batch.expected_count, batch.pending_count) == (2, 1)
+    assert [r.group_id for r in rows] == [None, 1]
+    await env.service.plan_unified_batch()
+    env.clock.move_to(at("00:05"))
+    await push_delivery.flush_due_batches()
+    env.send.assert_not_awaited()
+    await env.service._plan_group(1)
+    await assert_plan(env, at("08:05"))
+    env.clock.move_to(at("08:00"))
+    await push_pool.record_group_unified_result(1, status="success", message="ok", details="done")
+    batch, rows = await state(env)
+    assert (batch.status, batch.expected_count, batch.success_count) == ("sent", 2, 2)
+    assert not rows
+    env.send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("selection", ["early", "scheduled", "skipped"])
+async def test_delivery_rechecks_missing_group_even_with_an_old_ready_pool(env, selection):
+    await install(env)
+    await push_pool.configure_daily_batch(CYCLE)
+    async with env.db.begin() as db:
+        await db.execute(update(PushBatch).values(trigger_at=utcnow()))
+        await db.execute(update(PushPool).values(status="skipped" if selection == "skipped" else "success"))
+        db.add(Module(id=2, key="member", name="m", enabled=True))
+        db.add(ModuleGroup(id=2, name="g", type="execution", push_unified=True, start_time="12:00", end_time="12:00"))
+        db.add(ModuleGroupMember(group_id=2, module_id=2, position=0))
+    claim = await push_delivery._prepare_flush(CYCLE, "main", {}, selection=selection)
+    assert claim is None
+    batch, _ = await state(env)
+    assert batch.delivery_started_at is None and batch.status == "pending"
+
+
+@pytest.mark.parametrize("reason", ["non_occurrence", "empty", "cancelled", "expired"])
+async def test_ineligible_groups_do_not_block_reporting(env, reason):
+    await install(env)
+    async with env.db.begin() as db:
+        db.add(Module(id=2, key="member", name="m", enabled=True))
+        db.add(ModuleGroup(id=2, name="g", type="execution", push_unified=True,
+                           start_time="08:00" if reason == "expired" else "12:00", end_time="08:00" if reason == "expired" else "12:00",
+                           repeat_cycle="weekly" if reason == "non_occurrence" else "daily", repeat_sub_value="1" if reason == "non_occurrence" else ""))
+        if reason != "empty":
+            db.add(ModuleGroupMember(group_id=2, module_id=2, position=0))
+        if reason == "cancelled":
+            db.add(ModuleGroupSchedule(group_id=2, period_start=DAY, status="cancelled", scheduled_at=at("12:00")))
+    await result(1)
+    env.send.assert_awaited_once()

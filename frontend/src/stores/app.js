@@ -6,16 +6,22 @@ export const useAppStore = defineStore('app', () => {
   const meta = ref(null)
   const health = ref(null)
   const metaLoaded = ref(false)
+  let metaRequest = 0
 
   async function fetchMeta(force = false) {
     if (metaLoaded.value && !force) return meta.value
+    const request = ++metaRequest
+    // Keep display metadata while a refresh is pending, but retire the old upload limit.
+    metaLoaded.value = false
     try {
-      meta.value = await systemApi.meta()
+      const data = await systemApi.meta()
+      if (request !== metaRequest || !data) return null
+      meta.value = data
       metaLoaded.value = true
+      return data
     } catch {
-      // Metadata is cosmetic; pages keep working without it.
+      return null
     }
-    return meta.value
   }
 
   async function fetchHealth() {

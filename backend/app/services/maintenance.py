@@ -113,31 +113,32 @@ def _prune_log_files(cutoff: datetime) -> int:
     return removed
 
 
-async def _purge_legacy_execution_rows(cutoff: datetime) -> int:
-    """Delete old metadata in batches; ring bodies are trimmed separately."""
-    removed = 0
-    while True:
-        async with SessionLocal() as db:
-            ids = list(
-                (
-                    await db.execute(
-                        select(ExecutionLog.id)
-                        .where(
-                            ExecutionLog.started_at < cutoff,
-                            ExecutionLog.status != STATUS_RUNNING,
-                        )
-                        .order_by(ExecutionLog.id.asc())
-                        .limit(_BATCH)
-                    )
-                ).scalars()
-            )
-            if not ids:
-                return removed
-            await db.execute(
-                delete(ExecutionLog).where(ExecutionLog.id.in_(ids))
-            )
-            await db.commit()
-            removed += len(ids)
+async def _delete_history_snapshot(
+    db: AsyncSession, module_id: int | None = None, *,
+    include_running: bool = False, cutoff: datetime | None = None,
+) -> tuple[int, int]:
+    """Return counts of execution rows and bodies deleted in the caller's transaction."""
+    stmt = select(ExecutionLog.id)
+    if module_id is not None:
+        stmt = stmt.where(ExecutionLog.module_id == module_id)
+    if not include_running:
+        stmt = stmt.where(ExecutionLog.status != STATUS_RUNNING)
+    if cutoff is not None:
+        stmt = stmt.where(ExecutionLog.started_at < cutoff)
+    ids = list((await db.execute(stmt.order_by(ExecutionLog.id))).scalars())
+    if not ids:
+        return 0, 0
+
+    # The ring writer uses a separate SQLite connection. Flush once before
+    # taking the write lock, never between batches of the same snapshot.
+    await ring_log.flush_async()
+    rows = bodies = 0
+    for start in range(0, len(ids), _BATCH):
+        batch = ids[start : start + _BATCH]
+        bodies += await ring_log.delete_execution_bodies(db, batch) or 0
+        result = await db.execute(delete(ExecutionLog).where(ExecutionLog.id.in_(batch)))
+        rows += result.rowcount or 0
+    return rows, bodies
 
 
 async def _purge_push_tables(cutoff: datetime) -> None:
@@ -155,22 +156,13 @@ async def _purge_push_tables(cutoff: datetime) -> None:
     await cleanup_dead_outbox()
 
 
-async def purge_old_logs(days: int | None = None) -> tuple[int, int]:
-    """Apply the unified retention policy and legacy-file cleanup once.
-
-    The ring body is trimmed in 1000-row batches; old execution metadata and
-    pre-ring file mirrors are removed with the same cutoff.  The remaining old
-    Ring log rows are the only execution output source after TD-19b.
-    a read-only fallback until their row is deleted.
-    """
-    retention = (
-        ring_log.get_retention_days()
-        if days is None
-        else max(1, min(365, int(days)))
-    )
+async def _purge_logs(retention: int) -> tuple[int, int, int]:
+    """Expire execution pairs first, then trim unlinked ring rows and legacy files."""
     cutoff = utcnow() - timedelta(days=retention)
-    ring_removed = await asyncio.to_thread(ring_log.trim_retention, retention)
-    rows_removed = await _purge_legacy_execution_rows(cutoff)
+    async with SessionLocal() as db:
+        rows_removed, ring_removed = await _delete_history_snapshot(db, cutoff=cutoff)
+        await db.commit()
+    ring_removed += await asyncio.to_thread(ring_log.trim_retention, retention)
     await _purge_push_tables(cutoff)
     files_removed = await asyncio.to_thread(_prune_log_files, cutoff)
     if ring_removed or rows_removed or files_removed:
@@ -181,32 +173,28 @@ async def purge_old_logs(days: int | None = None) -> tuple[int, int]:
             files_removed,
             retention,
         )
-    return rows_removed, files_removed
+    return ring_removed, rows_removed, files_removed
+
+
+async def update_log_retention(days: int) -> tuple[int, int, int]:
+    """Apply the saved policy and report all three counts to the settings API."""
+    await asyncio.to_thread(ring_log.save_retention_days, days)
+    return await _purge_logs(days)
+
+
+async def purge_old_logs(days: int | None = None) -> tuple[int, int]:
+    """Apply retention at startup or on schedule, preserving the two-count API."""
+    retention = ring_log.get_retention_days() if days is None else max(1, min(365, int(days)))
+    _, rows, files = await _purge_logs(retention)
+    return rows, files
 
 
 async def delete_execution_history(
     db: AsyncSession, module_id: int | None = None, *, include_running: bool = False,
 ) -> int:
     """Delete a fixed snapshot in the caller's transaction, before other writes."""
-    stmt = select(ExecutionLog.id)
-    if module_id is not None:
-        stmt = stmt.where(ExecutionLog.module_id == module_id)
-    if not include_running:
-        stmt = stmt.where(ExecutionLog.status != STATUS_RUNNING)
-    ids = list((await db.execute(stmt)).scalars())
-    if not ids:
-        return 0
-
-    # The ring writer has its own SQLite connection. Never wait for it after
-    # acquiring the transaction's write lock, even between delete batches.
-    await ring_log.flush_async()
-    removed = 0
-    for start in range(0, len(ids), _BATCH):
-        batch = ids[start : start + _BATCH]
-        await ring_log.delete_execution_bodies(db, batch)
-        result = await db.execute(delete(ExecutionLog).where(ExecutionLog.id.in_(batch)))
-        removed += result.rowcount or 0
-    return removed
+    rows, _ = await _delete_history_snapshot(db, module_id, include_running=include_running)
+    return rows
 
 
 async def purge_all_logs(module_id: int | None = None) -> int:

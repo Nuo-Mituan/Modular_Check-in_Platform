@@ -90,6 +90,8 @@ from ..services.chrome_sync import (
     set_module_sync,
 )
 from ..services.module_deletion import ModuleDeletionError, clean_staged_directory, delete_module_data
+from ..services.module_directories import DirectoryConflictError, directory_changes, finish_before_cancel
+from ..services.module_installation import InstalledModule, UploadTarget, install_and_sync
 from ..services.module_params import ModuleConfigReadError, load_module_config, persist_cipher_upgrade
 from ..services.module_update import (
     ModuleUpdateError,
@@ -107,16 +109,12 @@ from ..services.module_query_service import (
     module_outputs,
     schedule_fields,
 )
-from ..services.module_upload import (
-    ModuleUploadError,
-    install_module_upload,
-)
+from ..services.module_upload import ModuleUploadError
 from ..services.schedules import (
     commit_module_settings,
     regenerate_current_schedule,
     schedule_to_dict,
 )
-from ..services.auth_sessions import invalidate_all_sessions
 from ..services.scheduler import scheduler_service
 from ..services.push_pool import reconcile_unified_after_module_delete, refresh_after_schedule_change
 from ..services.push_state import sync_changed_expectations
@@ -357,97 +355,81 @@ def _scan_response(result: SyncResult, all_modules: list[Module]) -> ScanRespons
 )
 async def upload_module(
     file: UploadFile = File(..., description="ZIP 压缩包"),
-    name: str | None = Form(default=None, description="可选：模块标识（目录名）"),
+    name: str | None = Form(default=None, description="可选：模块 API 标识，覆盖时沿用原物理目录"),
     overwrite: bool = Query(default=False, description="覆盖同名模块"),
     current_user: User = Depends(get_current_user),
     context: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db),
 ) -> UploadResponse:
-    directory_name: str | None = None
-    if name:
-        try:
-            requested_key = validate_module_key(name.strip())
-        except ModuleConfigError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        existing = await db.scalar(select(Module).where(Module.key == requested_key))
-        directory_name = existing.directory_name if existing else None
-        if directory_name:
-            conflict = await db.scalar(
-                select(Module).where(
-                    Module.directory_name == directory_name,
-                    Module.key != requested_key,
-                )
-            )
-            if conflict is not None:
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        f"物理目录 {directory_name} 已被模块 {conflict.key} 占用，"
-                        "禁止多个模块共享同一目录"
-                    ),
-                )
     try:
-        key, _config = await install_module_upload(
-            file, name, overwrite, directory_name
+        installed = await install_and_sync(
+            db, file, name, overwrite, sync=sync_modules,
+            user_id=current_user.id, session_id=context.session.id,
         )
+        response = await finish_before_cancel(_complete_upload(db, installed))
+        if installed.cancelled is not None:
+            raise installed.cancelled
+        return response
+    except DirectoryConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (ModuleUploadError, ModuleConfigError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except OSError as exc:
         logger.exception("安装上传模块失败")
         raise HTTPException(status_code=500, detail=f"安装模块失败：{exc}") from exc
     finally:
-        await file.close()
+        await finish_before_cancel(file.close())
 
-    sync_result = await sync_modules(db)
-    if sync_result.session_rebuilt:
+
+async def _complete_upload(db: AsyncSession, installed: InstalledModule) -> UploadResponse:
+    target, result = installed.target, installed.result
+    args = (target.key, result, target.directory, target.identity)
+    try:
+        if result.session_rebuilt:
+            await db.close()
+            return await _upload_with_fresh_session(*args)
+        return await _finish_upload(db, *args)
+    except (ModuleUploadError, DirectoryConflictError):
+        raise
+    except Exception:
+        logger.exception("模块已提交，使用新会话重试调度和结果读取：%s", target.key)
         await db.close()
-        return await _upload_with_fresh_session(
-            key, sync_result, current_user, context
-        )
-    return await _finish_upload(db, key, sync_result, current_user, context)
+        return await _upload_with_fresh_session(*args)
 
 
 async def _upload_with_fresh_session(
     key: str,
     sync_result: SyncResult,
-    current_user: User,
-    context: AuthContext,
+    directory: str,
+    identity: tuple[int, datetime] | None,
 ) -> UploadResponse:
     async with SessionLocal() as fresh_db:
-        return await _finish_upload(
-            fresh_db, key, sync_result, current_user, context
-        )
+        return await _finish_upload(fresh_db, key, sync_result, directory, identity)
 
 
 async def _finish_upload(
     db: AsyncSession,
     key: str,
     sync_result: SyncResult,
-    current_user: User,
-    context: AuthContext,
+    directory: str,
+    identity: tuple[int, datetime] | None,
 ) -> UploadResponse:
-    module = await db.scalar(select(Module).where(Module.key == key))
-    if module is None:
-        errors = "；".join(
-            error for error_key, error in sync_result.invalid if error_key == key
-        )
-        raise HTTPException(
-            status_code=400,
-            detail=f"模块已解压，但同步失败：{errors or '未知错误'}",
-        )
+    module = await db.scalar(
+        select(Module).where(Module.key == key).execution_options(populate_existing=True)
+    )
+    UploadTarget(key, directory, identity).validate(sync_result, module)
+    assert module is not None
     all_modules = await _load_modules(db)
     await scheduler_service.reconcile(all_modules)
     await refresh_after_schedule_change()
-    await invalidate_all_sessions(db, current_user.id, exclude_session_id=context.session.id)
-    await db.commit()
     encryption_context = EncryptionContext(
         user_id=await owner_user_id(db), module_key=module.key, account_index=-1
     )
+    message = f"模块「{module.name}」安装成功，已加入模块列表"
+    if not module.enabled:
+        message += "（默认禁用，请配置账号与随机时间后启用）"
     return UploadResponse(
-        message=(
-            f"模块「{module.name}」安装成功，已加入模块列表"
-            "（默认禁用，请配置账号与随机时间后启用）"
-        ),
+        message=message,
         module=await module_output(db, module, encryption_context),
     )
 
@@ -1056,13 +1038,16 @@ async def regenerate_schedule(
     context = EncryptionContext(
         user_id=await owner_user_id(db), module_key=module.key, account_index=-1
     )
-    if execution.is_module_running(module_id):
-        raise HTTPException(status_code=409, detail="模块正在执行，请稍后再生成")
+    expected = execution.ModuleIdentity.of(module)
     try:
-        schedule = await regenerate_current_schedule(module_id)
-    except ScheduleError as exc:
+        async with execution.module_operation_guard(module_id, busy_message="模块正在执行，请稍后再生成"):
+            current = await _get_module_or_404(db, module_id, refresh=True)
+            if execution.ModuleIdentity.of(current) != expected:
+                raise ScheduleError("模块已变更，请刷新后再生成")
+            schedule = await regenerate_current_schedule(module_id)
+            await scheduler_service.refresh_module(module_id)
+    except (ScheduleError, execution.ExecutionBusyError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await scheduler_service.refresh_module(module_id)
     await refresh_after_schedule_change()
     await db.refresh(module)
     schedule = await get_schedule(db, module) or schedule
@@ -1132,7 +1117,7 @@ async def delete_module(
     guard = groups.group_operation_guard(group_id) if group_id is not None else nullcontext()
     try:
         async with guard, execution.module_deletion_guard(target_id):
-            async with chrome_sync_lock:
+            async with chrome_sync_lock, directory_changes.mutation():
                 current = await _get_module_or_404(db, target_id, for_update=True)
                 if execution.ModuleIdentity.of(current) != identity:
                     raise HTTPException(status_code=409, detail="模块已变更，请刷新后再删除")
@@ -1141,6 +1126,10 @@ async def delete_module(
                 name = current.name
                 result = await delete_module_data(db, current, delete_files=delete_files)
                 scheduler_service.unschedule_module(target_id)
+    except DirectoryConflictError as exc:
+        raise HTTPException(
+            status_code=409, detail=f"{exc}，如仅删除当前记录，请指定 delete_files=false",
+        ) from exc
     except (groups.GroupExecutionBusyError, execution.ExecutionBusyError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ModuleConfigError as exc:

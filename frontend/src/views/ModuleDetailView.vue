@@ -449,6 +449,7 @@
 <script setup>
 import {
   computed,
+  h,
   onBeforeUnmount,
   onMounted,
   reactive,
@@ -489,6 +490,7 @@ import RandomScheduleField from '@/components/RandomScheduleField.vue'
 import RunLogDrawer from '@/components/RunLogDrawer.vue'
 import { isExecutionFinished, logsApi, modulesApi } from '@/api'
 import { useAppStore } from '@/stores/app'
+import { sameModule } from '@/utils/moduleIdentity'
 import ModuleChromeSync from '@/components/ModuleChromeSync.vue'
 import {
   cycleDayLabel,
@@ -497,11 +499,8 @@ import {
   scheduleStatusMeta,
   validateSchedule,
 } from '@/utils/schedule'
-import {
-  createAccount,
-  fillAccountParams,
-  validateAccountFields,
-} from '@/utils/accounts'
+import { validateAccountFields } from '@/utils/accounts'
+import { draftFromDetail, mergeSavedDraft } from '@/utils/moduleDraft'
 import {
   formatDateTime,
   formatDuration,
@@ -548,6 +547,50 @@ let currentPage = null
 
 function isCurrent(page) {
   return page != null && page === currentPage && page.id === Number(route.params.id)
+}
+
+function isCurrentModule(page, target) {
+  return isCurrent(page) && target?.id === page.id && sameModule(module.value, target)
+}
+
+function confirmSummaryWrite(page, target, request, summary) {
+  if (!isCurrentModule(page, target) || !sameModule(target, summary) || request < page.confirmedWrite) return false
+  page.confirmedWrite = request
+  // A read started during the write may still have observed the previous plan.
+  page.summaryRequest += 1
+  mergeSummary(summary)
+  return true
+}
+
+async function runConfirmedModuleAction({ title, confirmButtonText, message, request, onSuccess }) {
+  const page = currentPage
+  const item = module.value
+  if (!isCurrent(page) || page.pendingAction || item?.id !== page.id) return
+  const { id, key, created_at } = item
+  // A missing module ID would make logsApi.clear target all modules.
+  if (!Number.isSafeInteger(id) || id <= 0 || !key || !created_at) return
+  const isCurrentTarget = () => isCurrentModule(page, { id, key, created_at })
+
+  const text = message(item)
+  const action = {}
+  page.pendingAction = action
+  try {
+    await ElMessageBox.confirm(({ cancel }) => {
+      // Keep the cancel handle local to this dialog, even if another one opens.
+      action.cancel = cancel
+      return h('p', text)
+    }, title, { confirmButtonText, cancelButtonText: '取消', type: 'warning', closeOnHashChange: false })
+    action.cancel = null
+    if (!isCurrentTarget()) return
+    const result = await request(id)
+    if (!isCurrentTarget()) return
+    ElMessage.success(result.message)
+    await onSuccess()
+  } catch {
+    // User cancelled or the HTTP layer already displayed the error.
+  } finally {
+    page.pendingAction = null
+  }
 }
 
 const timezone = computed(() => appStore.meta?.timezone || 'Asia/Shanghai')
@@ -618,62 +661,65 @@ function mergeSummary(summary) {
   }
 }
 
-function hydrateParams(detail) {
-  Object.keys(params).forEach((key) => delete params[key])
-  for (const spec of detail.param_schema || []) {
-    let value = detail.params?.[spec.key]
-    if (spec.type === 'switch') {
-      value = value === undefined || value === null ? Boolean(spec.default) : Boolean(value)
-    } else if (value === undefined || value === null || value === '') {
-      if (spec.default !== undefined && spec.default !== null) {
-        value = spec.default
-      } else if (spec.type === 'number') {
-        value = undefined
-      } else {
-        value = ''
-      }
-    }
-    params[spec.key] = value
-  }
+const configFields = {
+  start_time: startTime,
+  end_time: endTime,
+  repeat_cycle: repeatCycle,
+  repeat_sub_value: repeatSubValue,
+  execution_timeout_seconds: executionTimeoutSeconds,
+  push_independent: pushIndependent,
+  push_unified: pushUnified,
 }
 
-function hydrateAccounts(detail) {
-  if (!detail.multi_account) {
-    accounts.value = []
-    return
+function readDraft() {
+  const draft = Object.fromEntries(Object.entries(configFields).map(([key, field]) => [key, field.value]))
+  if (module.value.multi_account) {
+    draft.accounts = accounts.value.map(account => ({
+      id: account.id, label: account.label || '', params: { ...account.params },
+    }))
+  } else {
+    draft.params = { ...params }
   }
-  const schema = detail.param_schema || []
-  let list = (detail.accounts || []).map((account) => ({
-    id: account.id,
-    label: account.label || '',
-    params: fillAccountParams(schema, account.params || {}),
-  }))
-  if (!list.length) {
-    list = [createAccount(schema)]
+  return draft
+}
+
+function writeDraft(draft) {
+  for (const [key, field] of Object.entries(configFields)) field.value = draft[key]
+  for (const key of Object.keys(params)) {
+    if (!Object.hasOwn(draft.params || {}, key)) delete params[key]
   }
-  accounts.value = list
+  Object.assign(params, draft.params)
+  accounts.value = draft.accounts || []
 }
 
 function applyModule(page, detail) {
   if (!isCurrent(page) || detail.id !== page.id) return false
   page.summaryRequest += 1
-  module.value = detail
-  startTime.value = detail.start_time || '08:00'
-  endTime.value = detail.end_time || '10:00'
-  repeatCycle.value = detail.repeat_cycle || 'daily'
-  repeatSubValue.value =
-    detail.repeat_sub_value || detail.default_repeat_sub_value || ''
-  executionTimeoutSeconds.value = detail.execution_timeout_seconds ?? 300
-  pushIndependent.value = Boolean(detail.push_independent)
-  pushUnified.value = Boolean(detail.push_unified)
-  if (detail.multi_account) {
-    Object.keys(params).forEach((key) => delete params[key])
-    hydrateAccounts(detail)
-  } else {
-    accounts.value = []
-    hydrateParams(detail)
+  if (!sameModule(module.value, detail)) {
+    toggleLoading.value = false
+    regenerating.value = false
+    runStarting.value = false
   }
+  module.value = detail
+  writeDraft(draftFromDetail(detail))
   paramsFormRef.value?.clearValidate()
+  return true
+}
+
+function applySavedConfig(page, target, request, submitted, detail) {
+  if (!isCurrentModule(page, target) || !sameModule(target, detail)) return false
+  const next = mergeSavedDraft(draftFromDetail(detail), submitted, readDraft())
+  if (request < page.confirmedWrite) {
+    // A later pause or regeneration already confirmed a newer summary.
+    for (const key of [...Object.keys(configFields), 'push_enabled', 'params', 'accounts', 'account_count']) {
+      if (key in detail) module.value[key] = detail[key]
+    }
+  } else {
+    page.confirmedWrite = request
+    module.value = detail
+  }
+  page.summaryRequest += 1
+  writeDraft(next)
   return true
 }
 
@@ -686,6 +732,8 @@ async function initialize(page) {
   selectedLogId.value = null
   followRun.value = false
   runStarting.value = false
+  toggleLoading.value = false
+  regenerating.value = false
   saving.value = false
   logs.value = []
   logTotal.value = 0
@@ -708,9 +756,11 @@ async function initialize(page) {
 
 async function reloadDetail() {
   const page = currentPage
+  if (!isCurrent(page) || saving.value) return
+  const request = ++page.summaryRequest
   try {
     const detail = await modulesApi.get(route.params.id)
-    if (!applyModule(page, detail)) return
+    if (saving.value || request !== page.summaryRequest || !applyModule(page, detail)) return
     ElMessage.info('已还原为最近一次保存的配置')
   } catch {
     // Error shown by the HTTP layer.
@@ -729,72 +779,52 @@ function rulesFor(param) {
   return rules
 }
 
-async function saveConfig() {
-  const page = currentPage
-  const scheduleError = validateSchedule(startTime.value, endTime.value)
-  if (scheduleError) {
-    ElMessage.warning(scheduleError)
-    return
-  }
-
-  if (module.value.multi_account) {
-    if (!accounts.value.length) {
-      ElMessage.warning('请至少添加一个账号')
-      return
-    }
-    for (let index = 0; index < accounts.value.length; index += 1) {
-      const error = validateAccountFields(
-        accounts.value[index],
-        module.value.param_schema || [],
-        index,
-      )
-      if (error) {
-        ElMessage.warning(error)
-        return
-      }
+async function validateDraft(draft, schema) {
+  const scheduleError = validateSchedule(draft.start_time, draft.end_time)
+  if (scheduleError) return scheduleError
+  if (draft.accounts) {
+    if (!draft.accounts.length) return '请至少添加一个账号'
+    for (const [index, account] of draft.accounts.entries()) {
+      const error = validateAccountFields(account, schema, index)
+      if (error) return error
     }
   } else if (paramsFormRef.value) {
     try {
       await paramsFormRef.value.validate()
     } catch {
-      ElMessage.warning('请先完善必填参数')
-      return
+      return '请先完善必填参数'
     }
   }
+  return ''
+}
 
-  if (!isCurrent(page)) return
+async function saveConfig() {
+  const page = currentPage
+  const target = module.value
+  if (saving.value || !isCurrentModule(page, target)) return
+  const submitted = readDraft()
   saving.value = true
   try {
-    repeatSubValue.value = normalizeRepeatSubValue(
-      repeatCycle.value,
-      repeatSubValue.value,
-    )
-    const payload = {
-      start_time: String(startTime.value).trim(),
-      end_time: String(endTime.value).trim(),
-      repeat_cycle: repeatCycle.value,
-      repeat_sub_value: repeatSubValue.value,
-      push_enabled: pushIndependent.value || pushUnified.value,
-      push_independent: pushIndependent.value,
-      push_unified: pushUnified.value,
-      execution_timeout_seconds: executionTimeoutSeconds.value,
+    const error = await validateDraft(submitted, target.param_schema || [])
+    if (!isCurrentModule(page, target)) return
+    if (error) {
+      ElMessage.warning(error)
+      return
     }
-    if (module.value.multi_account) {
-      payload.accounts = accounts.value.map((account) => ({
-        id: account.id,
-        label: account.label || '',
-        params: { ...account.params },
-      }))
-    } else {
-      payload.params = { ...params }
-    }
-    const detail = await modulesApi.update(module.value.id, payload)
-    if (!applyModule(page, detail)) return
-    ElMessage.success('配置已保存，随机执行时间已按最新设置安排')
+    const request = ++page.writeRequest
+    const detail = await modulesApi.update(target.id, {
+      ...submitted,
+      start_time: String(submitted.start_time).trim(),
+      end_time: String(submitted.end_time).trim(),
+      repeat_sub_value: normalizeRepeatSubValue(submitted.repeat_cycle, submitted.repeat_sub_value),
+      push_enabled: submitted.push_independent || submitted.push_unified,
+    })
+    if (!applySavedConfig(page, target, request, submitted, detail)) return
+    ElMessage.success('已保存本次提交的配置')
   } catch {
     // Error shown by the HTTP layer.
   } finally {
-    if (isCurrent(page)) saving.value = false
+    if (isCurrentModule(page, target)) saving.value = false
   }
 }
 
@@ -838,6 +868,9 @@ async function revealSensitive() {
 }
 
 async function regenerateSchedule() {
+  const page = currentPage
+  const target = module.value
+  if (!isCurrentModule(page, target) || regenerating.value) return
   if (inExecutionGroup.value) {
     ElMessage.warning('该模块由执行分组统一调度')
     return
@@ -847,14 +880,15 @@ async function regenerateSchedule() {
     return
   }
   regenerating.value = true
+  const request = ++page.writeRequest
   try {
-    const result = await modulesApi.regenerateSchedule(module.value.id)
-    mergeSummary(result.module)
+    const result = await modulesApi.regenerateSchedule(target.id)
+    if (!confirmSummaryWrite(page, target, request, result.module)) return
     ElMessage.success(result.message || '本期随机执行时间已重新生成')
   } catch {
     // Error shown by the HTTP layer.
   } finally {
-    regenerating.value = false
+    if (isCurrentModule(page, target)) regenerating.value = false
   }
 }
 
@@ -867,11 +901,14 @@ function resetDefaultSchedule() {
 }
 
 async function toggleEnabled() {
-  if (toggleLoading.value || !module.value || (!module.value.enabled && module.value.load_error)) return false
+  const page = currentPage
+  const target = module.value
+  if (toggleLoading.value || !isCurrentModule(page, target) || (!target.enabled && target.load_error)) return false
   toggleLoading.value = true
+  const request = ++page.writeRequest
   try {
-    const updated = await modulesApi.toggle(module.value.id, !module.value.enabled)
-    mergeSummary(updated)
+    const updated = await modulesApi.toggle(target.id, !target.enabled)
+    if (!confirmSummaryWrite(page, target, request, updated)) return false
     ElMessage.success(
       updated.enabled
         ? '模块已启用，已生成本期随机执行时间'
@@ -881,17 +918,18 @@ async function toggleEnabled() {
   } catch {
     return false
   } finally {
-    toggleLoading.value = false
+    if (isCurrentModule(page, target)) toggleLoading.value = false
   }
 }
 
 async function runNow() {
   const page = currentPage
-  if (runStarting.value || !isCurrent(page) || module.value?.id !== page.id) return
+  const target = module.value
+  if (runStarting.value || !isCurrentModule(page, target)) return
   runStarting.value = true
   try {
     const result = await modulesApi.run(page.id)
-    if (!isCurrent(page)) return
+    if (!isCurrentModule(page, target)) return
     page.summaryRequest += 1
     selectedLogId.value = result.log_id
     followRun.value = true
@@ -903,7 +941,7 @@ async function runNow() {
   } catch {
     // Error shown by the HTTP layer.
   } finally {
-    if (isCurrent(page)) runStarting.value = false
+    if (isCurrentModule(page, target)) runStarting.value = false
   }
 }
 
@@ -917,8 +955,7 @@ async function handleLogFinished(log) {
   loadLogs()
   try {
     const detail = await modulesApi.get(page.id)
-    if (!isCurrent(page) || request !== page.summaryRequest
-      || detail.key !== module.value.key || detail.created_at !== module.value.created_at) return
+    if (!isCurrentModule(page, detail) || request !== page.summaryRequest) return
     mergeSummary(detail)
   } catch {
     // Ignore refresh failures; the drawer still shows the final output.
@@ -960,28 +997,17 @@ function handleStatusFilter() {
   loadLogs()
 }
 
-async function clearLogs() {
-  try {
-    await ElMessageBox.confirm(
-      '清空后该模块的所有历史执行记录将被删除，日志文件仍保留在服务器 logs 目录。确定继续吗？',
-      '清空执行记录',
-      {
-        confirmButtonText: '清空',
-        cancelButtonText: '取消',
-        type: 'warning',
-      },
-    )
-  } catch {
-    return
-  }
-  try {
-    const result = await logsApi.clear(module.value.id)
-    ElMessage.success(result.message)
-    logPage.value = 1
-    await loadLogs()
-  } catch {
-    // Error shown by the HTTP layer.
-  }
+function clearLogs() {
+  return runConfirmedModuleAction({
+    title: '清空执行记录',
+    confirmButtonText: '清空',
+    message: (item) => `将删除「${item.name}」的所有已完成执行记录及对应日志正文，保留运行中的任务。此操作不可恢复，确定继续吗？`,
+    request: logsApi.clear,
+    onSuccess() {
+      logPage.value = 1
+      return loadLogs()
+    },
+  })
 }
 
 function handleTabChange(name) {
@@ -999,35 +1025,25 @@ async function handleHeaderCommand(command) {
   }
 }
 
-async function deleteModule() {
-  try {
-    await ElMessageBox.confirm(
-      `彻底删除「${module.value.name}」会移除 modules/${module.value.directory_name || module.value.key} 目录、数据库记录和全部历史日志，且不可恢复。\n确定继续吗？`,
-      '彻底删除模块',
-      {
-        confirmButtonText: '彻底删除',
-        cancelButtonText: '取消',
-        type: 'warning',
-      },
-    )
-  } catch {
-    return
-  }
-  try {
-    const result = await modulesApi.remove(module.value.id)
-    ElMessage.success(result.message)
-    router.push('/modules')
-  } catch {
-    // Error shown by the HTTP layer.
-  }
+function deleteModule() {
+  return runConfirmedModuleAction({
+    title: '彻底删除模块',
+    confirmButtonText: '彻底删除',
+    message: (item) => `彻底删除「${item.name}」会移除 modules/${item.directory_name || item.key} 目录、数据库记录和全部历史日志，且不可恢复。\n确定继续吗？`,
+    request: modulesApi.remove,
+    onSuccess: () => router.push('/modules'),
+  })
 }
 
 watch(
   () => route.params.id,
   (id, _, onCleanup) => {
-    const page = { id: Number(id), logsRequest: 0, summaryRequest: 0 }
+    const page = { id: Number(id), logsRequest: 0, summaryRequest: 0, writeRequest: 0, confirmedWrite: 0 }
     currentPage = page
-    onCleanup(() => { currentPage = null })
+    onCleanup(() => {
+      currentPage = null
+      page.pendingAction?.cancel?.()
+    })
     initialize(page)
   },
   { immediate: true },

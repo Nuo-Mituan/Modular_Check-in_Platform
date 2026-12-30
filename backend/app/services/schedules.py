@@ -95,8 +95,12 @@ class ScheduleIdentity:
         )
 
 
-def _lock_for(module_id: int) -> asyncio.Lock:
+def module_plan_lock(module_id: int) -> asyncio.Lock:
     return _schedule_locks.get(module_id)
+
+
+# Kept for existing plan-lock users.
+_lock_for = module_plan_lock
 
 
 def _validate_module_schedule(module: Module) -> tuple[str, str, str, str]:
@@ -242,6 +246,8 @@ async def _ensure_current_locked(
         module = await db.get(Module, module_id)
         if module is None:
             return None
+        if await db.scalar(_managed_module_ids().where(ModuleGroupMember.module_id == module_id)) is not None:
+            return None
         if only_if_enabled and (not module.enabled or module.load_error):
             return None
         try:
@@ -273,7 +279,7 @@ async def ensure_current_schedule(
     now: datetime | None = None,
     only_if_enabled: bool = True,
 ) -> ModuleSchedule | None:
-    lock = _lock_for(module_id)
+    lock = module_plan_lock(module_id)
     async with lock:
         return await _ensure_current_locked(
             module_id, now=now, only_if_enabled=only_if_enabled
@@ -284,7 +290,7 @@ async def regenerate_current_schedule(
     module_id: int, *, now: datetime | None = None
 ) -> ModuleSchedule:
     """Manually replace the current period's random time (before execution)."""
-    lock = _lock_for(module_id)
+    lock = module_plan_lock(module_id)
     async with lock:
         current_local = _local_now(now)
         async with SessionLocal() as db:
@@ -293,6 +299,8 @@ async def regenerate_current_schedule(
                 raise ScheduleError("模块不存在")
             if not module.enabled or module.load_error:
                 raise ScheduleError("请先启用模块并确保模块加载正常")
+            if await db.scalar(_independent_modules().where(Module.id == module_id)) is None:
+                raise ScheduleError("模块由执行分组统一调度，不能单独重新生成计划")
             try:
                 start_time, end_time, cycle, sub_value = _validate_module_schedule(module)
             except ScheduleError as exc:
@@ -359,12 +367,14 @@ async def apply_fallback(
     Returns (schedule, created).  The caller is responsible for sending the
     "random schedule generation failed" notification when created is True.
     """
-    lock = _lock_for(module_id)
+    lock = module_plan_lock(module_id)
     async with lock:
         current_local = _local_now(now)
         async with SessionLocal() as db:
             module = await db.get(Module, module_id)
             if module is None or not module.enabled or module.load_error:
+                return None, False
+            if await db.scalar(_independent_modules().where(Module.id == module_id)) is None:
                 return None, False
             try:
                 start_time, end_time, cycle, sub_value = _validate_module_schedule(module)
@@ -394,6 +404,8 @@ async def apply_fallback(
                 effective_at = current_local + timedelta(
                     seconds=max(1, settings.schedule_min_lead_seconds)
                 )
+                if effective_at > end_dt:
+                    return existing, False
 
             if existing is None:
                 row = _new_schedule(
@@ -424,14 +436,17 @@ async def apply_fallback(
             return row, True
 
 
-def _independent_modules():
-    managed = (
+def _managed_module_ids():
+    return (
         select(ModuleGroupMember.module_id)
         .join(ModuleGroup, ModuleGroup.id == ModuleGroupMember.group_id)
         .where(ModuleGroup.type == GROUP_TYPE_EXECUTION)
     )
+
+
+def _independent_modules():
     return select(Module.id).where(
-        Module.enabled.is_(True), Module.load_error.is_(None), Module.id.not_in(managed),
+        Module.enabled.is_(True), Module.load_error.is_(None), Module.id.not_in(_managed_module_ids()),
     )
 
 
@@ -457,7 +472,7 @@ async def _claim(plan: ScheduleIdentity, now: datetime | None) -> bool:
         eligible = _independent_modules()
         owner_id = ModuleSchedule.module_id
         available = [SCHEDULE_PENDING, SCHEDULE_FALLBACK]
-        lock = _lock_for(plan.owner_id)
+        lock = module_plan_lock(plan.owner_id)
     async with lock, SessionLocal() as db:
         recurrence = (await db.execute(
             select(owner.repeat_cycle, owner.repeat_sub_value).where(owner.id == plan.owner_id)
@@ -560,7 +575,7 @@ async def ensure_group_schedule(
 
 
 async def cancel_current_pending(module_id: int, note: str = "配置变更") -> None:
-    lock = _lock_for(module_id)
+    lock = module_plan_lock(module_id)
     async with lock:
         async with SessionLocal() as db:
             module = await db.get(Module, module_id)
@@ -579,6 +594,16 @@ async def cancel_current_pending(module_id: int, note: str = "配置变更") -> 
                 row.status = SCHEDULE_CANCELLED
                 row.note = note[:1000]
                 await db.commit()
+
+
+async def suspend_for_group(db: AsyncSession, module_id: int) -> None:
+    """Under the plan lock, avoid taking SQLite's writer slot for a no-op."""
+    pending = await db.scalar(select(ModuleSchedule.id).where(
+        ModuleSchedule.module_id == module_id,
+        ModuleSchedule.status.in_([SCHEDULE_PENDING, SCHEDULE_FALLBACK]),
+    ).limit(1))
+    if pending is not None:
+        await _cancel_pending_in_session(db, module_id, "加入执行分组，独立计划已取消")
 
 
 async def _cancel_pending_in_session(db: AsyncSession, module_id: int, note: str) -> int:
@@ -606,7 +631,7 @@ async def commit_module_settings(
         return
     from .module_retries import cancel_retry
 
-    async with _lock_for(module.id):
+    async with module_plan_lock(module.id):
         if not module.enabled:
             await cancel_retry(db, module.id)
         note = "调度配置变更，旧计划已取消" if module.enabled else "模块已暂停"
@@ -619,7 +644,7 @@ async def cancel_pending_for_module(
     module_id: int, note: str = "调度配置变更，旧计划已取消"
 ) -> int:
     """Cancel all pending/fallback rows for a module (used on schedule edits)."""
-    lock = _lock_for(module_id)
+    lock = module_plan_lock(module_id)
     async with lock:
         async with SessionLocal() as db:
             count = await _cancel_pending_in_session(db, module_id, note)

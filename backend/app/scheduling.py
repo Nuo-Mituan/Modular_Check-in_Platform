@@ -278,8 +278,9 @@ def next_occurrence(
 
 
 def needs_advance_plan(start: str, end: str, planner: time) -> bool:
-    """Only fixed times at or before the normal daily planner need preplanning."""
-    return start == end and time(*parse_hhmm(start)) <= planner
+    """Preserve the entire random window and fixed times on the planner boundary."""
+    opens = time(*parse_hhmm(start))
+    return opens < planner or (opens == planner and start == end)
 
 
 def dispatch_periods(

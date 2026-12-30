@@ -16,7 +16,7 @@ Step 2: 数据层变更（如需要）
 
 Step 3: 服务层实现
   ├─ services/ 新建或修改
-  ├─ Service 不得新增 FastAPI Request/Response 依赖（现有 auth_sessions/module_upload 例外见 constraints.md）
+  ├─ Service 不得新增 FastAPI Request/Response 依赖（现有 auth_sessions 例外见 constraints.md）
   ├─ 敏感数据用 crypto.py v2 API
   ├─ 日志通过 ring_log 写入
   └─ 推送遵循 push_drivers/ 注册表模式

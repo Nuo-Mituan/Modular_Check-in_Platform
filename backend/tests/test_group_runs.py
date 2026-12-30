@@ -73,9 +73,9 @@ async def test_start_resume_and_poll_while_members_run_without_request_session(a
             log = ExecutionLog(module_id=module_id, module_key=f"m{module_id}", module_name="n",
                                trigger="manual", status="success" if module_id == 1 else "failed")
             db.add(log)
-        return log.id
+        return execution.CommittedExecution(log.id, log.status)
 
-    monkeypatch.setattr(execution, "run_scheduled", member)
+    monkeypatch.setattr(execution, "run_scheduled_result", member)
     url = "/groups/1/run?background=true"
     first = await asyncio.wait_for(client.post(url), 2)
     assert first.status_code == 202
@@ -109,7 +109,7 @@ async def test_invalid_targets_and_failed_worker_do_not_publish_success(api, mon
     for group_id, status in [(3, 400), (999, 404)]:
         response = await client.post(f"/groups/{group_id}/run?background=true")
         assert response.status_code == status
-    monkeypatch.setattr(execution, "run_scheduled", AsyncMock(side_effect=RuntimeError("internal")))
+    monkeypatch.setattr(execution, "run_scheduled_result", AsyncMock(side_effect=RuntimeError("internal")))
     start = await client.post("/groups/1/run?background=true")
     assert start.status_code == 202
     await asyncio.gather(*execution._background_tasks, return_exceptions=True)
@@ -133,7 +133,7 @@ async def test_refresh_cancellation_preserves_committed_result(api, monkeypatch)
         refreshing.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(execution, "run_scheduled", AsyncMock(return_value=None))
+    monkeypatch.setattr(execution, "run_scheduled_result", AsyncMock(return_value=None))
     monkeypatch.setattr(routes.scheduler_service, "refresh_group", refresh)
     response = await client.post("/groups/1/run?background=true")
     await asyncio.wait_for(refreshing.wait(), 2)
@@ -161,7 +161,7 @@ async def test_detail_read_overlapping_completion_is_not_stale(api, monkeypatch)
         await asyncio.gather(*execution._background_tasks)
         return group
 
-    monkeypatch.setattr(execution, "run_scheduled", member)
+    monkeypatch.setattr(execution, "run_scheduled_result", member)
     start = await client.post("/groups/1/run?background=true")
     assert start.status_code == 202
     await asyncio.wait_for(entered.wait(), 2)
@@ -180,7 +180,7 @@ async def test_concurrent_posts_share_worker_and_finished_history_is_bounded(api
         return None
 
     run = AsyncMock(side_effect=member)
-    monkeypatch.setattr(execution, "run_scheduled", run)
+    monkeypatch.setattr(execution, "run_scheduled_result", run)
     url = "/groups/1/run?background=true"
     requests = await asyncio.gather(*(client.post(url) for _ in range(4)))
     assert all(response.status_code == 202 for response in requests)

@@ -6,13 +6,14 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import delete, func, select, update
 
 from app.config import settings
 from app.database import SessionLocal, init_db
-from app.models import Module, PushBatch, PushPool, PushRecord
+from app.models import Module, ModuleSchedule, PushBatch, PushPool, PushRecord
 from app.services import push_delivery, push_pool
 from app.services.bootstrap import seed_admin
 
@@ -66,6 +67,12 @@ async def _add_modules(*modules: Module) -> list[int]:
         for module in modules:
             await db.refresh(module)
         return [module.id for module in modules]
+
+
+async def _store_schedules(times: dict[int, datetime]) -> None:
+    async with SessionLocal.begin() as db:
+        db.add_all(ModuleSchedule(module_id=mid, period_start=at.date(), scheduled_at=at, status="pending")
+                   for mid, at in times.items())
 
 
 async def _set_pool_status(cycle_id: str, module_id: int, status: str) -> None:
@@ -546,16 +553,7 @@ async def test_calculate_trigger_uses_latest_schedule_plus_module_timeout(monkey
     module.execution_timeout_seconds = 300
     await _add_modules(module)
 
-    class FakeSchedule:
-        status = "pending"
-        scheduled_at = datetime(
-            2026, 11, 8, 9, 37, tzinfo=settings.timezone_info
-        )
-
-    async def fake_current(*_args, **_kwargs):
-        return FakeSchedule()
-
-    monkeypatch.setattr("app.services.push_state.current_schedule", fake_current)
+    await _store_schedules({module.id: datetime(2026, 11, 8, 9, 37, tzinfo=settings.timezone_info)})
     trigger = await push_pool.calculate_unified_trigger_at("2026-11-08")
     assert trigger is not None
     assert trigger == datetime(
@@ -939,15 +937,7 @@ async def test_unified_trigger_uses_each_module_timeout(monkeypatch) -> None:
         second_id: datetime(2026, 11, 8, 9, 40, tzinfo=settings.timezone_info),
     }
 
-    class FakeSchedule:
-        status = "pending"
-        def __init__(self, scheduled_at):
-            self.scheduled_at = scheduled_at
-
-    async def fake_current(_db, module):
-        return FakeSchedule(schedules[module.id])
-
-    monkeypatch.setattr("app.services.push_state.current_schedule", fake_current)
+    await _store_schedules(schedules)
     trigger = await push_pool.calculate_unified_trigger_at("2026-11-08")
     assert trigger == datetime(
         2026, 11, 8, 9, 45, tzinfo=settings.timezone_info
@@ -962,14 +952,7 @@ async def test_zero_module_timeout_uses_unified_fallback_time(monkeypatch) -> No
     module.execution_timeout_seconds = 0
     await _add_modules(module)
 
-    class FakeSchedule:
-        status = "pending"
-        scheduled_at = datetime(2026, 11, 8, 9, 37, tzinfo=settings.timezone_info)
-
-    async def fake_current(*_args, **_kwargs):
-        return FakeSchedule()
-
-    monkeypatch.setattr("app.services.push_state.current_schedule", fake_current)
+    await _store_schedules({module.id: datetime(2026, 11, 8, 9, 37, tzinfo=settings.timezone_info)})
     trigger = await push_pool.calculate_unified_trigger_at("2026-11-08")
     assert trigger == datetime(
         2026, 11, 8, 23, 30, tzinfo=settings.timezone_info
@@ -984,14 +967,7 @@ async def test_zero_timeout_never_triggers_before_scheduled_at(monkeypatch) -> N
     module.execution_timeout_seconds = 0
     await _add_modules(module)
 
-    class FakeSchedule:
-        status = "pending"
-        scheduled_at = datetime(2026, 11, 8, 23, 45, tzinfo=settings.timezone_info)
-
-    async def fake_current(*_args, **_kwargs):
-        return FakeSchedule()
-
-    monkeypatch.setattr("app.services.push_state.current_schedule", fake_current)
+    await _store_schedules({module.id: datetime(2026, 11, 8, 23, 45, tzinfo=settings.timezone_info)})
     trigger = await push_pool.calculate_unified_trigger_at("2026-11-08")
     assert trigger == datetime(
         2026, 11, 8, 23, 45, tzinfo=settings.timezone_info
@@ -1140,20 +1116,23 @@ async def test_late_result_during_send_is_supplemented(monkeypatch) -> None:
         assert batch is not None
         batch.trigger_at = datetime.now(timezone.utc) - timedelta(minutes=1)
         await db.commit()
-    supplements: list[tuple] = []
 
     async def fake_send(db, batch, summary, *, config, timeout=False):
         await _record_late_success(batch, module_id)
         return config, SendOutcome(sent=True)
 
-    async def fake_supplement(*args):
-        supplements.append(args)
-        return True
-
+    send = AsyncMock(return_value={"sent": True, "channel": "fake"})
+    monkeypatch.setattr(push_delivery, "load_push_config", AsyncMock(return_value={"channel": "fake", "config": {}}))
     monkeypatch.setattr(push_delivery, "_send_summary", fake_send)
-    monkeypatch.setattr(push_delivery, "_supplement_after_flush", fake_supplement)
+    monkeypatch.setattr(push_delivery, "send_message", send)
     assert await push_delivery.flush_batch(cycle) is True
-    assert supplements
+    send.assert_awaited_once()
+    async with SessionLocal() as db:
+        record = (await db.scalars(select(PushRecord).where(
+            PushRecord.cycle_id == cycle, PushRecord.kind == "supplement"))).one()
+        assert record.status == "success" and record.module_id == module_id
+        assert send.await_args is not None and send.await_args.kwargs["idempotency_key"] == record.idempotency_key
+        assert await db.scalar(select(PushPool.id).where(PushPool.cycle_id == cycle)) is None
 
 
 @pytest.mark.asyncio
@@ -1176,13 +1155,16 @@ async def test_late_supplement_failure_keeps_row(monkeypatch) -> None:
         await _record_late_success(batch, module_id)
         return config, SendOutcome(sent=True)
 
-    async def failed_supplement(*_args):
-        return False
-
+    send = AsyncMock(return_value={"sent": False, "error": "offline"})
+    monkeypatch.setattr(push_delivery, "load_push_config", AsyncMock(return_value={"channel": "fake", "config": {}}))
     monkeypatch.setattr(push_delivery, "_send_summary", fake_send)
-    monkeypatch.setattr(push_delivery, "_supplement_after_flush", failed_supplement)
+    monkeypatch.setattr(push_delivery, "send_message", send)
     assert await push_delivery.flush_batch(cycle) is True
+    send.assert_awaited_once()
     async with SessionLocal() as db:
+        record = (await db.scalars(select(PushRecord).where(
+            PushRecord.cycle_id == cycle, PushRecord.kind == "supplement"))).one()
+        assert record.status == "pending" and record.error == "offline"
         assert await db.scalar(
             select(PushPool).where(
                 PushPool.cycle_id == cycle, PushPool.module_id == module_id

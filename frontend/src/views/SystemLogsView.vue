@@ -51,39 +51,27 @@
 import { onMounted, ref } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import { systemApi } from '@/api'
+import { useLogPage } from '@/composables/useLogPage'
 
-const logs = ref([])
-const total = ref(0)
-const page = ref(1)
 const pageSize = 50
 const scope = ref('system')
 const level = ref('')
-const loading = ref(false)
 const metrics = ref({})
-
-async function loadLogs() {
-  loading.value = true
-  try {
-    const data = await systemApi.systemLogs({
-      page: page.value,
-      page_size: pageSize,
-      scope_type: scope.value || undefined,
-      level: level.value || undefined,
-    })
-    logs.value = data.items
-    total.value = data.total
-  } finally {
-    loading.value = false
-  }
-}
-
-function reload() {
-  page.value = 1
-  loadLogs()
-}
+const { logs, total, page, loading, loadLogs, reload, isActive } = useLogPage(
+  systemApi.systemLogs, pageSize, () => ({
+    scope_type: scope.value || undefined,
+    level: level.value || undefined,
+  }),
+)
 
 onMounted(async () => {
-  await Promise.all([loadLogs(), systemApi.metrics().then((data) => { metrics.value = data }).catch(() => {})])
+  loadLogs()
+  try {
+    const data = await systemApi.metrics()
+    if (isActive()) metrics.value = data
+  } catch {
+    // Metrics are optional for browsing logs.
+  }
 })
 </script>
 

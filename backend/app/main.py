@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import socket
 import re
@@ -23,7 +24,7 @@ from .database import SessionLocal, dispose_db, init_db
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from .routers import auth, dashboard, groups, logs, metrics, modules, push, system
-from .services.bootstrap import initialize_modules, load_all_modules, seed_admin
+from .services.bootstrap import ModuleRecoveryError, initialize_modules, load_all_modules, seed_admin
 from .services.legacy_wash import wash_legacy_admin_credentials
 from .services.capture import install_stdout_router
 from .services.execution import shutdown_background_tasks
@@ -111,6 +112,11 @@ async def lifespan(app: FastAPI):
         )
         for key, error in sync_result.invalid:
             logger.warning("模块 %s 异常：%s", key, error)
+    except ModuleRecoveryError:
+        # Never schedule an enabled row against a potentially uncommitted directory.
+        await asyncio.to_thread(ring_log.close)
+        await dispose_db()
+        raise
     except Exception:
         logger.exception("启动时同步模块失败，仍继续启动服务；可在网页端重新扫描")
 

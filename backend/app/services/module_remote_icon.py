@@ -189,6 +189,27 @@ def _purge_negative(now: float) -> None:
         _NEGATIVE.pop(next(iter(_NEGATIVE)))
 
 
+def _finish_download(key: tuple[int, str], task: asyncio.Task[tuple[bytes, str, str]]) -> None:
+    # Read the result even if every waiter left. Only the current download may
+    # change this key's cache entry or retire its registration.
+    if _INFLIGHT.get(key) is not task:
+        if not task.cancelled():
+            task.exception()
+        return
+    del _INFLIGHT[key]
+    if task.cancelled():
+        return
+    now = time.monotonic()
+    if task.exception() is not None:
+        _NEGATIVE[key] = now + settings.remote_icon_negative_ttl_seconds
+        _purge_negative(now)
+        return
+    _CACHE[key] = (*task.result(), now + settings.remote_icon_cache_ttl_seconds)
+    _CACHE.move_to_end(key)
+    while len(_CACHE) > CACHE_MAX:
+        _CACHE.popitem(last=False)
+
+
 async def get_remote_icon(module_id: int, url: str) -> tuple[bytes, str, str]:
     key = _cache_key(module_id, url)
     now = time.monotonic()
@@ -203,15 +224,5 @@ async def get_remote_icon(module_id: int, url: str) -> tuple[bytes, str, str]:
     if task is None:
         task = asyncio.create_task(_fetch(url))
         _INFLIGHT[key] = task
-    try:
-        data, content_type, digest = await task
-    except Exception:
-        _NEGATIVE[key] = time.monotonic() + settings.remote_icon_negative_ttl_seconds
-        raise
-    finally:
-        _INFLIGHT.pop(key, None)
-    _CACHE[key] = (data, content_type, digest, time.monotonic() + settings.remote_icon_cache_ttl_seconds)
-    _CACHE.move_to_end(key)
-    while len(_CACHE) > CACHE_MAX:
-        _CACHE.popitem(last=False)
-    return data, content_type, digest
+        task.add_done_callback(lambda completed: _finish_download(key, completed))
+    return await asyncio.shield(task)
