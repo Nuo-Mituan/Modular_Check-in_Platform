@@ -49,52 +49,29 @@ class OutputCapture:
         chunk = redact_text(str(text))
         if not chunk:
             return
-        notice: str | None = None
-        published = ""
         with self._lock:
             if self._truncated:
                 return
-            remaining = self.max_chars - self._size
-            if remaining <= 0:
+            remaining = max(0, self.max_chars - self._size)
+            if remaining:
+                self._append_locked(chunk[:remaining], "OUT")
+            if len(chunk) > remaining:
                 self._truncated = True
-                notice = "\n[日志输出超过上限，后续内容已截断]\n"
-                self._parts.append(notice)
-                self._size += len(notice)
-            else:
-                published = chunk[:remaining]
-                self._parts.append(published)
-                self._size += len(published)
-                if len(chunk) > remaining:
-                    self._truncated = True
-                    notice = "\n[日志输出超过上限，后续内容已截断]\n"
-                    self._parts.append(notice)
-                    self._size += len(notice)
-        if published:
-            seq = ring_log.append_execution(
-                module_key=self.module_key,
-                log_id=self.log_id,
-                text=published,
-                level="OUT",
-                block=False,
-            )
-            if seq:
-                self.last_seq = seq
-            else:
-                self.ring_failed = True
-            self.hub.publish(self.log_id, published, seq)
-        if notice:
-            seq = ring_log.append_execution(
-                module_key=self.module_key,
-                log_id=self.log_id,
-                text=notice,
-                level="WARNING",
-                block=False,
-            )
-            if seq:
-                self.last_seq = seq
-            else:
-                self.ring_failed = True
-            self.hub.publish(self.log_id, notice, seq)
+                self._append_locked("\n[日志输出超过上限，后续内容已截断]\n", "WARNING")
+
+    def _append_locked(self, text: str, level: str) -> None:
+        # A subscriber advances its cursor on publish. Never let the next
+        # producer overtake a chunk that has already been assigned a seq.
+        self._parts.append(text)
+        self._size += len(text)
+        seq = ring_log.append_execution(
+            module_key=self.module_key, log_id=self.log_id, text=text, level=level, block=False,
+        )
+        if seq:
+            self.last_seq = seq
+        else:
+            self.ring_failed = True
+        self.hub.publish(self.log_id, text, seq)
 
     def writeline(self, text: str = "") -> None:
         self.write(text + "\n")

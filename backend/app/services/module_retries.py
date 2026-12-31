@@ -99,11 +99,12 @@ async def store_next_retry(
     *,
     attempt: RetryAttempt | None,
     notify: bool,
+    cycle_id: str | None = None,
 ) -> datetime | None:
     if not module.enabled or module.load_error or not any(a["retryable"] for a in accounts):
         return None
     cycle_id = (
-        attempt.cycle_id if attempt else log.started_at.astimezone(settings.timezone_info).date().isoformat()
+        attempt.cycle_id if attempt else cycle_id or log.started_at.astimezone(settings.timezone_info).date().isoformat()
     )
     cutoff = await _retry_cutoff(db, module, cycle_id, attempt)
     due = next_retry_at(finished_at, cutoff)

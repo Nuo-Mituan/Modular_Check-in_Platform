@@ -80,6 +80,7 @@ async def sessions(
     monkeypatch.setattr(execution, "hub", ExecutionHub())
     monkeypatch.setattr(logs, "hub", execution.hub)
     monkeypatch.setattr(execution, "_module_locks", KeyLockRegistry[int]())
+    monkeypatch.setattr(schedules, "_schedule_locks", KeyLockRegistry[int]())
     monkeypatch.setattr(execution, "_background_tasks", set())
     monkeypatch.setattr(module_groups, "_group_locks", KeyLockRegistry[int]())
     write_lock = asyncio.Lock()
@@ -96,7 +97,7 @@ async def sessions(
         await engine.dispose()
 
 
-async def create_module(sessions: async_sessionmaker[AsyncSession], key: str = "example") -> Module:
+async def create_module(sessions: async_sessionmaker[AsyncSession], key: str = "example", *, forced_id: int | None = None) -> Module:
     schema = [
         {"key": "chrome_version", "label": "Chrome", "type": "number"},
         {"key": "color", "label": "Color", "type": "text"},
@@ -114,7 +115,7 @@ async def create_module(sessions: async_sessionmaker[AsyncSession], key: str = "
 
     await asyncio.to_thread(write_files)
     async with sessions() as db:
-        module = Module(key=key, name=key, param_schema=schema, enabled=True)
+        module = Module(id=forced_id, key=key, name=key, param_schema=schema, enabled=True)
         db.add(module)
         await db.commit()
         return module
@@ -286,6 +287,7 @@ async def test_module_delete_clears_history_and_never_reuses_log_id(sessions) ->
         old = await add_log(db, module)
         await modules.delete_module(str(module.id), True, db)
     replacement = await create_module(sessions, "replacement")
+    assert replacement.id > module.id
     async with sessions() as db:
         new = await add_log(db, replacement)
         assert (await logs.get_log(new, db)).output == replacement.key
@@ -293,6 +295,7 @@ async def test_module_delete_clears_history_and_never_reuses_log_id(sessions) ->
         assert await db.get(ExecutionLog, old) is None
         assert await db.scalar(select(RingLog.seq).where(RingLog.ref_id == old)) is None
     snapshot = await logs._load_snapshot(new)
+    assert snapshot is not None
     frames = [
         frame async for frame in logs._event_stream(new, Request({"type": "http"}), snapshot, 0)
     ]
@@ -378,7 +381,7 @@ async def test_request_cannot_launch_a_replacement_module(sessions, monkeypatch,
             return selected
         async with sessions() as remover:
             await modules.delete_module(str(module.id), False, remover)
-        assert (await create_module(sessions, "replacement")).id == module.id
+        assert (await create_module(sessions, "replacement", forced_id=module.id)).id == module.id
         return selected
 
     monkeypatch.setattr(modules, "_get_module_or_404", replace_after_lookup)
@@ -478,7 +481,7 @@ async def test_pending_delete_rejects_recreated_module(sessions, monkeypatch) ->
         async with sessions() as other:
             await other.delete(await other.get(Module, module_id))
             await other.commit()
-        replacement = await create_module(sessions, original.key)
+        replacement = await create_module(sessions, original.key, forced_id=module_id)
         assert replacement.id == module_id
         return await lookup(db, module_id)
 
@@ -497,7 +500,7 @@ async def test_stale_finalize_cannot_update_replacement(sessions) -> None:
     async with sessions() as db:
         log_id = await add_log(db, original, "running")
         await modules.delete_module(str(original.id), False, db)
-    replacement = await create_module(sessions, "replacement")
+    replacement = await create_module(sessions, "replacement", forced_id=original.id)
     assert replacement.id == original.id
     await execution._finalize(log_id, original.id, "success", "old result", "", utcnow(), 1)
     async with sessions() as db:
@@ -513,7 +516,7 @@ async def test_old_attempt_cannot_finalize_reused_module_with_same_key(sessions)
         # Simulate a pre-upgrade orphan, without going through the new deletion guard.
         await db.delete(await db.get(Module, old.id))
         await db.commit()
-    new = await create_module(sessions, old.key)
+    new = await create_module(sessions, old.key, forced_id=old.id)
     assert new.id == old.id
     with pytest.raises(execution.ExecutionRejectedError):
         await execution._finalize(
@@ -665,7 +668,7 @@ async def test_delete_removes_chrome_state_and_cache(sessions) -> None:
     async with sessions() as db:
         await modules.update_chrome_sync(module.id, ChromeSyncUpdate(enabled=True), db)
         await modules.delete_module(module.key, True, db)
-    replacement = await create_module(sessions, "replacement")
+    replacement = await create_module(sessions, "replacement", forced_id=module.id)
     assert replacement.id == module.id
     async with sessions() as db:
         assert not (await modules.get_chrome_sync(replacement.id, db)).enabled
@@ -739,6 +742,9 @@ async def test_cancel_deletion_finishes_in_flight_operation(
             await asyncio.wait_for(entered.wait(), 2)
             task.cancel()
             await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
         finally:
             resume.set()
         with pytest.raises(asyncio.CancelledError):
@@ -965,5 +971,229 @@ async def test_upgrade_preserves_prior_sequence_or_rolls_back(tmp_path, unknown_
                     "SELECT seq FROM sqlite_sequence WHERE name='execution_logs'"
                 )
             ).scalar_one() == 200
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("same_key", [False, True])
+async def test_delete_rechecks_browser_identity(sessions, same_key) -> None:
+    old = await create_module(sessions)
+    async with sessions() as db:
+        await modules.delete_module(str(old.id), True, db)
+    current = await create_module(sessions, old.key if same_key else "new", forced_id=old.id)
+    async with sessions() as db:
+        with pytest.raises(HTTPException) as exc:
+            await modules.delete_module(str(old.id), True, db, old.key, old.created_at)
+        assert exc.value.status_code == 409
+        assert (settings.modules_dir / current.key / "main.py").exists()
+        assert (await db.get(Module, current.id)).created_at == current.created_at
+        await modules.delete_module(str(current.id), True, db, current.key, current.created_at)
+
+
+async def test_delete_waits_for_plan_writer(sessions, monkeypatch) -> None:
+    module = await create_module(sessions)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    original = schedules._create_schedule_for_period
+
+    async def paused(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(schedules, "_create_schedule_for_period", paused)
+    now = utcnow().astimezone(settings.timezone_info).replace(hour=6)
+    planning = asyncio.create_task(schedules.ensure_current_schedule(module.id, now=now))
+    async with sessions() as db:
+        await asyncio.wait_for(entered.wait(), 2)
+        removal = asyncio.create_task(modules.delete_module(module.key, True, db))
+        try:
+            async with asyncio.timeout(2):
+                while not execution.is_module_running(module.id):
+                    await asyncio.sleep(0)
+            assert not removal.done()
+        finally:
+            resume.set()
+        await asyncio.wait_for(asyncio.gather(planning, removal), 4)
+    async with sessions() as db:
+        assert await db.get(Module, module.id) is None
+        assert await db.scalar(select(ModuleSchedule.id)) is None
+
+
+async def test_delete_lost_commit_ack_does_not_restore_removed_files(sessions, monkeypatch) -> None:
+    module = await create_module(sessions)
+    async with sessions() as db:
+        commit = db.commit
+
+        async def lost_ack():
+            await commit()
+            raise RuntimeError("lost commit acknowledgement")
+
+        monkeypatch.setattr(db, "commit", lost_ack)
+        await modules.delete_module(module.key, True, db)
+    async with sessions() as db:
+        assert await db.get(Module, module.id) is None
+        assert not (settings.modules_dir / module.key).exists()
+        assert not list(settings.modules_dir.glob(".trash-*"))
+        assert not list(await db.scalars(select(AppSetting.key).where(
+            AppSetting.key.startswith("module-delete:")
+        )))
+
+
+async def test_owner_ids_upgrade_keeps_references_and_sequence(tmp_path) -> None:
+    from app.migrations import _migrate_owner_ids
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'old.db'}")
+    try:
+        async with engine.connect() as conn:
+            conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+            for ddl in (
+                "CREATE TABLE modules(id INTEGER NOT NULL, name TEXT, PRIMARY KEY (id))",
+                "CREATE UNIQUE INDEX by_name ON modules(name)",
+                "CREATE TABLE module_groups(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES modules(id))",
+                "CREATE TABLE module_schedules(module_id INTEGER REFERENCES modules(id))",
+                "CREATE TABLE push_records(module_id INTEGER, supplement_group_id INTEGER)",
+                "INSERT INTO modules VALUES(1,'old')",
+                "INSERT INTO module_groups VALUES(1,1)",
+                "INSERT INTO module_schedules VALUES(1), (2)",
+                "INSERT INTO push_records VALUES(12,17)",
+            ):
+                await conn.exec_driver_sql(ddl)
+            await _migrate_owner_ids(conn)
+            await _migrate_owner_ids(conn)
+            assert (await conn.exec_driver_sql("PRAGMA foreign_keys")).scalar_one() == 1
+            assert (await conn.exec_driver_sql("SELECT module_id FROM module_schedules")).all() == [(1,)]
+            assert (await conn.exec_driver_sql("PRAGMA index_list(modules)")).first()[1] == "by_name"
+            assert (await conn.exec_driver_sql("SELECT owner FROM module_groups")).scalar_one() == 1
+            assert (await conn.exec_driver_sql("INSERT INTO modules(name) VALUES('new') RETURNING id")).scalar_one() > 12
+            assert (await conn.exec_driver_sql("INSERT INTO module_groups DEFAULT VALUES RETURNING id")).scalar_one() > 17
+            assert not (await conn.exec_driver_sql("PRAGMA foreign_key_check")).all()
+    finally:
+        await engine.dispose()
+
+
+async def test_every_app_connection_checks_foreign_keys() -> None:
+    from app.database import engine
+
+    if engine.dialect.name == "sqlite":
+        async with engine.connect() as first, engine.connect() as second:
+            for conn in (first, second):
+                assert (await conn.exec_driver_sql("PRAGMA foreign_keys")).scalar_one() == 1
+
+
+@pytest.mark.parametrize("initial", [True, False])
+async def test_toggle_and_save_follow_commit_order(sessions, monkeypatch, initial) -> None:
+    from app.schemas import ToggleRequest
+    from unittest.mock import Mock
+
+    module = await create_module(sessions)
+    async with sessions.begin() as db:
+        (await db.get(Module, module.id)).enabled = initial
+    entered, release = asyncio.Event(), asyncio.Event()
+    jobs = Mock(refresh_module=AsyncMock())
+    monkeypatch.setattr(modules, "scheduler_service", jobs)
+    monkeypatch.setattr(modules, "refresh_after_schedule_change", AsyncMock())
+    async with sessions() as editor, sessions() as switch:
+        original = editor.commit
+
+        async def pause():
+            entered.set()
+            await release.wait()
+            await original()
+
+        monkeypatch.setattr(editor, "commit", pause)
+        async with asyncio.timeout(4), asyncio.TaskGroup() as group:
+            group.create_task(modules.update_module(
+                module.id, ModuleUpdateRequest(execution_timeout_seconds=160), editor
+            ))
+            await entered.wait()
+            change = group.create_task(modules.toggle_module(
+                module.id, ToggleRequest(enabled=not initial), switch
+            ))
+            await asyncio.sleep(0)
+            assert not change.done()
+            release.set()
+    async with sessions() as db:
+        row = await db.get(Module, module.id)
+        assert row.enabled is not initial and row.execution_timeout_seconds == 160
+        assert jobs.method_calls[-1][0] == ("unschedule_module" if initial else "refresh_module")
+
+
+async def test_running_count_does_not_count_management_or_delivery(sessions, monkeypatch) -> None:
+    module = await create_module(sessions)
+    async with execution.module_deletion_guard(module.id):
+        assert execution.running_module_count() == 0
+    seen = []
+
+    async def perform(*args, **kwargs):
+        seen.append(execution.running_module_count())
+        return execution.ExecutionOutcome("success", "ok")
+
+    async def deliver(*args, **kwargs):
+        seen.append(execution.running_module_count())
+
+    monkeypatch.setattr(execution, "_perform", perform)
+    monkeypatch.setattr(execution, "_send_execution_notification", deliver)
+    await execution.run_scheduled(module.id)
+    assert seen == [1, 0]
+    assert execution.running_module_count() == 0
+
+
+async def test_full_owner_schema_upgrade_preserves_links_and_triggers(tmp_path, monkeypatch):
+    from sqlalchemy import MetaData
+    from sqlalchemy.exc import IntegrityError
+    from app import migrations
+    from app.models import ModuleGroup, ModuleGroupMember, PushPool, PushRecord, SQLITE_EXECUTION_OWNER_GUARDS
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'owners.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(migrations, "engine", engine)
+    # Reproduce the previous SQLAlchemy PK declarations while retaining every
+    # normal column, index and referencing table.
+    metadata = MetaData()
+    for table in Base.metadata.sorted_tables:
+        prior = table.to_metadata(metadata)
+        if prior.name in {"modules", "module_groups"}:
+            prior.dialect_options["sqlite"]["autoincrement"] = False
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(metadata.create_all)
+            for guard in SQLITE_EXECUTION_OWNER_GUARDS:
+                await conn.exec_driver_sql(guard)
+            await conn.exec_driver_sql("ALTER TABLE modules ADD COLUMN site_extension TEXT DEFAULT 'preserved'")
+            before = set((await conn.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type IN ('trigger','index') AND sql IS NOT NULL"
+            )).scalars())
+        async with sessions.begin() as db:
+            db.add(Module(id=7, key="sample", name="Sample", directory_name="disk", enabled=True))
+            db.add(ModuleGroup(id=9, name="Group", type="execution", icon_module_id=7))
+            await db.flush()
+            db.add(ModuleGroupMember(group_id=9, module_id=7, position=0))
+            db.add(ModuleSchedule(module_id=7, scheduled_at=utcnow(), period_start=utcnow().date()))
+            db.add(PushPool(module_id=7, group_id=9, cycle_id="2026-05-07", module_key="group:9", module_name="Group"))
+            db.add(PushRecord(kind="supplement", channel="fake", status="pending", module_id=41,
+                              cycle_id="2026-05-06", idempotency_key="keep-this"))
+        for _ in range(2):
+            await migrations.migrate_schema()
+        async with engine.begin() as conn:
+            assert not (await conn.exec_driver_sql("PRAGMA foreign_key_check")).all()
+            after = set((await conn.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type IN ('trigger','index') AND sql IS NOT NULL"
+            )).scalars())
+            assert before <= after
+            assert (await conn.exec_driver_sql("SELECT site_extension FROM modules WHERE id=7")).scalar_one() == "preserved"
+        async with sessions.begin() as db:
+            assert (await db.get(ModuleGroup, 9)).icon_module_id == 7
+            assert (await db.get(Module, 7)).directory_name == "disk"
+            assert await db.scalar(select(ModuleSchedule.module_id)) == 7
+            assert await db.scalar(select(PushPool.group_id)) == 9
+            assert await db.scalar(select(PushRecord.idempotency_key)) == "keep-this"
+            owner = Module(key="later", name="Next")
+            other = ModuleGroup(name="Other", type="execution")
+            db.add_all([owner, other])
+            await db.flush()
+            assert owner.id > 41 and other.id > 9
+        with pytest.raises(IntegrityError, match="execution"):
+            async with sessions.begin() as db:
+                db.add(ModuleGroupMember(group_id=other.id, module_id=7, position=0))
     finally:
         await engine.dispose()

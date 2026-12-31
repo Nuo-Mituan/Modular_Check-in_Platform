@@ -12,6 +12,7 @@ import re
 from pathlib import Path, PurePosixPath
 
 from .base import DriverValidationError
+from .builtin_specs import RESERVED_CHANNELS
 
 KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,39}$")
@@ -95,6 +96,8 @@ def validate_manifest(raw: object) -> dict[str, object]:
     if not isinstance(raw, dict):
         raise DriverValidationError("manifest.json 必须是 JSON 对象")
     key = str(raw.get("key") or "").strip()
+    if key in RESERVED_CHANNELS:
+        raise DriverValidationError("驱动标识与内置渠道冲突，请更换标识")
     if not KEY_RE.fullmatch(key):
         raise DriverValidationError(
             "manifest.key 只允许小写字母/数字/下划线，2-40 位且以字母开头"

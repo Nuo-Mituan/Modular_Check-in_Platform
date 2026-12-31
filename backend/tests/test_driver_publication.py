@@ -202,3 +202,72 @@ async def test_config_save_and_mask_use_one_driver_snapshot(registry, monkeypatc
         assert len(calls) == 2 and loop_thread not in calls
     finally:
         await engine.dispose()
+
+
+@pytest.mark.parametrize("key", ["none", "bark", "dingtalk", "pushplus", "serverchan", "feishu"])
+def test_reject_reserved_driver_names(registry, key):
+    from app.push_drivers.base import DriverValidationError
+
+    with pytest.raises(DriverValidationError, match="内置渠道"):
+        registry.install(b"def send(*args): return {}", filename="demo.py", key=key)
+    assert not (registry._root / key).exists()
+
+
+@pytest.mark.parametrize("move", [False, True])
+async def test_delete_reports_failed_move_or_cleanup(registry, monkeypatch, move):
+    import shutil
+
+    monkeypatch.setattr(routes, "load_push_config", AsyncMock(return_value={"channel": "none"}))
+    with monkeypatch.context() as mp:
+        if move:
+            mp.setattr(os, "replace", Mock(side_effect=OSError("cannot move")))
+            with pytest.raises(HTTPException) as exc:
+                await routes.delete_push_driver("example", db=None)
+            assert exc.value.status_code == 500
+        else:
+            mp.setattr(shutil, "rmtree", Mock(side_effect=OSError("cleanup failed")))
+            response = await routes.delete_push_driver("example", db=None)
+            assert "待清理" in response["message"]
+    if move:
+        await assert_active(registry, "1")
+    else:
+        assert "example" not in registry._modules
+        assert not any(item["key"] == "example" for item in await registry.list_drivers_async())
+        assert len(list(registry._root.glob(".removed-*"))) == 1
+
+
+async def test_deleted_driver_cannot_be_saved_from_stale_snapshot(registry, monkeypatch):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from app.models import Base, User
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{registry._root / 'config.db'}")
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with factory.begin() as db:
+            db.add(User(id=1, username="owner", password_hash="unused"))
+        old = await asyncio.to_thread(push.channel_specs)
+        entered, release = asyncio.Event(), asyncio.Event()
+        load = routes.load_push_config
+
+        async def paused(db):
+            result = await load(db)
+            entered.set()
+            await release.wait()
+            return result
+
+        monkeypatch.setattr(routes, "load_push_config", paused)
+        async with factory() as reader, factory() as writer, asyncio.timeout(4):
+            remove = asyncio.create_task(routes.delete_push_driver("example", reader))
+            await entered.wait()
+            save = asyncio.create_task(push.save_push_config(writer, "example", {}, "t", "b", specs=old))
+            await asyncio.sleep(0)
+            assert not save.done()
+            release.set()
+            await remove
+            with pytest.raises(push.PushConfigError, match="不支持"):
+                await save
+            assert (await load(writer))["channel"] == "none"
+    finally:
+        await engine.dispose()

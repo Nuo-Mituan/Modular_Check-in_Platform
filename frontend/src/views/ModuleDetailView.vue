@@ -490,7 +490,7 @@ import RandomScheduleField from '@/components/RandomScheduleField.vue'
 import RunLogDrawer from '@/components/RunLogDrawer.vue'
 import { isExecutionFinished, logsApi, modulesApi } from '@/api'
 import { useAppStore } from '@/stores/app'
-import { sameModule } from '@/utils/moduleIdentity'
+import { mergeExecution, mergePlan, sameModule } from '@/utils/moduleIdentity'
 import ModuleChromeSync from '@/components/ModuleChromeSync.vue'
 import {
   cycleDayLabel,
@@ -582,7 +582,7 @@ async function runConfirmedModuleAction({ title, confirmButtonText, message, req
     }, title, { confirmButtonText, cancelButtonText: '取消', type: 'warning', closeOnHashChange: false })
     action.cancel = null
     if (!isCurrentTarget()) return
-    const result = await request(id)
+    const result = await request(id, { key, created_at })
     if (!isCurrentTarget()) return
     ElMessage.success(result.message)
     await onSuccess()
@@ -641,22 +641,8 @@ const intervalText = computed(() => {
 
 function mergeSummary(summary) {
   if (!module.value || summary?.id !== module.value.id) return
-  for (const key of [
-    'enabled',
-    'load_error',
-    'push_enabled',
-    'push_independent',
-    'push_unified',
-    'current_schedule_at',
-    'schedule_period_start',
-    'schedule_status',
-    'schedule_source',
-    'schedule_fallback_used',
-    'schedule_note',
-    'last_run_at',
-    'last_status',
-    'last_message',
-  ]) {
+  mergePlan(module.value, summary)
+  for (const key of ['push_enabled', 'push_independent', 'push_unified']) {
     if (summary[key] !== undefined) module.value[key] = summary[key]
   }
 }
@@ -716,7 +702,9 @@ function applySavedConfig(page, target, request, submitted, detail) {
     }
   } else {
     page.confirmedWrite = request
-    module.value = detail
+    // A configuration response owns the saved fields and plan, not execution progress.
+    const { last_run_at, last_status, last_message } = module.value
+    module.value = { ...detail, last_run_at, last_status, last_message }
   }
   page.summaryRequest += 1
   writeDraft(next)
@@ -931,6 +919,7 @@ async function runNow() {
     const result = await modulesApi.run(page.id)
     if (!isCurrentModule(page, target)) return
     page.summaryRequest += 1
+    page.executionRequest += 1
     selectedLogId.value = result.log_id
     followRun.value = true
     logDrawerOpen.value = true
@@ -952,11 +941,17 @@ async function handleLogFinished(log) {
     || log.module_key !== module.value?.key) return
 
   const request = ++page.summaryRequest
+  const execution = ++page.executionRequest
+  const target = module.value
+  if (log.started_at && log.started_at === target.last_run_at) {
+    mergeExecution(target, { last_run_at: log.started_at, last_status: log.status, last_message: log.message })
+  }
   loadLogs()
   try {
     const detail = await modulesApi.get(page.id)
-    if (!isCurrentModule(page, detail) || request !== page.summaryRequest) return
-    mergeSummary(detail)
+    if (!isCurrentModule(page, target) || !sameModule(target, detail) || execution !== page.executionRequest) return
+    mergeExecution(module.value, detail)
+    if (request === page.summaryRequest) mergeSummary(detail)
   } catch {
     // Ignore refresh failures; the drawer still shows the final output.
   }
@@ -1002,7 +997,7 @@ function clearLogs() {
     title: '清空执行记录',
     confirmButtonText: '清空',
     message: (item) => `将删除「${item.name}」的所有已完成执行记录及对应日志正文，保留运行中的任务。此操作不可恢复，确定继续吗？`,
-    request: logsApi.clear,
+    request: (id) => logsApi.clear(id),
     onSuccess() {
       logPage.value = 1
       return loadLogs()
@@ -1038,7 +1033,7 @@ function deleteModule() {
 watch(
   () => route.params.id,
   (id, _, onCleanup) => {
-    const page = { id: Number(id), logsRequest: 0, summaryRequest: 0, writeRequest: 0, confirmedWrite: 0 }
+    const page = { id: Number(id), logsRequest: 0, summaryRequest: 0, executionRequest: 0, writeRequest: 0, confirmedWrite: 0 }
     currentPage = page
     onCleanup(() => {
       currentPage = null

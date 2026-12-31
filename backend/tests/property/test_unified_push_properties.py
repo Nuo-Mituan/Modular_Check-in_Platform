@@ -248,3 +248,14 @@ def test_supplement_has_one_receipt_owner(group, workers, replaced, sent):
                 assert await db.scalar(select(func.count()).select_from(PushOutbox)) == 1
 
     asyncio.run(check())
+
+
+@given(group=st.booleans(), delta=st.integers(min_value=1, max_value=86_400_000_000))
+@pytest.mark.property
+def test_supplement_owner_incarnation(group, delta):
+    """ADR-INVARIANT: supplement-delivery-owner"""
+    created = datetime(2026, 5, 7, tzinfo=timezone.utc)
+    ids = (None, 1) if group else (1, None)
+    key = push_supplements.business_key
+    assert key("day", *ids, created) != key("day", *ids, created + timedelta(microseconds=delta))
+    assert key("day", *ids, created) == key("day", *ids, created.astimezone(timezone(timedelta(hours=8))))

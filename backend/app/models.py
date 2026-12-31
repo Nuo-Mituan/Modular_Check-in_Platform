@@ -102,6 +102,7 @@ class AuthSession(Base):
 
 class Module(Base):
     __tablename__ = "modules"
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     key: Mapped[str] = mapped_column(String(80), unique=True, index=True)
@@ -268,6 +269,7 @@ class ModuleGroup(Base):
         CheckConstraint(
             "type IN ('normal','execution')", name="ck_module_groups_type"
         ),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -484,6 +486,7 @@ class PushPool(Base):
     trigger: Mapped[str] = mapped_column(String(16), default="schedule")
     message: Mapped[str | None] = mapped_column(Text, nullable=True)
     details: Mapped[str | None] = mapped_column(Text, nullable=True)
+    owner_created_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     manual_override: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -539,6 +542,7 @@ class PushRecord(Base):
     # Supplement ownership is independent of both the daily send and its audit event.
     config_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
     supplement_group_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    owner_created_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     supplement_pool_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     claimed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)

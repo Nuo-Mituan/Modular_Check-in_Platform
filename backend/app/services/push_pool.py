@@ -127,6 +127,7 @@ async def record_unified_result(
     trigger: str,
     cycle_id: str | None = None,
     defer_early: bool = False,
+    owner_created_at: datetime | None = None,
 ) -> None:
     cycle_id = cycle_id or cycle_id_for()
     batch = await ensure_batch(cycle_id)
@@ -143,6 +144,7 @@ async def record_unified_result(
                     "message": message,
                     "details": details,
                     "trigger": trigger,
+                    "owner_created_at": owner_created_at,
                 },
             )
     if not decision.applied:
@@ -158,6 +160,7 @@ async def record_unified_result(
                 trigger,
                 status,
                 message,
+                decision.supplement.owner_created_at,
             )
 
     if decision.applied:
@@ -267,7 +270,7 @@ async def reconcile_group_after_update(group_id: int) -> None:
 
 async def _upsert_group_pool_row(
     db, *, cycle_id: str, delivery_started_at: datetime | None,
-    group_id: int, group_name: str, status: str,
+    group_id: int, group_name: str, status: str, owner_created_at: datetime,
     trigger: str, message: str, details: str,
 ) -> bool:
     from ..models import ModuleGroupMember, PushPool
@@ -295,6 +298,7 @@ async def _upsert_group_pool_row(
             module_name=group_name,
         )
         db.add(row)
+    row.owner_created_at = owner_created_at
     row.status = POOL_SUCCESS if status == "success" else POOL_FAILED
     row.trigger = trigger
     row.message = message
@@ -315,7 +319,7 @@ async def _unified_group_state(group_id: int, cycle_id: str):
         batch = await db.scalar(
             select(PushBatch).where(PushBatch.cycle_id == cycle_id)
         )
-        return group.name, batch
+        return group.name, group.created_at, batch
 
 
 async def record_group_unified_result(
@@ -326,6 +330,7 @@ async def record_group_unified_result(
     details: str,
     trigger: str = "schedule",
     cycle_id: str | None = None,
+    owner_created_at: datetime | None = None,
 ) -> None:
     """Record one serial execution-group result in the daily unified pool."""
     from sqlalchemy import select
@@ -336,14 +341,16 @@ async def record_group_unified_result(
     state = await _unified_group_state(group_id, cycle_id)
     if state is None:
         return
-    group_name, existing_batch = state
+    group_name, created, existing_batch = state
+    if owner_created_at is not None and created != owner_created_at:
+        return
     if existing_batch is not None and existing_batch.status == BATCH_EXPIRED:
         return
     if existing_batch is not None and existing_batch.status in {BATCH_SENT, BATCH_TIMEOUT}:
         if trigger != "schedule":
             return
         await _send_group_supplement(
-            group_id, group_name, cycle_id, status, message, details
+            group_id, group_name, cycle_id, status, message, details, created
         )
         return
     batch = await ensure_batch(cycle_id)
@@ -354,7 +361,7 @@ async def record_group_unified_result(
         async with SessionLocal() as db:
             await begin_sqlite_write(db)
             group = await db.get(ModuleGroup, group_id)
-            if group is None or not bool(group.push_unified):
+            if group is None or group.created_at != created or not bool(group.push_unified):
                 return
             group_name = group.name
             batch = await db.scalar(
@@ -373,6 +380,7 @@ async def record_group_unified_result(
                     delivery_started_at=batch.delivery_started_at,
                     group_id=group_id,
                     group_name=group.name,
+                    owner_created_at=created,
                     status=status,
                     trigger=trigger,
                     message=message,
@@ -385,7 +393,7 @@ async def record_group_unified_result(
                 return
     if supplement is not None:
         await _send_group_supplement(
-            group_id, supplement[0], cycle_id, supplement[1], supplement[2], supplement[3]
+            group_id, supplement[0], cycle_id, supplement[1], supplement[2], supplement[3], created
         )
         return
     await _flush_early_if_complete(cycle_id)

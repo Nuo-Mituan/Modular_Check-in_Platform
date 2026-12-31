@@ -741,12 +741,15 @@ async def test_supplement_upgrade_legacy_database_is_idempotent(tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'old.db'}")
     try:
         async with engine.begin() as connection:
+            await connection.exec_driver_sql("CREATE TABLE push_pool(id INTEGER PRIMARY KEY)")
             await connection.exec_driver_sql("CREATE TABLE push_records(id INTEGER PRIMARY KEY, channel TEXT, status TEXT)")
             await connection.exec_driver_sql("INSERT INTO push_records VALUES(1, 'route_a', 'pending')")
             for _ in range(2):
                 await connection.run_sync(_add_supplement_columns)
             columns = await connection.run_sync(lambda c: inspect(c).get_columns("push_records"))
-            assert {"config_revision", "claim_token", "claimed_at", "supplement_pool_id", "supplement_group_id"} <= {c["name"] for c in columns}
+            pool = await connection.run_sync(lambda c: inspect(c).get_columns("push_pool"))
+            assert "owner_created_at" in {c["name"] for c in pool}
+            assert {"owner_created_at", "config_revision", "claim_token", "claimed_at", "supplement_pool_id", "supplement_group_id"} <= {c["name"] for c in columns}
             row = (await connection.exec_driver_sql("SELECT channel,status,config_revision,claim_token FROM push_records")).one()
             assert row == ("route_a", "pending", None, None)
     finally:
@@ -804,7 +807,8 @@ async def test_restart_after_report_commit_recovers_only_scheduled_rows(env, mon
                 assert all(r.batch_id == 1 and r.supplement_pool_id and r.channel == "fake" for r in pending)
                 assert len({r.idempotency_key for r in pending}) == 2
                 assert {r.idempotency_key for r in pending} == {
-                    supplements.business_key(cycle, 1, None), supplements.business_key(cycle, None, 1),
+                    supplements.business_key(cycle, 1, None, (await db.get(Module, 1)).created_at),
+                    supplements.business_key(cycle, None, 1, (await db.get(ModuleGroup, 1)).created_at),
                 }
         # Audit recovery cannot deliver, create, or acknowledge a supplement.
         await env.engine.dispose()
@@ -1005,3 +1009,172 @@ async def test_closed_group_report_ignores_other_triggers(env, trigger):
     async with env.db() as db:
         assert await db.scalar(select(PushRecord.id)) is None
         assert (await db.get(PushBatch, 1)).summary == "original"
+
+
+@pytest.mark.parametrize("bad", [{"sent": "false"}, {"sent": 1}, {}, {"sent": True, "channel": "elsewhere"}])
+async def test_invalid_delivery_receipt_keeps_details(env, bad):
+    with freeze_time("2026-05-07 12:00:00+08:00", real_asyncio=True):
+        await _due(env)
+        env.send.return_value = bad
+        assert (await delivery.flush_due_batches()).failed == 1
+        async with env.db() as db:
+            assert (await db.get(PushBatch, 1)).status == "failed"
+            assert await db.scalar(select(PushPool.id))
+            assert await db.scalar(select(PushRecord.status)) == "failed"
+
+
+@pytest.mark.parametrize("payload", [b"ok\xff", {"ok": True}, object(), "x\x00\ud800"])
+async def test_receipt_payload_cannot_lose_success(env, payload):
+    with freeze_time("2026-05-07 12:00:00+08:00", real_asyncio=True):
+        await _due(env)
+        env.send.return_value = {"sent": True, "response": payload, "extra": object()}
+        assert (await delivery.flush_due_batches()).sent == 1
+        assert (await delivery.flush_due_batches()).sent == 0
+        env.send.assert_awaited_once()
+        async with env.db() as db:
+            batch = await db.get(PushBatch, 1)
+            assert batch.status == "sent" and batch.delivery_claim_token is None
+            record = (await db.scalars(select(PushRecord))).one()
+            assert record.status == "success" and isinstance(record.response, str)
+
+
+@pytest.mark.parametrize("group", [True, False])
+async def test_supplement_does_not_reuse_receipt_after_recreation(env, group):
+    from app.models import ModuleGroup
+
+    cycle = push_pool.cycle_id_for()
+    created = datetime.now(timezone.utc) - timedelta(minutes=5)
+    model = ModuleGroup if group else Module
+
+    def make_owner(stamp):
+        if group:
+            return ModuleGroup(id=1, type="execution", name="G", push_unified=True, created_at=stamp)
+        return Module(id=1, key="m", name="M", enabled=True, push_unified=True, created_at=stamp)
+
+    async def callback(stamp):
+        report = push_pool.record_group_unified_result if group else push_pool.record_unified_result
+        await report(1, cycle_id=cycle, status="success", trigger="schedule", message="ok",
+                     details="body", owner_created_at=stamp)
+
+    async with env.db.begin() as db:
+        db.add(PushBatch(cycle_id=cycle, status="sent", idempotency_key="done"))
+        db.add(make_owner(created))
+    await callback(created)
+    next_stamp = created + timedelta(minutes=1)
+    async with env.db.begin() as db:
+        await db.execute(delete(model))
+        db.add(make_owner(next_stamp))
+    await callback(created)
+    assert env.send.await_count == 1
+    await asyncio.gather(callback(next_stamp), callback(next_stamp))
+    assert env.send.await_count == 2
+    async with env.db() as db:
+        rows = list(await db.scalars(select(PushRecord)))
+        assert {r.owner_created_at for r in rows} == {created, next_stamp}
+        assert len({r.idempotency_key for r in rows}) == 2 and all(r.status == "success" for r in rows)
+
+
+async def test_existing_numeric_supplement_key_is_resumed_once(env):
+    from app.services import push_supplements as supplements
+
+    cycle = push_pool.cycle_id_for()
+    old_key = supplements.business_key(cycle, 1, None)
+    now = datetime.now(timezone.utc)
+    async with env.db.begin() as db:
+        db.add(Module(id=1, key="m", name="M", created_at=now - timedelta(hours=1)))
+        db.add(PushRecord(kind="supplement", module_id=1, module_key="m", status="pending",
+                          channel="fake", cycle_id=cycle, idempotency_key=old_key, next_attempt_at=now))
+    notify = delivery._supplement_after_flush
+    assert not await notify(1, "m", "M", cycle, "schedule", "success", "late")
+    assert await delivery.recover_pending_supplements() == 1
+    assert await notify(1, "m", "M", cycle, "schedule", "success", "late")
+    env.send.assert_awaited_once()
+    assert env.send.await_args.kwargs["idempotency_key"] == old_key
+
+
+async def test_invalid_supplement_receipt_keeps_original_detail(env):
+    from app.services import push_supplements as supplements
+
+    cycle = await _due(env)
+    async with env.db.begin() as db:
+        record_id = await supplements.register(
+            db, {"channel": "fake"}, cycle_id=cycle, module_id=1, group_id=None,
+            module_key="x", module_name="x", status="failed", message="late", details="", pool_id=1)
+    env.send.return_value = {"sent": "false", "response": b"rejected"}
+    assert await delivery._deliver_supplement(record_id) is False
+    async with env.db() as db:
+        assert await db.get(PushPool, 1)
+        record = await db.get(PushRecord, record_id)
+        assert record.status == "pending" and record.claim_token is None
+
+
+@pytest.mark.parametrize("early,missing", [(True, False), (False, False), (False, True)])
+async def test_cross_day_independent_budget_survives_restart(env, monkeypatch, early, missing):
+    from app.models import ModuleSchedule
+    from app.services import scheduler
+
+    monkeypatch.setattr(scheduler, "SessionLocal", env.db)
+    monkeypatch.setattr(scheduler.scheduler_service, "refresh_unified_sweep", AsyncMock())
+    with freeze_time("2026-05-07 23:59:00+08:00", real_asyncio=True) as clock:
+        cycle = push_pool.cycle_id_for()
+        start = datetime.now(timezone.utc)
+        deadline = start + timedelta(seconds=300)
+        async with env.db.begin() as db:
+            db.add(Module(id=1, key="x", name="X", enabled=True, push_unified=True, execution_timeout_seconds=300))
+            db.add(ModuleSchedule(module_id=1, period_start=datetime.fromisoformat(cycle).date(),
+                                  scheduled_at=start, status="running"))
+            db.add(PushBatch(cycle_id=cycle, status="pending", expected_count=1, idempotency_key="midnight",
+                             trigger_at=None if missing else deadline))
+            db.add(PushPool(cycle_id=cycle, module_id=1, module_key="x", module_name="X", status="pending"))
+        clock.tick(70)
+        assert (await delivery.flush_due_batches()).total_processed == 0
+        await env.engine.dispose()
+        assert await scheduler.scheduler_service._next_unified_sweep_at() == deadline
+        async with env.db() as db:
+            assert (await db.get(PushBatch, 1)).trigger_at == deadline
+        if early:
+            await push_pool.record_unified_result(1, cycle_id=cycle, trigger="schedule",
+                                                  status="success", message="done", details="completed")
+        else:
+            clock.tick(230)
+            assert (await delivery.flush_due_batches()).sent == 1
+        assert (await delivery.flush_due_batches()).total_processed == 0
+        env.send.assert_awaited_once()
+        assert cycle in env.send.await_args.args[2]
+        delivery.load_unified_settings.assert_not_awaited()
+        async with env.db() as db:
+            batch = await db.get(PushBatch, 1)
+            assert batch.status == "sent" and batch.success_count == int(early)
+            assert batch.failed_count == int(not early)
+
+
+async def test_abandoned_cross_day_history_expires(env):
+    with freeze_time("2026-05-07 23:59:00+08:00", real_asyncio=True) as clock:
+        await _due(env)
+        async with env.db.begin() as db:
+            await db.execute(update(PushBatch).values(trigger_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                                                      timeout_at=None))
+        clock.tick(86700)
+        assert (await delivery.flush_due_batches()).expired == 1
+        env.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("sent,payload", [(True, b"ok"), (True, {"message": "ok"}), (True, object()), ("false", "bad")])
+async def test_driver_receipt_for_test_api_and_independent_send(env, monkeypatch, sent, payload):
+    from app.routers import push as routes
+    from app.services import push
+
+    config = {"channel": "fake", "config": {"value": "private-value"},
+              "title_template": "{module_name}", "body_template": "{details}"}
+    monkeypatch.setattr(push, "load_push_config", AsyncMock(return_value=config))
+    monkeypatch.setattr(push, "SessionLocal", env.db)
+    monkeypatch.setattr(push, "ring_log", env.store)
+    sender = AsyncMock(return_value={"sent": sent, "response": payload, "ignored": object()})
+    monkeypatch.setattr(push.driver_registry, "_sender", lambda key: SimpleNamespace(send=sender))
+    result = await routes.test_push()
+    assert result.success is result.sent is (sent is True)
+    assert result.response is None or isinstance(result.response, str)
+    await push.send_independent_group(1, group_name="group", cycle_id=push_pool.cycle_id_for(),
+                                      message="ok", details="body", status="success")
+    async with env.db() as db:
+        assert (await db.scalars(select(PushRecord.status))).one() == ("success" if sent is True else "failed")

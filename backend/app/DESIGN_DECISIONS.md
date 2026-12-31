@@ -129,6 +129,14 @@
 
 - 安装和回滚在同一注册表锁中校验候选、原子替换活动文件、切换发送模块及元数据。发布失败保留原活动版本，只清理本次安装尚未发布的新目录。列表和首次加载在工作线程取得快照，发送不持有注册表锁。（Contract ID: `push-driver-publication`）
 
+## 11. 跨事务与并发操作补充约束
+
+- SQLite 自动分配的模块和分组编号在删除后不回用。删除请求可附带确认时的标识和创建时间，锁内复核原实例。删除、覆盖安装与同模块执行互斥，删除还与计划生成互斥。目录变更前先取模块锁，删除时依次取分组、模块、参数、计划、目录锁。删除暂存记录与数据库确认标记按操作编号配对，多次取消也要等待移动或提交完成。提交状态未明时保留现场，在扫描前核实后再清理或恢复。（Contract ID: `module-deletion-recovery`）
+- 配置保存与启停共用参数写锁，按提交顺序协调调度。随机时间回退仍限于原窗口，固定时间规则不变。定时分组成员的首次重试和后续重试都沿用原计划业务日。仪表盘只统计正在执行的模块。（Contract ID: `module-timeout-retry-window`，Contract ID: `schedule-planning-window`）
+- 驱动标识不与内置渠道重名。卸载必须先移出活动目录，配置确认与驱动变更互斥。只有明确的布尔成功及匹配的渠道才表示送达，回执附加内容转成有限文本，不能阻止成功状态提交。（Contract ID: `driver-receipt-contract`）
+- 跨日清理保留仍在有效预算内的独立计划，原日待发批次在到期后仍能被接管。补发键区分原安装实例，已登记任务保留原业务键，旧实例不能确认新实例的结果。（Contract ID: `push-daily-plan-readiness`，Contract ID: `supplement-delivery-owner`）
+- 同一执行的正文与截断提示按入队顺序发布。SSE 请求依赖在开始传输前释放数据库连接，后续按需短读。初始化异常和关停均按资源依赖逆序释放，阻塞等待放入工作线程。图标同键合并、异键有界并发，不复用已关闭的线程池。（Contract ID: `execution-stream-replay`，Contract ID: `shutdown-flush-idempotency`）
+
 ## CI Enforcement
 - Fast unit tests (`pytest backend/tests`) provide <30s feedback on every push
 - PBT contract tests (`pytest -m property`) run as required check before merge

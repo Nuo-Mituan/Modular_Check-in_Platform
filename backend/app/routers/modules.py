@@ -15,7 +15,8 @@ import time
 from collections import OrderedDict
 from contextlib import nullcontext
 from functools import partial
-from threading import Event, Lock
+from dataclasses import dataclass
+from threading import Event, Lock, RLock
 from weakref import WeakSet
 from datetime import datetime
 from pathlib import Path
@@ -31,7 +32,6 @@ from ..crypto import EncryptionContext, ParameterDecryptionError, parameter_ciph
 from ..database import SessionLocal, get_db
 from ..deps import AuthContext, get_auth_context, get_current_user
 from ..models import Module, User
-from ..services.remote_url import RemoteUrlError, normalize_remote_url
 from ..services.module_remote_icon import RemoteIconError, get_remote_icon
 from ..services.module_icon import (
     ModuleIconError,
@@ -39,13 +39,8 @@ from ..services.module_icon import (
 )
 from ..module_loader import (
     SyncResult,
-    get_module_physical_path,
-    ModuleConfig,
     ModuleConfigError,
-    normalize_accounts,
-    parse_config_file,
     sync_modules as scan_module_files,
-    validate_and_normalize_params,
     validate_module_key,
 )
 from ..scheduling import (
@@ -83,35 +78,31 @@ from ..services.chrome_sync import (
     ChromeSyncCorruptError,
     ChromeSyncError,
     ChromeSyncValidationError,
-    apply_synced_version,
     chrome_sync_lock,
     get_module_sync,
     module_supports_chrome,
     set_module_sync,
 )
-from ..services.module_deletion import ModuleDeletionError, clean_staged_directory, delete_module_data
+from ..services.module_deletion import ModuleDeletionError, delete_module_data
 from ..services.module_directories import DirectoryConflictError, directory_changes, finish_before_cancel
 from ..services.module_installation import InstalledModule, UploadTarget, install_and_sync
 from ..services.module_params import ModuleConfigReadError, load_module_config, persist_cipher_upgrade
 from ..services.module_update import (
     ModuleUpdateError,
-    ModuleUpdateHooks,
-    plan_module_update,
+    _stored_accounts,
+    save_module_settings,
 )
 from ..services.module_query_service import (
     _mask_accounts,
     _mask_params,
-    _merge_sensitive_accounts,
-    _merge_sensitive_params,
     _sensitive_only,
     get_schedule,
     module_output,
     module_outputs,
-    schedule_fields,
 )
 from ..services.module_upload import ModuleUploadError
 from ..services.schedules import (
-    commit_module_settings,
+    module_plan_lock,
     regenerate_current_schedule,
     schedule_to_dict,
 )
@@ -138,36 +129,6 @@ public_router = APIRouter(prefix="/modules", tags=["签到模块"])
 
 
 # --------------------------------------------------------------- serializers
-def _stored_accounts(
-    module: Module, encryption_context: EncryptionContext
-) -> list[dict[str, object]]:
-    """Expose multi-account data, with a legacy single-account fallback."""
-    if not module.multi_account:
-        return []
-    if module.accounts_encrypted:
-        accounts, _ = parameter_cipher.decrypt_accounts(
-            module.accounts_encrypted,
-            EncryptionContext(
-                user_id=encryption_context.user_id,
-                module_key=module.key,
-                account_index=-1,
-            ),
-        )
-        return accounts
-    if module.params_encrypted:
-        params = parameter_cipher.decrypt(
-            module.params_encrypted, encryption_context
-        )
-        return [
-            {
-                "id": f"legacy-{module.id}",
-                "label": "",
-                "params": params,
-            }
-        ]
-    return []
-
-
 async def _module_detail(
     db: AsyncSession, module: Module, encryption_context: EncryptionContext
 ) -> ModuleDetail:
@@ -224,68 +185,6 @@ async def _get_module_or_404(
     if module is None:
         raise HTTPException(status_code=404, detail="模块不存在")
     return module
-
-
-def _read_live_config(module: Module, require_entry: bool) -> ModuleConfig:
-    path = get_module_physical_path(module)
-    config = parse_config_file(path / "config.json")
-    if require_entry and not module.load_error and not (path / "main.py").is_file():
-        raise ModuleConfigError("缺少 main.py")
-    return config
-
-
-async def _live_config(module: Module, *, require_entry: bool = False) -> ModuleConfig:
-    try:
-        return await asyncio.to_thread(_read_live_config, module, require_entry)
-    except ModuleConfigError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail=f"模块配置文件不可用：{exc}。请修复后点击“扫描目录”。",
-        ) from exc
-
-
-def _stored_params(
-    module: Module, encryption_context: EncryptionContext
-) -> dict[str, object]:
-    try:
-        return parameter_cipher.decrypt(
-            module.params_encrypted, encryption_context
-        )
-    except ParameterDecryptionError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail=f"{exc} 在配置页重新填写参数后保存即可恢复。",
-        ) from exc
-
-
-def _validated_stored_params(
-    module: Module,
-    config: ModuleConfig,
-    encryption_context: EncryptionContext,
-) -> dict[str, object]:
-    try:
-        return validate_and_normalize_params(
-            config, _stored_params(module, encryption_context)
-        )
-    except ModuleConfigError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-def _validated_accounts(
-    module: Module,
-    config: ModuleConfig,
-    encryption_context: EncryptionContext,
-    accounts: list[dict[str, object]] | None = None,
-) -> list[dict[str, object]]:
-    raw = (
-        _stored_accounts(module, encryption_context)
-        if accounts is None
-        else accounts
-    )
-    try:
-        return normalize_accounts(config, raw)
-    except ModuleConfigError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 async def _load_modules(db: AsyncSession) -> list[Module]:
@@ -370,7 +269,7 @@ async def upload_module(
         if installed.cancelled is not None:
             raise installed.cancelled
         return response
-    except DirectoryConflictError as exc:
+    except (DirectoryConflictError, execution.ExecutionBusyError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (ModuleUploadError, ModuleConfigError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -474,7 +373,8 @@ _ICON_RATE_WINDOW = 60.0
 _ICON_RATE_CLEANUP = 120.0
 _ICON_RATE_LIMIT = 120
 _ICON_RATE_LAST_CLEANUP = 0.0
-_ICON_DECODE_LOCK = asyncio.Lock()
+
+
 def _safe_float_env(name: str, default: float) -> float:
     raw = os.getenv(name)
     if raw is None:
@@ -515,7 +415,7 @@ _ICON_DECODE_POOL_SIZE = int(_ICON_CONFIG_DEFAULTS["ICON_DECODE_POOL_SIZE"])
 _ICON_DECODE_POOL_MAX = int(_ICON_CONFIG_DEFAULTS["ICON_DECODE_POOL_MAX"])
 _ICON_DECODE_TIMEOUT = float(_ICON_CONFIG_DEFAULTS["ICON_DECODE_TIMEOUT"])
 _ICON_CONFIG_INITIALIZED = False
-_ICON_CONFIG_LOCK = Lock()
+_ICON_CONFIG_LOCK = RLock()
 _ACTIVE_ICON_EVENTS: "WeakSet[Event]" = WeakSet()
 _ICON_DECODE_POOL: concurrent.futures.ThreadPoolExecutor | None = None
 
@@ -557,51 +457,97 @@ def _load_icon_config() -> None:
 
 
 def _get_icon_decode_pool() -> concurrent.futures.ThreadPoolExecutor:
-    _load_icon_config()
-    if _ICON_DECODE_POOL is None:
-        raise RuntimeError("图标解码线程池未初始化")
-    return _ICON_DECODE_POOL
+    with _ICON_CONFIG_LOCK:
+        _load_icon_config()
+        if _ICON_DECODE_POOL is None:
+            raise RuntimeError("图标解码线程池未初始化")
+        return _ICON_DECODE_POOL
 
 
-def _tracked_load_icon(candidate: Path) -> tuple[bytes, str, int]:
-    """Run a decode while publishing a completion event for shutdown.
+@dataclass
+class _IconJob:
+    result: concurrent.futures.Future[tuple[bytes, str, int]]
+    waiters: int = 0
 
-    Event allocation is cheap relative to icon decoding and is bounded by
-    concurrent decode requests; no object pooling is needed at this volume.
-    """
-    event = Event()
-    _ACTIVE_ICON_EVENTS.add(event)
-    try:
-        return load_icon(candidate)
-    finally:
+
+_ICON_JOBS: dict[tuple[str, int], _IconJob] = {}
+
+
+def _finish_icon_job(
+    key: tuple[str, int], job: _IconJob, event: Event,
+    events: WeakSet[Event], jobs: dict[tuple[str, int], _IconJob],
+    _completed: concurrent.futures.Future[tuple[bytes, str, int]],
+) -> None:
+    with _ICON_CONFIG_LOCK:
+        jobs.pop(key, None)
+        if jobs is _ICON_JOBS and not job.result.cancelled() and job.result.exception() is None:
+            data, media_type, stamp = job.result.result()
+            _cache_put((key[0], stamp), data, media_type)
         event.set()
-        _ACTIVE_ICON_EVENTS.discard(event)
+        events.discard(event)
+
+
+def _request_icon(candidate: Path, stamp: int) -> _IconJob | tuple[bytes, str]:
+    key = (str(candidate), stamp)
+    # Submit and detach under the same lock. The worker pool limits parallel
+    # decodes; only callers of the same file revision share one Future.
+    with _ICON_CONFIG_LOCK:
+        cached = _cache_get(key)
+        if cached is not None:
+            return cached
+        job = _ICON_JOBS.get(key)
+        if job is None:
+            pool = _get_icon_decode_pool()
+            event = Event()
+            job = _IconJob(pool.submit(load_icon, candidate))
+            _ICON_JOBS[key] = job
+            _ACTIVE_ICON_EVENTS.add(event)
+            job.result.add_done_callback(
+                partial(_finish_icon_job, key, job, event, _ACTIVE_ICON_EVENTS, _ICON_JOBS)
+            )
+        job.waiters += 1
+        return job
+
+
+async def _decode_icon(candidate: Path, stamp: int) -> tuple[bytes, str, int]:
+    job = _request_icon(candidate, stamp)
+    if isinstance(job, tuple):
+        return *job, stamp
+    waiting = asyncio.wrap_future(job.result)
+    # The underlying decode can outlive every HTTP waiter.
+    waiting.add_done_callback(lambda future: None if future.cancelled() else future.exception())
+    try:
+        return await asyncio.wait_for(asyncio.shield(waiting), timeout=_ICON_DECODE_TIMEOUT)
+    except asyncio.CancelledError:
+        task = asyncio.current_task()
+        if job.result.cancelled() and task is not None and not task.cancelling():
+            raise HTTPException(status_code=503, detail="图标服务正在关闭") from None
+        raise
+    finally:
+        with _ICON_CONFIG_LOCK:
+            job.waiters -= 1
+            if not job.waiters:
+                job.result.cancel()  # Only cancels work still queued.
 
 
 def shutdown_icon_decode_pool() -> None:
-    """Stop accepting work and wait for tracked decode events.
-
-    Events are set exclusively by worker threads in _tracked_load_icon;
-    shutdown only waits and logs. Timed-out tasks are not forcefully
-    terminated because Python ThreadPoolExecutor does not support interruption.
-    """
-    if _ICON_DECODE_POOL is None:
-        return
-    try:
+    """Detach one pool generation, then wait at most five seconds in total."""
+    global _ICON_DECODE_POOL, _ICON_CONFIG_INITIALIZED, _ACTIVE_ICON_EVENTS, _ICON_JOBS
+    with _ICON_CONFIG_LOCK:
         pool = _ICON_DECODE_POOL
-        pool.shutdown(wait=False, cancel_futures=True)
+        _ICON_DECODE_POOL = None
+        _ICON_CONFIG_INITIALIZED = False
         events = list(_ACTIVE_ICON_EVENTS)
-        if not events:
-            logger.warning("图标解码线程池关闭时没有活动任务")
-        for event in events:
-            completed = event.wait(timeout=5)
-            if not completed:
-                logger.warning(
-                    "图标解码任务未在5秒内完成，线程可能仍在运行"
-                )
-        _ACTIVE_ICON_EVENTS.clear()
-    except Exception:
-        logger.warning("图标解码线程池关闭失败", exc_info=True)
+        _ACTIVE_ICON_EVENTS = WeakSet()
+        _ICON_JOBS = {}
+    if pool is None:
+        return
+    pool.shutdown(wait=False, cancel_futures=True)
+    deadline = time.monotonic() + 5
+    for event in events:
+        if not event.wait(timeout=max(0.0, deadline - time.monotonic())):
+            logger.warning("图标解码任务未在5秒内完成，线程可能仍在运行")
+            break
 
 
 _ICON_CACHE: "OrderedDict[tuple[str, int], tuple[bytes, str, float]]" = OrderedDict()
@@ -691,12 +637,16 @@ async def _resolve_icon_candidate(
     rel = PurePosixPath(path)
     if rel.is_absolute() or any(part in {"..", ""} for part in rel.parts):
         raise HTTPException(status_code=400, detail="图标路径不合法")
+    return await asyncio.get_running_loop().run_in_executor(None, _resolve_local_icon, directory, key, path)
+
+
+def _resolve_local_icon(directory: str, key: str, path: str) -> Path:
     module_root = (settings.modules_dir / directory).resolve()
     root = settings.modules_dir.resolve()
     if not module_root.is_relative_to(root):
         logger.warning("模块图标目录越界：key=%s directory=%s", key, directory)
         raise HTTPException(status_code=403, detail="图标路径不合法")
-    candidate = (module_root / rel).resolve()
+    candidate = (module_root / path).resolve()
     if not candidate.is_relative_to(module_root):
         logger.warning("拒绝模块图标路径越界：%s/%s", key, path)
         raise HTTPException(status_code=403, detail="图标路径不合法")
@@ -719,34 +669,16 @@ async def module_icon(
             media_type="application/json",
             headers={"Retry-After": "60"},
         )
-    candidate = await _resolve_icon_candidate(db, key, path)
-
+    _load_icon_config()
+    candidate = None
     try:
-        current_mtime = await asyncio.to_thread(
-            lambda: candidate.stat().st_mtime_ns
-        )
-    except (OSError, ValueError):
-        raise HTTPException(status_code=404, detail="图标不存在") from None
-    cache_key = (str(candidate.resolve()), current_mtime)
-    cached = _cache_get(cache_key)
-    if cached is not None:
-        data, media_type = cached
-        return _icon_response(request, data, media_type, current_mtime)
-
-    pool = _get_icon_decode_pool()
-    try:
-        async with _ICON_DECODE_LOCK:
-            cached = _cache_get(cache_key)
-            if cached is not None:
-                data, media_type = cached
-            else:
-                loop = asyncio.get_running_loop()
-                data, media_type, mtime_ns = await asyncio.wait_for(
-                    loop.run_in_executor(pool, _tracked_load_icon, candidate),
-                    timeout=_ICON_DECODE_TIMEOUT,
-                )
-                cache_key = (str(candidate.resolve()), mtime_ns)
-                _cache_put(cache_key, data, media_type)
+        async with asyncio.timeout(_ICON_DECODE_TIMEOUT):
+            candidate = await _resolve_icon_candidate(db, key, path)
+            try:
+                current_mtime = await asyncio.to_thread(lambda: candidate.stat().st_mtime_ns)
+            except (OSError, ValueError):
+                raise HTTPException(status_code=404, detail="图标不存在") from None
+            data, media_type, current_mtime = await _decode_icon(candidate, current_mtime)
     except asyncio.TimeoutError:
         return Response(
             content=json.dumps({"detail": "图标解码超时"}).encode(),
@@ -920,75 +852,34 @@ async def update_module(
     payload: ModuleUpdateRequest,
     db: AsyncSession = Depends(get_db),
 ) -> ModuleDetail:
+    module, context = await _change_settings(db, module_id, payload)
+    return await _module_detail(db, module, context)
+
+
+async def _change_settings(
+    db: AsyncSession, module_id: int, payload: ModuleUpdateRequest | ToggleRequest,
+) -> tuple[Module, EncryptionContext]:
     async with chrome_sync_lock:
         module = await _get_module_or_404(db, module_id, for_update=True)
         identity = execution.ModuleIdentity.of(module)
-        context = await _save_module_config(db, module, payload)
-
-    if module.enabled:
-        await scheduler_service.refresh_module(module_id)
-    else:
-        scheduler_service.unschedule_module(module_id)
+        try:
+            context = await save_module_settings(db, module, payload)
+        except ModuleUpdateError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        # Serialize the registration decision with the commit. Read in a fresh
+        # transaction and leave the plan lock free for refresh_module.
+        module = await _get_module_or_404(db, module_id, refresh=True)
+        if execution.ModuleIdentity.of(module) != identity:
+            raise HTTPException(status_code=409, detail="模块已变更，请刷新后再操作")
+        if module.enabled:
+            await scheduler_service.refresh_module(module_id)
+        else:
+            scheduler_service.unschedule_module(module_id)
     await refresh_after_schedule_change()
     module = await _get_module_or_404(db, module_id, refresh=True)
     if execution.ModuleIdentity.of(module) != identity:
         raise HTTPException(status_code=409, detail="模块已变更，请刷新后再操作")
-    return await _module_detail(db, module, context)
-
-
-async def _save_module_config(
-    db: AsyncSession, module: Module, payload: ModuleUpdateRequest,
-) -> EncryptionContext:
-    config = await _live_config(module, require_entry=payload.enabled is True)
-    if isinstance(config.icon, str) and config.icon.startswith(("http://", "https://")):
-        try:
-            normalize_remote_url(config.icon, field_label="模块图标")
-        except RemoteUrlError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-    context = EncryptionContext(
-        user_id=await owner_user_id(db), module_key=module.key, account_index=-1
-    )
-    if payload.params is not None:
-        params = await apply_synced_version(db, module.id, config, payload.params)
-        payload = payload.model_copy(update={"params": params})
-    hooks = ModuleUpdateHooks(
-        schedule_fields=schedule_fields,
-        stored_accounts=_stored_accounts,
-        merge_accounts=_merge_sensitive_accounts,
-        validate_accounts=_validated_accounts,
-        stored_params=_stored_params,
-        merge_params=_merge_sensitive_params,
-        validate_params=validate_and_normalize_params,
-        validate_stored_params=_validated_stored_params,
-    )
-    try:
-        plan = plan_module_update(module, payload, config, context, hooks)
-    except ModuleUpdateError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-
-    module.start_time = plan.start_time
-    module.end_time = plan.end_time
-    module.repeat_cycle = plan.repeat_cycle
-    module.repeat_sub_value = plan.repeat_sub_value
-    module.multi_account = bool(config.multi_account)
-    module.execution_timeout_seconds = plan.execution_timeout_seconds
-    if plan.params_encrypted is not None:
-        module.params_encrypted = plan.params_encrypted
-    if plan.accounts_encrypted is not None:
-        module.accounts_encrypted = plan.accounts_encrypted
-    if payload.push_independent is not None or payload.push_unified is not None:
-        if payload.push_independent is not None:
-            module.push_independent = payload.push_independent
-        if payload.push_unified is not None:
-            module.push_unified = payload.push_unified
-        module.push_enabled = bool(module.push_independent or module.push_unified)
-    elif payload.push_enabled is not None:
-        module.push_independent = payload.push_enabled
-        module.push_unified = False
-        module.push_enabled = payload.push_enabled
-    module.enabled = plan.target_enabled
-    await commit_module_settings(db, module, schedule_changed=plan.schedule_changed)
-    return context
+    return module, context
 
 
 @router.patch("/{module_id}/enabled", response_model=ModuleOut, summary="启用或禁用模块")
@@ -997,32 +888,7 @@ async def toggle_module(
     payload: ToggleRequest,
     db: AsyncSession = Depends(get_db),
 ) -> ModuleOut:
-    module = await _get_module_or_404(db, module_id, for_update=True)
-    context = EncryptionContext(
-        user_id=await owner_user_id(db), module_key=module.key, account_index=-1
-    )
-    if payload.enabled:
-        config = await _live_config(module, require_entry=True)
-        if module.load_error:
-            raise HTTPException(
-                status_code=400,
-                detail=f"模块加载异常，无法启用：{module.load_error}",
-            )
-        if config.multi_account:
-            if not _validated_accounts(module, config, context):
-                raise HTTPException(status_code=400, detail="请至少添加一个账号")
-        else:
-            _validated_stored_params(module, config, context)
-        module.multi_account = bool(config.multi_account)
-    module.enabled = payload.enabled
-    await commit_module_settings(db, module)
-    await db.refresh(module)
-    if module.enabled:
-        await scheduler_service.refresh_module(module.id)
-    else:
-        scheduler_service.unschedule_module(module.id)
-    await refresh_after_schedule_change()
-    await db.refresh(module)
+    module, context = await _change_settings(db, module_id, payload)
     return await module_output(db, module, context)
 
 
@@ -1103,6 +969,8 @@ async def delete_module(
     module_id: str,
     delete_files: bool = Query(default=True, description="同时删除模块目录"),
     db: AsyncSession = Depends(get_db),
+    expected_key: str | None = None,
+    expected_created_at: datetime | None = None,
 ) -> MessageResponse:
     """Hard-delete a module, its physical directory and dependent rows."""
     if module_id.isdigit():
@@ -1117,9 +985,13 @@ async def delete_module(
     guard = groups.group_operation_guard(group_id) if group_id is not None else nullcontext()
     try:
         async with guard, execution.module_deletion_guard(target_id):
-            async with chrome_sync_lock, directory_changes.mutation():
+            async with chrome_sync_lock, module_plan_lock(target_id), directory_changes.mutation():
                 current = await _get_module_or_404(db, target_id, for_update=True)
-                if execution.ModuleIdentity.of(current) != identity:
+                if (
+                    execution.ModuleIdentity.of(current) != identity
+                    or (expected_key is not None and expected_key != current.key)
+                    or (expected_created_at is not None and expected_created_at != current.created_at)
+                ):
                     raise HTTPException(status_code=409, detail="模块已变更，请刷新后再删除")
                 if await groups.execution_group_for_module(db, target_id) != group_id:
                     raise HTTPException(status_code=409, detail="执行分组已变更，请刷新后再删除")
@@ -1138,13 +1010,12 @@ async def delete_module(
         logger.exception("模块硬删除失败：key=%s", identity.key)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    cleaned = await clean_staged_directory(result.trash_path)
     remaining = await _load_modules(db)
     await scheduler_service.reconcile(remaining)
     await reconcile_unified_after_module_delete()
     if result.cancelled is not None:
         raise result.cancelled
     message = f"模块「{name}」已彻底删除"
-    if not cleaned:
+    if not result.cleaned:
         message += "；数据库记录已删除，但临时目录需手动清理，请查看服务日志"
     return MessageResponse(message=message)

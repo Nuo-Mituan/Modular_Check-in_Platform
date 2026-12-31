@@ -12,6 +12,11 @@ export function useModuleRuns(modules, refresh) {
   const selectedLogId = ref(null)
   const activeLogTitle = ref('执行日志')
   let latestStart = 0
+  const exhausted = new Map()
+
+  function sameExecution(run, card) {
+    return sameModule(run.target, card) && run.startedAt === card.last_run_at
+  }
 
   function current(run) {
     if (runs.get(run.target.id) !== run) return null
@@ -50,8 +55,9 @@ export function useModuleRuns(modules, refresh) {
   }
 
   function schedule(run) {
-    if (!run.logId || visible(run) || run.timer || run.controller || !current(run)) return
+    if ((!run.logId && !run.adopted) || visible(run) || run.timer || run.controller || !current(run)) return
     if (run.attempts >= MAX_POLLS) {
+      exhausted.set(run.target.id, { target: run.target, startedAt: run.startedAt })
       stop(run)
       refresh()
       return
@@ -74,7 +80,14 @@ export function useModuleRuns(modules, refresh) {
       )
       if (!current(run) || controller.signal.aborted) return
       const log = data.items[0]
+      if (run.adopted && run.logId == null && log?.module_id === run.target.id
+        && log.module_key === run.target.key && Number.isSafeInteger(log.id) && log.id > 0
+        && (!run.startedAt || log.started_at === run.startedAt)
+        && !(Date.parse(log.started_at) < Date.parse(run.target.created_at))) {
+        run.logId = log.id
+      }
       if (matches(run, log)) {
+        run.startedAt ??= log.started_at
         if (isExecutionFinished(log.status)) await handleRunFinished(log)
       } else if (!log || (log.module_id === run.target.id && log.module_key === run.target.key)) {
         // History may have been cleared or superseded. Never borrow another log's status.
@@ -93,6 +106,7 @@ export function useModuleRuns(modules, refresh) {
     if (isRunning(module)) return
     const start = ++latestStart
     const { id, key, created_at } = module
+    exhausted.delete(id)
     const run = { target: { id, key, created_at }, logId: null, attempts: 0 }
     runs.set(id, run)
     try {
@@ -117,13 +131,29 @@ export function useModuleRuns(modules, refresh) {
   watch([logDrawerOpen, selectedLogId], () => {
     for (const run of runs.values()) schedule(run)
   })
-  watch(modules, () => {
+  watch(modules, cards => {
+    const byId = new Map(cards.map(card => [card.id, card]))
+    for (const [id, run] of exhausted) {
+      const card = byId.get(id)
+      if (!sameModule(run.target, card) || card.last_status !== 'running'
+        || (run.startedAt && card.last_run_at && !sameExecution(run, card))) exhausted.delete(id)
+    }
     for (const run of runs.values()) {
-      if (current(run)) continue
+      const card = byId.get(run.target.id)
+      if (sameModule(card, run.target) && (!run.adopted
+        || (sameExecution(run, card) && card.last_status === 'running'))) continue
       if (visible(run)) logDrawerOpen.value = false
       stop(run)
     }
-  }, { flush: 'sync' })
+    for (const card of cards) {
+      const { id, key, created_at } = card
+      if (card.last_status !== 'running' || runs.has(id) || exhausted.has(id)) continue
+      const run = { target: { id, key, created_at }, startedAt: card.last_run_at,
+        adopted: true, logId: null, attempts: 0 }
+      runs.set(id, run)
+      schedule(run)
+    }
+  }, { immediate: true, flush: 'sync' })
   onBeforeUnmount(() => {
     for (const run of runs.values()) stop(run)
   })

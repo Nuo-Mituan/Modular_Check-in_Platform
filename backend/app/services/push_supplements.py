@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import secrets
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -13,8 +13,9 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
-from ..models import PushBatch, PushOutbox, PushPool, PushRecord
+from ..models import Module, ModuleGroup, PushBatch, PushOutbox, PushPool, PushRecord
 from ..timeutils import utcnow
+from ..push_drivers.receipt import normalize_receipt
 from .push import render_independent_message
 from .push_outbox import enqueue, make_idempotency_key
 from .push_state import details_cleared
@@ -25,18 +26,43 @@ RETRY_DELAY = timedelta(minutes=5)
 RETRY_WINDOW = timedelta(hours=24)
 
 
-def business_key(cycle_id: str, module_id: int | None, group_id: int | None) -> str:
-    if group_id is not None:
-        return make_idempotency_key("supplement", cycle_id, "group", group_id)
-    if module_id is None:
+def business_key(
+    cycle_id: str, module_id: int | None, group_id: int | None, owner_created_at: datetime | None = None,
+) -> str:
+    if group_id is None and module_id is None:
         raise ValueError("补发需要模块或分组 ID")
-    return make_idempotency_key("supplement", cycle_id, "module", module_id)
+    kind, owner_id = ("group", group_id) if group_id is not None else ("module", module_id)
+    if owner_created_at is None:
+        return make_idempotency_key("supplement", cycle_id, kind, owner_id)
+    stamp = owner_created_at.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    return make_idempotency_key("supplement", cycle_id, kind, owner_id, stamp)
+
+
+async def registration_identity(
+    db: AsyncSession, cycle: str, module_id: int | None, group_id: int | None,
+    created: datetime | None,
+) -> tuple[str, datetime | None]:
+    if created is None:
+        if group_id is not None:
+            created = await db.scalar(select(ModuleGroup.created_at).where(ModuleGroup.id == group_id))
+        else:
+            created = await db.scalar(select(Module.created_at).where(Module.id == module_id))
+    legacy = business_key(cycle, module_id, group_id)
+    if created is None:
+        return legacy, None
+    # An upgraded task retains its original idempotency key, including after a restart.
+    existing = await db.scalar(select(PushRecord.id).where(
+        PushRecord.idempotency_key == legacy, PushRecord.owner_created_at.is_(None),
+        PushRecord.created_at >= created,
+    ))
+    return (legacy if existing is not None else business_key(cycle, module_id, group_id, created)), created
 
 
 async def register(
     db: AsyncSession, config: Mapping[str, object], *, cycle_id: str,
     module_id: int | None, group_id: int | None, module_key: str, module_name: str,
     status: str, message: str, details: str, batch_id: int | None = None, pool_id: int | None = None,
+    owner_created_at: datetime | None = None,
 ) -> int | None:
     """Register once in the caller's transaction. A duplicate must not initiate a send."""
     group = group_id is not None
@@ -53,12 +79,13 @@ async def register(
     if unavailable:
         return None
     insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    key, owner_created_at = await registration_identity(db, cycle_id, module_id, group_id, owner_created_at)
     stmt = insert(PushRecord).values(
         kind="group_independent" if group else "supplement", channel=config["channel"],
         config_revision=config.get("config_revision"), cycle_id=cycle_id,
         module_id=None if group else module_id, module_name=module_name, module_key=module_key,
         supplement_group_id=group_id, supplement_pool_id=pool_id, batch_id=batch_id,
-        idempotency_key=business_key(cycle_id, module_id, group_id),
+        idempotency_key=key, owner_created_at=owner_created_at,
         status="pending", title=title, body=body, next_attempt_at=utcnow(),
     ).on_conflict_do_nothing(index_elements=[PushRecord.idempotency_key])
     return await db.scalar(stmt.returning(PushRecord.id))
@@ -66,9 +93,10 @@ async def register(
 
 async def record_unhandled(
     db: AsyncSession, cycle_id: str, module_id: int | None, group_id: int | None, reason: str,
+    owner_created_at: datetime | None = None,
 ) -> None:
     """Repeated callbacks for a disabled destination share one audit event."""
-    key = business_key(cycle_id, module_id, group_id)
+    key, _ = await registration_identity(db, cycle_id, module_id, group_id, owner_created_at)
     subject = f"group={group_id}" if group_id is not None else f"module={module_id}"
     insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
     await db.execute(insert(PushOutbox).values(
@@ -129,13 +157,21 @@ async def _clear_detail(db: AsyncSession, record: PushRecord) -> None:
     if record.supplement_pool_id is None:
         # Only legacy records can own a detail without an explicit pool ID.
         # A new callback after the batch closed never inserted a pool row.
-        if record.module_id is None or record.idempotency_key == business_key(record.cycle_id, record.module_id, None):
+        if (record.owner_created_at is not None or record.module_id is None
+                or record.idempotency_key == business_key(record.cycle_id, record.module_id, None)):
             return
     # Serialize simultaneous acknowledgements before checking for the last remaining detail.
     await db.scalar(select(PushBatch.id).where(PushBatch.cycle_id == record.cycle_id).with_for_update())
     match = delete(PushPool).where(PushPool.cycle_id == record.cycle_id)
     if record.supplement_pool_id is not None:
         match = match.where(PushPool.id == record.supplement_pool_id)
+    if record.owner_created_at is not None:
+        match = match.where(or_(
+            PushPool.owner_created_at == record.owner_created_at,
+            and_(PushPool.owner_created_at.is_(None), PushPool.created_at <= record.created_at),
+        ))
+    else:
+        match = match.where(PushPool.owner_created_at.is_(None))
     if record.supplement_group_id is not None:
         match = match.where(PushPool.group_id == record.supplement_group_id)
     else:
@@ -154,10 +190,9 @@ async def finish(
     if not record.claim_token:
         return False
     now = utcnow()
-    reply = result or {}
-    mismatch = reply.get("channel") not in (None, "", record.channel)
-    sent = bool(reply.get("sent")) and not mismatch and not paused
-    error = paused or ("发送回执渠道与原渠道不符" if mismatch else None)
+    reply = normalize_receipt(record.channel, result)
+    sent = reply["sent"] and not paused
+    error = paused
     if not sent and not error:
         error = str(reply.get("error") or reply.get("reason") or "补发未成功")
     expired = not paused and now - record.created_at > RETRY_WINDOW

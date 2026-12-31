@@ -80,5 +80,5 @@ def test_group_counts_committed_prefix(statuses):
         patch.object(execution, "run_scheduled_result", side_effect=outcomes) as run,
         patch.object(module_groups, "SessionLocal", Mock(side_effect=AssertionError("history read"))),
     ):
-        assert asyncio.run(module_groups._run_group_members(members, scheduled=False)) == expected
+        assert asyncio.run(module_groups._run_group_members(members, cycle_id=None)) == expected
         assert run.await_count == min(expected + 1, len(members))

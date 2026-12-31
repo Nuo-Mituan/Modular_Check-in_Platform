@@ -330,7 +330,7 @@ def test_td04_update_error_contract() -> None:
 
 def test_td04_sensitive_account_merge_preserves_mask() -> None:
     from app.crypto import mask_secret
-    from app.routers.modules import _merge_sensitive_accounts
+    from app.services.module_query_service import _merge_sensitive_accounts
 
     stored = [{"id": "a1", "label": "", "params": {"cookie": "SECRET-VALUE"}}]
     incoming = [

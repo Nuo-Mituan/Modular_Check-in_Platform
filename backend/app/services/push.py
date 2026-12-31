@@ -36,8 +36,10 @@ from ..crypto import (
 from ..database import SessionLocal
 from ..models import Module, PushConfig, PushRecord
 from ..timeutils import utcnow
+from ..async_utils import finish_before_cancel
 from .ownership import owner_user_id
-from .redaction import redact_text
+from .redaction import redact_text, sensitive_values
+from ..push_drivers.receipt import normalize_receipt
 from .ring_log import ring_log
 from ..push_drivers.base import DriverLoadError, DriverValidationError
 from ..push_drivers.builtin_specs import CHANNEL_SPECS
@@ -314,11 +316,31 @@ async def save_push_config(
     body_template: str | None,
     *, specs: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
-    channel = (channel or "none").strip().lower()
-    if specs is None and channel not in CHANNEL_FIELDS:
+    # Caller-supplied snapshots may predate an uninstall. Always validate
+    # against the same fresh snapshot used to mask the saved response.
+    saved, _ = await save_config_with_specs(db, channel, raw_config, title_template, body_template)
+    return saved
+
+
+async def save_config_with_specs(
+    db: AsyncSession, channel: str, raw_config: dict[str, object] | None,
+    title_template: str | None, body_template: str | None,
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    async with driver_registry.mutation_lock:
         specs = await asyncio.to_thread(channel_specs)
+        saved = await _save_current_config(
+            db, channel, raw_config, title_template, body_template, specs,
+        )
+        return saved, specs
+
+
+async def _save_current_config(
+    db: AsyncSession, channel: str, raw_config: dict[str, object] | None,
+    title_template: str | None, body_template: str | None, specs: list[dict[str, object]],
+) -> dict[str, object]:
+    channel = (channel or "none").strip().lower()
     raw = dict(raw_config or {})
-    row = await get_push_config_row(db)
+    row = await db.get(PushConfig, 1, populate_existing=True)
     context = EncryptionContext(
         user_id=await owner_user_id(db),
         module_key="__push_config__",
@@ -336,11 +358,13 @@ async def save_push_config(
             raise PushConfigError(
                 "原推送配置无法解密，请先恢复 SECRET_KEY 或清空并重新填写配置"
             ) from exc
-        for key in channel_fields(channel, specs):
+        for key, field in channel_fields(channel, specs).items():
             old_value = previous.get(key)
             if old_value in (None, ""):
                 continue
-            if raw.get(key) in (None, "", mask_secret(old_value)):
+            if key not in raw or (
+                field.get("secret") and raw[key] in (None, "", mask_secret(old_value))
+            ):
                 raw[key] = old_value
     normalized_config = normalize_push_config(channel, raw, specs=specs)
     title, body = normalize_templates(title_template, body_template)
@@ -365,7 +389,7 @@ async def save_push_config(
         "updated_at": row.updated_at,
         "config_revision": _destination_revision(row),
     }
-    await db.commit()
+    await finish_before_cancel(db.commit())
     return saved
 
 
@@ -392,7 +416,7 @@ def _dingtalk_signed_url(webhook: str, secret: str) -> str:
     digest = hmac.new(
         secret.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha256
     ).digest()
-    sign = quote(base64.b64encode(digest).decode("ascii"))
+    sign = base64.b64encode(digest).decode("ascii")
     return _append_query(webhook, {"timestamp": timestamp, "sign": sign})
 
 
@@ -520,18 +544,18 @@ async def send_message(
             result = await driver_registry.send(channel, config, title, body)
         except (DriverLoadError, DriverValidationError) as exc:
             return {"sent": False, "channel": channel, "error": _safe_error(exc, secrets)}
-        if not result.get("sent", False) and result.get("error"):
+        if result.get("sent") is False and result.get("error"):
             result["error"] = _safe_error(
                 RuntimeError(str(result["error"])), secrets
             )
-        return result  # type: ignore[return-value]  # TODO(v1.0.3): fix typing
+        return result
     secrets = [str(value) for value in (config or {}).values()]
     last_error = ""
     for attempt in range(1, 3):
         try:
-            return await _deliver(
-                channel, config, title, body, idempotency_key
-            )
+            reply = await _deliver(channel, config, title, body, idempotency_key)
+            with sensitive_values(secrets):
+                return normalize_receipt(channel, reply)
         except (httpx.HTTPError, RouterPushError, KeyError, ValueError) as exc:
             last_error = _safe_error(exc, secrets)
             if attempt < 2:
@@ -594,12 +618,12 @@ async def notify_module(
     result_data = await send_message(
         config_data["channel"], config_data["config"], title, body  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
     )
-    if result_data.get("sent"):
+    if result_data.get("sent") is True:
         logger.info("推送成功：module=%s，channel=%s", module_key, config_data["channel"])
     return result_data  # type: ignore[return-value]  # TODO(v1.0.3): fix typing
 
 
-async def send_test_notification() -> dict[str, object]:
+async def send_test_notification() -> PushSendResult:
     async with SessionLocal() as db:
         config_data = await load_push_config(db)
     if config_data["channel"] == "none":
@@ -619,9 +643,9 @@ async def send_test_notification() -> dict[str, object]:
     }
     title = render_template(config_data["title_template"], variables)  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
     body = render_template(config_data["body_template"], variables)  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-    return await send_message(  # type: ignore[return-value]  # TODO(v1.0.3): fix typing
-        config_data["channel"], config_data["config"], title, body  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
-    )
+    channel = str(config_data["channel"])
+    result = await send_message(channel, config_data["config"], title, body)  # type: ignore[arg-type]
+    return normalize_receipt(channel, result)
 
 
 def public_push_config(
@@ -783,6 +807,7 @@ async def send_independent_module(
     result_data = empty_result or await send_message(
         channel, raw_config, title, body  # type: ignore[arg-type]  # TODO(v1.0.3): fix typing
     )
+    result_data = normalize_receipt(channel, result_data)
     await _persist_independent_record(
         module_id=module_id,
         module_key=module_key,
@@ -838,6 +863,7 @@ async def send_independent_group(
     result_data = empty_result or await send_message(
         channel, config_data["config"], title, body  # type: ignore[arg-type]
     )
+    result_data = normalize_receipt(channel, result_data)
     await _persist_independent_record(
         module_id=None,
         module_key=f"group:{group_id}",

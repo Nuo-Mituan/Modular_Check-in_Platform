@@ -96,9 +96,10 @@ def test_group_source_and_suppression(scheduled, enabled) -> None:
         patch.object(execution, "run_scheduled_result", return_value=None) as run,
         patch("app.services.push_pool.record_unified_result") as record,
     ):
-        assert asyncio.run(module_groups._run_group_members([(membership, member)], scheduled=scheduled)) == 0
+        day = "2026-12-30" if scheduled else None
+        assert asyncio.run(module_groups._run_group_members([(membership, member)], cycle_id=day)) == 0
         if enabled:
-            run.assert_awaited_once_with(7, suppress_push=True, trigger="schedule" if scheduled else "manual")
+            run.assert_awaited_once_with(7, suppress_push=True, trigger="schedule" if scheduled else "manual", cycle_id=day)
         else:
             run.assert_not_awaited()
         record.assert_not_awaited()

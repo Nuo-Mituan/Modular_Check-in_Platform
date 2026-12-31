@@ -377,7 +377,7 @@ def random_scheduled_at(
             lower = earliest
             if lower >= end:
                 # The window is almost over; schedule as soon as possible.
-                lower = current + timedelta(seconds=1)
+                lower = max(start, current + timedelta(seconds=1))
                 if lower >= end:
                     return None
 

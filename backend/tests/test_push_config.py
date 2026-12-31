@@ -164,3 +164,21 @@ async def test_timeout_save_keeps_pending_template_change(sessions, legacy) -> N
         assert stored.title_template == "pending title"
         assert stored.config_encrypted == legacy
         assert stored.unified_timeout_time == "21:30"
+
+
+async def test_optional_plain_field_clears_while_masked_secret_survives(sessions, monkeypatch):
+    specs = [{"channel": "example", "fields": [
+        {"key": "label", "secret": False, "required": False},
+        {"key": "token", "secret": True, "required": True, "label": "token"},
+    ]}]
+    monkeypatch.setattr(push, "channel_specs", lambda: specs)
+    async with sessions() as db:
+        config = {"label": "old", "token": "example-value"}
+        await push.save_push_config(db, "example", config, "t", "b")
+        same = await push.save_push_config(db, "example", {}, "t", "b")
+        assert same["config"] == config
+        await push.save_push_config(db, "example", {
+            "label": "", "token": mask_secret(config["token"])
+        }, "t", "b")
+    async with sessions() as db:
+        assert (await push.load_push_config(db))["config"] == {"token": "example-value"}

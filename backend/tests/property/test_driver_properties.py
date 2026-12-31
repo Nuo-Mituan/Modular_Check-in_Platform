@@ -42,3 +42,24 @@ def test_active_driver_consistency(steps):
             with pytest.raises(DriverValidationError):
                 install(current)
             assert registry._active_version("drv") == current
+
+
+@settings(max_examples=50)
+@given(
+    sent=st.one_of(st.booleans(), st.none(), st.integers(), st.sampled_from(["false", "true", ""])),
+    channel=st.sampled_from(["own", "other", "", None]),
+    payload=st.one_of(st.binary(), st.text(), st.dictionaries(st.text(), st.integers())),
+)
+@pytest.mark.property
+def test_driver_receipt_contract(sent, channel, payload):
+    """ADR-INVARIANT: driver-receipt-contract"""
+    from app.config import settings as config
+    from app.push_drivers.receipt import normalize_receipt
+
+    raw = {"channel": channel, "sent": sent, "response": payload, "extra": object()}
+    reply = normalize_receipt("own", raw)
+    assert reply["sent"] is (sent is True and channel == "own")
+    assert reply["channel"] == "own" and "extra" not in reply
+    assert len(reply.get("response", "")) <= config.push_response_max_chars
+    assert normalize_receipt("own", {"sent": True})["sent"] is True
+    assert normalize_receipt("own", {})["sent"] is False

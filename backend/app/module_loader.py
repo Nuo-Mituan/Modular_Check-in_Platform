@@ -444,25 +444,50 @@ class _DirectoryConflict(ModuleError):
         super().__init__(f"物理目录 {key} 归属冲突，关联多个模块：{keys}，请核对目录映射")
 
 
+class _ScanIndex:
+    """Current API keys and physical owners in this scan transaction."""
+
+    def __init__(self) -> None:
+        self.keys: dict[str, Module] = {}
+        self.directories: dict[str, list[Module]] = {}
+
+    def track(self, row: Module, previous: str | None = None) -> None:
+        directory = row.directory_name or row.key
+        if previous == directory:
+            return
+        if previous is not None:
+            self.directories[previous].remove(row)
+        self.keys[row.key] = row
+        self.directories.setdefault(directory, []).append(row)
+
+
 async def _find_existing_module(
     db: AsyncSession,
     key: str,
     config: ModuleConfig | None,
+    index: _ScanIndex | None = None,
 ) -> Module | None:
     """Resolve the scanned physical directory even if its manifest is unreadable."""
-    owners = list(await db.scalars(select(Module).where(owns_directory(key)).order_by(Module.id)))
+    if index is None:
+        index = _ScanIndex()
+        keys = [key]
+        if config and config.legacy_key:
+            keys.append(config.legacy_key)
+        for row in await db.scalars(select(Module).where(owns_directory(key) | Module.key.in_(keys)).order_by(Module.id)):
+            index.track(row)
+    owners = index.directories.get(key, [])
     if len(owners) > 1:
         raise _DirectoryConflict(key, owners)
     if owners:
         return owners[0]
-    if await db.scalar(select(Module.id).where(Module.key == key)) is not None:
+    if key in index.keys:
         # A stale copy in the original API-key directory must not override
         # the installation now living at a different path.
         raise ModuleError(f"模块标识 {key} 已绑定其他物理目录，无法复用")
 
     if not config or not config.directory_name or not config.legacy_key or config.legacy_key == key:
         return None
-    legacy = await db.scalar(select(Module).where(Module.key == config.legacy_key))
+    legacy = index.keys.get(config.legacy_key)
     if legacy is None or (legacy.directory_name or legacy.key) != legacy.key:
         return None
     if await asyncio.to_thread((settings.modules_dir / legacy.key).exists):
@@ -518,7 +543,7 @@ def _create_module_from_config(
 
 
 async def _create_or_get_module(
-    db: AsyncSession, key: str, config: ModuleConfig
+    db: AsyncSession, key: str, config: ModuleConfig, *, known_missing: bool = False
 ) -> Module:
     """Create or get a module idempotently using a SAVEPOINT.
 
@@ -526,9 +551,10 @@ async def _create_or_get_module(
     If the post-conflict lookup also fails (e.g. SQLite pending rollback),
     ModuleError is raised without touching the outer transaction.
     """
-    existing = await db.scalar(select(Module).where(Module.key == key))
-    if existing is not None:
-        return existing
+    if not known_missing:
+        existing = await db.scalar(select(Module).where(Module.key == key))
+        if existing is not None:
+            return existing
 
     # Without an outer BEGIN, RELEASE of the first savepoint commits the row.
     await begin_sqlite_write(db)
@@ -596,16 +622,10 @@ def _update_module_from_config(
     return None
 
 
-async def _mark_missing_modules(
-    db: AsyncSession, seen: set[str], result: SyncResult
-) -> None:
-    all_keys = (await db.execute(select(Module.key))).scalars().all()
-    missing_keys = set(all_keys) - seen
-    if not missing_keys:
-        return
-    rows = await db.execute(select(Module).where(Module.key.in_(missing_keys)))
-    for row in rows.scalars():
-        result.mark_invalid(row.directory_name or row.key, "模块目录不存在或已被移除", row)
+def _mark_missing_modules(index: _ScanIndex, seen: set[str], result: SyncResult) -> None:
+    for key, row in index.keys.items():
+        if key not in seen:
+            result.mark_invalid(row.directory_name or row.key, "模块目录不存在或已被移除", row)
 
 
 # Striped locks: fixed memory, small chance of harmless hash collisions.
@@ -819,33 +839,39 @@ def _ensure_decay_state_dir() -> None:
 
 
 def _load_decay_state() -> None:
-    """Restore decay state best-effort on startup."""
-    global _STRIPE_LAST_DECAY, _DECAY_STATE_WRITABLE
+    """Validate the entire saved snapshot before publishing any of it."""
+    global _STRIPE_LAST_DECAY, _DECAY_STATE_WRITABLE, _DECAY_STATE_LAST_SAVE
     try:
-        if not _DECAY_STATE_FILE.exists():
-            return
-        data = json.loads(_DECAY_STATE_FILE.read_text())
+        data = json.loads(_DECAY_STATE_FILE.read_text(encoding="utf-8"))
+        counts = [float(value) for value in data["wait_counts"]]
+        wall_ts = float(data.get("last_decay_wall", 0.0))
+        if (len(counts) != _LOCK_STRIPES or not math.isfinite(wall_ts)
+                or any(not math.isfinite(value) or value < 0 for value in counts)):
+            raise ValueError("invalid decay counters")
+        now = time.monotonic()
+        last_decay = now - max(0.0, time.time() - wall_ts) if wall_ts > 0 else 0.0
         with _STRIPE_GUARD:
-            counts = data.get("wait_counts", [])
-            if len(counts) == _LOCK_STRIPES:
-                _STRIPE_WAIT_COUNTS[:] = [float(c) for c in counts]
-            _DECAY_STATE_WRITABLE = bool(data.get("writable", True))
-            wall_ts = float(data.get("last_decay_wall", 0.0))
-            if wall_ts > 0:
-                elapsed = time.time() - wall_ts
-                _STRIPE_LAST_DECAY = time.monotonic() - max(0.0, elapsed)
-            else:
-                _STRIPE_LAST_DECAY = 0.0
-        _DECAY_STATE_LAST_SAVE = time.monotonic()
-    except Exception:
-        pass
+            _STRIPE_WAIT_COUNTS[:] = counts
+            _STRIPE_LAST_DECAY = last_decay
+            _DECAY_STATE_WRITABLE = _DECAY_STATE_WRITABLE and bool(data.get("writable", True))
+            _DECAY_STATE_LAST_SAVE = now
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        logger.warning("Failed to restore decay state from %s", _DECAY_STATE_FILE, exc_info=True)
+
+
+async def restore_decay_state() -> None:
+    """Prepare persistence and restore counters before the first scan."""
+    await asyncio.to_thread(_ensure_decay_state_dir)
+    await asyncio.to_thread(_load_decay_state)
 
 
 async def _get_key_lock(key: str) -> asyncio.Lock:
     index = hash(key) % _LOCK_STRIPES
     lock = _KEY_LOCKS[index]
     if lock.locked():
-        _decay_if_needed()
+        await asyncio.to_thread(_decay_if_needed)
         with _STRIPE_GUARD:
             _STRIPE_WAIT_COUNTS[index] += 1
     return lock
@@ -1270,13 +1296,14 @@ async def _sync_scanned_module(
     result: SyncResult,
     seen: set[str],
     legacy_claims: dict[str, list[str]],
+    index: _ScanIndex,
 ) -> None:
     config, error = item.config, item.error
     if config and config.directory_name and config.directory_name != item.key:
         error = f"directory_name={config.directory_name} 与实际目录 {item.key} 不一致"
         config = None
     try:
-        row = await _find_existing_module(db, item.key, config)
+        row = await _find_existing_module(db, item.key, config, index)
     except _DirectoryConflict as conflict:
         for owner in conflict.owners:
             _record_scan_error(result, seen, item.key, str(conflict), owner)
@@ -1298,7 +1325,10 @@ async def _sync_scanned_module(
             return
     if row is None:
         try:
-            row = await _create_or_get_module(db, item.key, config)
+            row = await _create_or_get_module(db, item.key, config, known_missing=True)
+            if (row.directory_name or row.key) != item.key:
+                raise ModuleError(f"模块标识 {item.key} 已绑定其他物理目录，无法复用")
+            index.track(row)
         except ModuleError as exc:
             logger.error("模块 %s 同步创建失败：%s", item.key, exc)
             _record_scan_error(result, seen, item.key, str(exc))
@@ -1312,7 +1342,9 @@ async def _sync_scanned_module(
             return
         result.added += 1
     else:
+        previous = row.directory_name or row.key
         error = _update_module_from_config(row, config)
+        index.track(row, previous)
         if error:
             _record_scan_error(result, seen, item.key, error, row)
             return
@@ -1354,24 +1386,28 @@ async def _apply_scan(
     # Upload may already have read a module before another scan committed a
     # rename. Flush local changes first, then reload only module rows on lookup.
     await db.flush()
-    for cached in db.identity_map.values():
-        if isinstance(cached, Module):
-            db.expire(cached)
+    index = _ScanIndex()
+    existing = select(Module).order_by(Module.id).execution_options(populate_existing=True)
+    for module in await db.scalars(existing):
+        index.track(module)
     for item in scanned:
         async with await _get_key_lock(item.key):
-            await _sync_scanned_module(db, item, result, seen, legacy_claims)
-    await _mark_missing_modules(db, seen, result)
+            await _sync_scanned_module(db, item, result, seen, legacy_claims, index)
+    _mark_missing_modules(index, seen, result)
     result.total = len(seen)
     if publication is not None:
         await publication.prepare(db, result)
     if before_commit is not None:
         await before_commit(db)
+    ids = [row.id for row in result.modules]
     if publication is None:
         await db.commit()
     else:
         await finish_before_cancel(publication.commit(db, result))
-    for row in result.modules:
-        await db.refresh(row)
+    # Populate the same objects in place so result order and upload identity survive.
+    for offset in range(0, len(ids), 500):
+        query = select(Module).where(Module.id.in_(ids[offset:offset + 500]))
+        await db.execute(query.execution_options(populate_existing=True))
     return result
 
 

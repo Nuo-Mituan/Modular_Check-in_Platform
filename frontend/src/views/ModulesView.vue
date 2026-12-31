@@ -470,6 +470,7 @@ import StatusTag from '@/components/StatusTag.vue'
 import RunLogDrawer from '@/components/RunLogDrawer.vue'
 import { groupsApi, modulesApi } from '@/api'
 import { useAppStore } from '@/stores/app'
+import { mergePlan, sameModule } from '@/utils/moduleIdentity'
 import { useModuleRuns } from '@/composables/useModuleRuns'
 import { cycleDayLabel, describeSchedule, scheduleStatusMeta } from '@/utils/schedule'
 import { formatDateTime, timeFromNow } from '@/utils/format'
@@ -545,6 +546,7 @@ function resetFilters() {
 }
 
 let catalogRequest = 0
+const confirmedToggles = new Map()
 let active = true
 onBeforeUnmount(() => { active = false })
 
@@ -558,6 +560,13 @@ async function load(silent = false) {
       groupsApi.list(),
     ])
     if (!active || request !== catalogRequest) return false
+    for (const item of moduleList) {
+      const write = confirmedToggles.get(item.id)
+      if (write && request <= write.through && sameModule(item, write.summary)) {
+        mergePlan(item, write.summary)
+      }
+    }
+    confirmedToggles.clear()
     modules.value = moduleList
     groups.value = groupList
     return true
@@ -594,7 +603,11 @@ async function toggleModule(module) {
   toggling[module.id] = true
   try {
     const updated = await modulesApi.toggle(module.id, !module.enabled)
-    Object.assign(module, updated)
+    const card = modules.value.find(item => sameModule(item, module))
+    if (!active || !card || !sameModule(card, updated)) return false
+    // Only a list request already in progress can have observed the old plan.
+    confirmedToggles.set(module.id, { through: catalogRequest, summary: updated })
+    mergePlan(card, updated)
     ElMessage.success(updated.enabled ? '模块已启用，已加入调度队列' : '模块已暂停，定时任务已移除')
     return true
   } catch {
@@ -621,6 +634,9 @@ async function handleCardCommand(command, module) {
 }
 
 async function deleteModule(module) {
+  const { id, key, created_at } = module
+  if (!Number.isSafeInteger(id) || id <= 0 || !key || !created_at) return
+  const target = { id, key, created_at }
   try {
     await ElMessageBox.confirm(
       `彻底删除「${module.name}」会移除 modules/${module.directory_name || module.key} 目录、数据库记录和全部历史日志，且不可恢复。\n确定继续吗？`,
@@ -636,8 +652,10 @@ async function deleteModule(module) {
     return
   }
   try {
-    const result = await modulesApi.remove(module.id)
-    modules.value = modules.value.filter((item) => item.id !== module.id)
+    if (!active || !modules.value.some(item => sameModule(item, target))) return
+    const result = await modulesApi.remove(id, { key, created_at })
+    if (!active) return
+    modules.value = modules.value.filter(item => !sameModule(item, target))
     ElMessage.success(result.message)
   } catch {
     // Error already displayed.

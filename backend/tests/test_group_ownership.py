@@ -290,3 +290,26 @@ async def test_unrelated_integrity_error_is_not_misreported_as_a_conflict(
             await routes.add_group_module(1, GroupModuleAdd(module_id=1), db)
         assert not await owners(db)
         assert not groups._group_lock(1).locked() and not execution._lock_for(1).locked()
+
+
+@pytest.mark.parametrize("rename", [False, True])
+async def test_group_name_conflict_after_precheck(sessions, monkeypatch, rename) -> None:
+    from app.schemas import ModuleGroupCreate, ModuleGroupUpdate
+
+    async with sessions() as db:
+        commit = db.commit
+
+        async def compete():
+            async with sessions.begin() as winner:
+                (await winner.get(ModuleGroup, 3)).name = "winner"
+            await commit()
+
+        monkeypatch.setattr(db, "commit", compete)
+        with pytest.raises(HTTPException) as exc:
+            if rename:
+                await routes.update_group(4, ModuleGroupUpdate(name="winner"), db)
+            else:
+                await routes.create_group(ModuleGroupCreate(name="winner"), db)
+        assert exc.value.status_code == 400 and exc.value.detail == "分组名称已存在"
+        assert db.is_active
+        assert list(await db.scalars(select(ModuleGroup.id).where(ModuleGroup.name == "winner"))) == [3]

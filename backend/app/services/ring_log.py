@@ -103,11 +103,21 @@ class RingLogStore:
         self._path = settings.sqlite_file_path or (settings.data_dir / "checkin.db")
 
     # --------------------------------------------------------------- lifecycle
+    @property
+    def writer_started(self) -> bool:
+        return self._writer is not None
+
     def initialize(self) -> None:
         """Create/repair the counter and load the persisted retention setting."""
         with self._lock:
             if self._initialized and self._writer is not None and self._writer.is_alive():
                 return
+            if self._writer is not None and not self._initialized:
+                if self._writer.is_alive():
+                    raise RingLogError("上次关闭的日志写线程尚未退出")
+                self._writer = None
+                self._queue = _WriteQueue()
+                self._write_failures = 0
             if not self._path.exists():
                 raise RingLogError(f"日志数据库不存在：{self._path}")
             with closing(self._connect()) as conn:
@@ -189,7 +199,8 @@ class RingLogStore:
             # A graceful shutdown releases blocked producers while the writer
             # drains accepted rows, including a buffered audit, before exiting.
             self._queue.shutdown()
-            self.flush()
+            # The writer exits only after queue shutdown drains accepted rows,
+            # including its buffered audit. Queue.join() has no timeout.
             if self._writer is not None:
                 self._writer.join(timeout=10)
                 if self._writer.is_alive():

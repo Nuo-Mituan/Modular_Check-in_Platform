@@ -45,6 +45,7 @@ from .push import (
     load_unified_settings,
     send_message,
 )
+from ..push_drivers.receipt import normalize_receipt
 from .redaction import redact_text, sensitive_values
 from .module_retries import batch_waiting_for_retries
 from .push_state import (
@@ -74,7 +75,7 @@ logger = logging.getLogger(__name__)
 class SendOutcome:
     sent: bool
     channel: str | None = None
-    response: object = None
+    response: str | None = None
     error: str | None = None
     reason: str | None = None
 
@@ -95,41 +96,45 @@ def _supplements_enabled() -> bool:
 async def _submit_supplement(
     cycle_id: str, module_id: int | None, group_id: int | None,
     module_key: str, module_name: str, status: str, message: str, details: str,
+    owner_created_at: datetime | None = None,
 ) -> bool:
     """Terminal callbacks use the same registration and lease as in-flight arrivals."""
     config = await _load_push_config() if _supplements_enabled() else None
     async with SessionLocal.begin() as db:
         if config is None or config["channel"] == "none":
             reason = "mode=none" if config is None else "未配置推送渠道"
-            await supplements.record_unhandled(db, cycle_id, module_id, group_id, reason)
+            await supplements.record_unhandled(db, cycle_id, module_id, group_id, reason, owner_created_at)
             return False
         record_id = await supplements.register(
             db, config, cycle_id=cycle_id, module_id=module_id, group_id=group_id,
             module_key=module_key, module_name=module_name, status=status, message=message, details=details,
+            owner_created_at=owner_created_at,
         )
         if record_id is None:
+            key, _ = await supplements.registration_identity(db, cycle_id, module_id, group_id, owner_created_at)
             return await db.scalar(select(PushRecord.status).where(
-                PushRecord.idempotency_key == supplements.business_key(cycle_id, module_id, group_id),
+                PushRecord.idempotency_key == key,
             )) == "success"
     return await _deliver_supplement(record_id) is True
 
 
 async def _send_group_supplement(
     group_id: int, group_name: str, cycle_id: str, status: str, message: str, details: str,
+    owner_created_at: datetime | None = None,
 ) -> bool:
     return await _submit_supplement(
-        cycle_id, None, group_id, f"group:{group_id}", group_name, status, message, details,
+        cycle_id, None, group_id, f"group:{group_id}", group_name, status, message, details, owner_created_at,
     )
 
 
 async def _supplement_after_flush(
     module_id: int, module_key: str, module_name: str, cycle_id: str,
-    trigger: str, status: str, message: str,
+    trigger: str, status: str, message: str, owner_created_at: datetime | None = None,
 ) -> bool:
     if trigger != TRIGGER_SCHEDULE:
         return False
     return await _submit_supplement(
-        cycle_id, module_id, None, module_key, module_name, status, message, "",
+        cycle_id, module_id, None, module_key, module_name, status, message, "", owner_created_at,
     )
 
 
@@ -420,7 +425,7 @@ async def _register_late_rows(db: AsyncSession, batch: PushBatch, config: dict[s
             db, config, cycle_id=batch.cycle_id, module_id=row.module_id, group_id=row.group_id,
             module_key=row.module_key, module_name=row.module_name, status=row.status,
             message=row.message or row.details or "", details=row.details or "",
-            batch_id=batch.id, pool_id=row.id,
+            batch_id=batch.id, pool_id=row.id, owner_created_at=row.owner_created_at,
         )
         if record_id is not None:
             pending.append(record_id)
@@ -488,8 +493,9 @@ async def _send_summary(
                 summary,
                 idempotency_key=batch.idempotency_key,
             )
+            raw_result = normalize_receipt(str(config["channel"]), raw_result)
             result = SendOutcome(
-                sent=bool(raw_result.get("sent")),
+                sent=raw_result["sent"],
                 channel=raw_result.get("channel"),
                 response=raw_result.get("response"),
                 error=raw_result.get("error"),
@@ -654,6 +660,9 @@ async def _due_batch_state(
             return None
         if main_due and not timeout_due and await batch_waiting_for_retries(db, cycle_id, now):
             return None
+        if cycle_id < cycle_id_for():
+            # Stored times are authoritative for a prior day's delivery.
+            return trigger_at, timeout_at, status
         if stored.delivery_started_at is not None:
             # A replacement must resume the persisted mode, including a fallback
             # interrupted before the user disabled future fallback deliveries.

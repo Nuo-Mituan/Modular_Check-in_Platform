@@ -97,3 +97,5 @@ CHANNEL_SPECS: list[dict[str, object]] = [
     },
 ]
 
+
+RESERVED_CHANNELS = frozenset(str(spec["channel"]) for spec in CHANNEL_SPECS)

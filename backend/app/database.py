@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
 from collections.abc import AsyncIterator
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -32,6 +34,16 @@ engine = create_async_engine(
     connect_args=_connect_args,
     **_pool_kwargs,
 )
+
+if engine.dialect.name == "sqlite":
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enable_foreign_keys(connection, _record) -> None:
+        cursor = connection.cursor()
+        try:
+            cursor.execute("PRAGMA foreign_keys=ON")
+        finally:
+            cursor.close()
+
 
 SessionLocal = async_sessionmaker(
     bind=engine,
@@ -70,19 +82,21 @@ def _enable_sqlite_wal() -> None:
 
 
 async def init_db() -> None:
-    _enable_sqlite_wal()
+    await asyncio.to_thread(_enable_sqlite_wal)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     # Local import avoids a database <-> migration import cycle.
     from .migrations import migrate_schema
 
     await migrate_schema()
-    _secure_sqlite_files()
+    await asyncio.to_thread(_secure_sqlite_files)
     # Ring tables/counter are part of the schema; initialization is idempotent
     # and also loads the Web-configured retention override.
     from .services.ring_log import ring_log
 
-    ring_log.initialize()
+    from .async_utils import finish_before_cancel
+
+    await finish_before_cancel(asyncio.to_thread(ring_log.initialize))
 
 
 def _secure_sqlite_files() -> None:

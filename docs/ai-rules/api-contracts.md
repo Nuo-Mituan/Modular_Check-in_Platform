@@ -53,7 +53,7 @@
 | POST | /api/modules/{module_id}/run | 是 | - | RunResponse | 手动执行 |
 | POST | /api/modules/{module_id}/test | 是（开发者模式） | - | RunResponse | 测试执行；非开发者返回 403 |
 | POST | /api/modules/{module_id}/schedule/regenerate | 是 | - | RegenerateScheduleResponse | 重新生成本期时间 |
-| DELETE | /api/modules/{module_id} | 是 | Path: module_id (int 或 key)；Query: delete_files | MessageResponse | 删除模块 |
+| DELETE | /api/modules/{module_id} | 是 | Path: module_id (int 或 key)；Query: delete_files、expected_key、expected_created_at | MessageResponse | 删除模块 |
 
 ### 扫描、暂停与分组归属
 
@@ -74,6 +74,7 @@
 - `POST /api/groups/{group_id}/run` 默认同步返回 200。`?background=true` 返回 202 和 `GroupRunOut`，重复请求复用正在运行的任务。刷新从详情的 `active_run` 恢复，按 `GET /api/groups/{group_id}/run?run_id=…` 查询。只有 `completed` 才能用返回的统计更新页面。详见[手动执行与进度查询](../API_CONTRACTS.md#手动执行与进度查询)。
 - 模块目录和两类分组详情统一使用 `module_query_service` 的输出。计划按模块和本期执行日配对，普通分组也显示模块的实际执行分组归属。
 - 删除和执行启动互斥。模块正在执行、所属执行分组忙，或删除前复核发现模块身份或执行分组已经改变时，删除返回 HTTP 409。重复启动运行中的模块也返回 HTTP 409。
+- 删除时列表和详情页同时提交打开确认框时的 `expected_key`、`expected_created_at`。服务端在操作锁内复核，任一不匹配返回 409。旧客户端可省略两项。SQLite 新分配的模块和分组编号在删除后不再复用。
 - 默认 `delete_files=true`。物理目录还有其他所有者时返回 HTTP 409 并保留所有记录及文件。显式传入 `delete_files=false` 可仅删除当前模块及其关联记录。
 - 删除事务同时清理执行记录和对应正文、计划、重试、分组关系及 `chrome_sync:{module_id}`。提交后才撤销调度并清理同步缓存。删除回滚时保留原记录和调度，重建同编号的模块默认关闭同步。
 

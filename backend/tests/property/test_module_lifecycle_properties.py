@@ -224,3 +224,47 @@ def test_cleanup_only_removes_its_own_stream(replacements: int, log_id: int) -> 
         assert log_id not in hub._states
 
     asyncio.run(check())
+
+
+@settings(max_examples=10, deadline=None)
+@given(committed=st.booleans(), directory=st.from_regex(r"[a-z][a-z0-9_-]{1,16}", fullmatch=True))
+@pytest.mark.property
+def test_deletion_recovery_is_idempotent(committed: bool, directory: str) -> None:
+    """ADR-INVARIANT: module-deletion-recovery"""
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+    from unittest.mock import patch
+    from app.config import settings as config
+    from app.services import module_deletion as deletion
+    from app.models import Base
+
+    async def check(root: Path) -> None:
+        engine = create_async_engine("sqlite+aiosqlite://")
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with AsyncSession(engine, expire_on_commit=False) as db:
+                owner = Module(key="example", name="sample", directory_name=directory)
+                db.add(owner)
+                await db.commit()
+                token = "c" * 32
+                path = root / directory
+                path.mkdir()
+                (path / "main.py").write_text("original")
+                stage = deletion._stage_path(owner, path, token)
+                path.rename(stage)
+                if committed:
+                    await db.delete(owner)
+                    db.add(AppSetting(key="module-delete:" + token, value=stage.name))
+                    await db.commit()
+                for _ in range(2):
+                    await deletion.recover_module_deletions(db)
+                    assert not stage.exists()
+                    assert path.exists() is not committed
+                    if not committed:
+                        assert (path / "main.py").read_text() == "original"
+        finally:
+            await engine.dispose()
+
+    with TemporaryDirectory() as folder, patch.object(config, "modules_dir", Path(folder)):
+        asyncio.run(check(Path(folder)))

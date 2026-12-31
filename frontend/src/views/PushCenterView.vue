@@ -47,7 +47,7 @@
               <el-table-column label="状态" width="88">
                 <template #default="{ row }">
                   <span class="push-status" :class="Object.hasOwn(recordStatuses, row.status) ? row.status : ''">
-                    {{ recordLabel(recordStatuses, row.status) }}
+                    {{ row.status === 'pending' && row.error?.includes('暂停补发') ? '暂停补发' : recordLabel(recordStatuses, row.status) }}
                   </span>
                 </template>
               </el-table-column>
@@ -59,7 +59,8 @@
               </el-table-column>
               <el-table-column label="标题 / 错误" min-width="260">
                 <template #default="{ row }">
-                  <span class="record-title">{{ row.title || row.error || '—' }}</span>
+                  <span v-if="row.title || !row.error" class="record-title">{{ row.title || '—' }}</span>
+                  <span v-if="row.error" class="record-error">{{ row.error }}</span>
                 </template>
               </el-table-column>
               <el-table-column width="70" align="right">
@@ -90,6 +91,7 @@
           v-model:enabled="timeoutEnabled"
           v-model:time="timeoutTime"
           :saving="savingTimeout"
+          :disabled="!timeoutReady"
           @save="saveTimeoutSettings"
         />
 
@@ -97,7 +99,7 @@
           <div class="panel-head">
             <div>
               <div class="panel-title">统一推送批次摘要</div>
-              <div class="panel-desc">批次明细 flush 后即清理，仅保留统计与摘要。</div>
+              <div class="panel-desc">投递状态表示整批发送结果。超时数量统计兜底时还未完成的任务。</div>
             </div>
           </div>
           <div class="panel-body">
@@ -213,6 +215,8 @@ const uploading = ref(false)
 const timeoutEnabled = ref(false)
 const timeoutTime = ref('23:30')
 const savingTimeout = ref(false)
+const timeoutReady = ref(false)
+let timeoutRequest = 0
 
 const recordKinds = {
   independent: '独立推送', group_independent: '分组独立推送', unified: '统一汇总', supplement: '补发单条',
@@ -223,8 +227,13 @@ function recordLabel(labels, value) {
   return Object.hasOwn(labels, value) ? labels[value] : value || '未知'
 }
 
+const batchStatuses = {
+  pending: '等待中', sent: '已发送', failed: '发送失败',
+  timeout: '兜底已送达', noop: '无需推送', expired: '已过期',
+}
+
 function batchLabel(status) {
-  return { pending: '等待中', sent: '已发送', failed: '发送失败', timeout: '推送超时', noop: '无需推送', expired: '已过期' }[status] || status
+  return recordLabel(batchStatuses, status)
 }
 
 function filterRecords() {
@@ -255,14 +264,20 @@ async function loadDrivers() {
   drivers.value = await pushApi.listDrivers()
 }
 
-async function loadTimeoutSettings() {
+async function loadTimeoutSettings({ afterWrite = false } = {}) {
+  if (savingTimeout.value && !afterWrite) return
+  const request = ++timeoutRequest
   const data = await pushApi.getUnifiedSettings()
+  if (request !== timeoutRequest) return
   timeoutEnabled.value = Boolean(data.timeout_enabled)
   timeoutTime.value = data.timeout_time || '23:30'
+  timeoutReady.value = true
 }
 
 async function saveTimeoutSettings(payload = {}) {
+  if (!timeoutReady.value || savingTimeout.value) return
   savingTimeout.value = true
+  ++timeoutRequest
   const requestedEnabled = Boolean(payload.enabled ?? timeoutEnabled.value)
   const requestedTime = payload.time || timeoutTime.value || '23:30'
   try {
@@ -274,17 +289,17 @@ async function saveTimeoutSettings(payload = {}) {
     timeoutTime.value = data.timeout_time
     if (data.plan_refresh_pending) {
       ElMessage.warning('设置已保存，但批次计划刷新失败，请稍后重试或刷新页面')
-      await loadTimeoutSettings().catch(() => {})
+      await loadTimeoutSettings({ afterWrite: true }).catch(() => {})
       return
     }
     if (Boolean(data.timeout_enabled) !== requestedEnabled) {
       ElMessage.error('超时推送设置未生效，请检查前置条件')
-      await loadTimeoutSettings().catch(() => {})
+      await loadTimeoutSettings({ afterWrite: true }).catch(() => {})
       return
     }
     ElMessage.success('超时推送设置已保存')
   } catch {
-    await loadTimeoutSettings().catch(() => {})
+    await loadTimeoutSettings({ afterWrite: true }).catch(() => {})
   } finally {
     savingTimeout.value = false
   }
@@ -375,13 +390,14 @@ onMounted(loadAll)
 .record-filters { display: flex; gap: 8px; }
 .record-filters :deep(.el-select) { width: 118px; }
 .push-table { width: 100%; }
+.record-error { display: block; white-space: pre-wrap; overflow-wrap: anywhere; color: #b44747; }
 .record-title { color: #6f788b; font-size: 10px; }
 .record-body { max-height: 360px; overflow: auto; margin: 0; white-space: pre-wrap; font-size: 10px; line-height: 1.6; }
 .push-status { display: inline-flex; padding: 2px 7px; border-radius: 999px; font-size: 9px; font-weight: 700; }
 .push-status.success { color: #2f7d5d; background: #edf9f2; }
 .push-status.failed { color: #b44747; background: #fdf1f1; }
 .push-status.pending { color: #8a6a27; background: #fbf7e9; }
-.push-status.sent { color: #2f7d5d; background: #edf9f2; }
+.push-status.sent, .push-status.timeout { color: #2f7d5d; background: #edf9f2; }
 .cleared-note { color: #9aa4b6; font-size: 9.5px; }
 .driver-upload { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; justify-content: flex-end; }
 .driver-upload :deep(.el-input) { width: 150px; }

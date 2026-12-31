@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Any
 from datetime import date, datetime, time, timedelta, timezone
 
 from sqlalchemy import select
 
+from apscheduler.executors.asyncio import AsyncIOExecutor
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
@@ -75,6 +77,13 @@ UNIFIED_SWEEP_JOB_ID = "system:unified-batch-sweep"
 UNIFIED_SWEEP_MAX_IDLE = timedelta(minutes=5)
 
 
+class _JobExecutor(AsyncIOExecutor):
+    """Expose the APScheduler 3 executor's in-flight jobs without wrapping callbacks."""
+
+    def pending(self) -> tuple[asyncio.Future[Any], ...]:
+        return tuple(self._pending_futures)
+
+
 class SchedulerService:
     """APScheduler facade.
 
@@ -84,6 +93,7 @@ class SchedulerService:
 
     def __init__(self) -> None:
         self._scheduler: AsyncIOScheduler | None = None
+        self._executor: _JobExecutor | None = None
         self._unified_plan_lock = asyncio.Lock()
         self._unified_sweep_lock = asyncio.Lock()
         self._unified_plan_pending = False
@@ -105,7 +115,9 @@ class SchedulerService:
     def start(self, *, paused: bool = False) -> None:
         if self._scheduler is not None:
             return
+        executor = _JobExecutor()
         scheduler = AsyncIOScheduler(
+            executors={"default": executor},
             timezone=settings.timezone_info,
             job_defaults={
                 "coalesce": True,
@@ -114,6 +126,7 @@ class SchedulerService:
             },
         )
         scheduler.start(paused=paused)
+        self._executor = executor
         self._scheduler = scheduler
         self._scheduler.add_job(
             self._cleanup_logs,
@@ -169,12 +182,21 @@ class SchedulerService:
         )
         logger.info("调度器已启动，时区=%s（随机时间调度）", settings.timezone)
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> tuple[asyncio.Future[Any], ...]:
         self._module_refreshes.clear()
+        pending: tuple[asyncio.Future[Any], ...] = ()
         if self._scheduler is not None and self._scheduler.running:
+            # APScheduler 3's AsyncIOExecutor cancels and clears the futures
+            # synchronously when its queued shutdown runs. Pause dispatch and
+            # keep our own snapshot to await cancellation in the lifespan.
+            self._scheduler.pause()
+            if self._executor is not None:
+                pending = tuple(self._executor.pending())
             self._scheduler.shutdown(wait=False)
             logger.info("调度器已停止")
         self._scheduler = None
+        self._executor = None
+        return pending
 
     # ------------------------------------------------------------------ ids
     def _plan_id(self, module_id: int) -> str:
@@ -303,23 +325,13 @@ class SchedulerService:
 
     async def _next_unified_sweep_at(self) -> datetime:
         """Return the next meaningful push activity, bounded by a safety idle."""
-        from ..models import PushBatch
-        from .push_state import BATCH_FAILED, BATCH_PENDING, fallback_finished
+        from .push_state import BATCH_PENDING, fallback_finished, sweep_candidates
 
         now = datetime.now(timezone.utc)
         local_now = now.astimezone(settings.timezone_info)
         candidates: list[datetime] = []
         async with SessionLocal() as db:
-            batches = list(
-                (
-                    await db.execute(
-                        select(PushBatch).where(
-                            PushBatch.cycle_id == local_now.date().isoformat(),
-                            PushBatch.status.in_((BATCH_PENDING, BATCH_FAILED)),
-                        )
-                    )
-                ).scalars()
-            )
+            batches = await sweep_candidates(db, local_now.date().isoformat(), now)
         for batch in batches:
             if fallback_finished(batch):
                 continue

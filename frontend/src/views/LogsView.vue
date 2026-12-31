@@ -224,7 +224,7 @@ async function loadModules() {
   }
 }
 
-const { logs, total, page, loading, loadLogs, reload: handleFilterChange, isActive } = useLogPage(
+const { logs, total, page, loading, loadLogs, pollLogs, reload: handleFilterChange, isActive } = useLogPage(
   logsApi.list, pageSize, () => {
     const filters = {}
     if (moduleFilter.value != null && moduleFilter.value !== '') filters.module_id = moduleFilter.value
@@ -249,9 +249,7 @@ function openLog(row) {
 
 function startAutoRefresh() {
   stopAutoRefresh()
-  refreshTimer = window.setInterval(() => {
-    loadLogs()
-  }, 10000)
+  refreshTimer = window.setInterval(pollLogs, 10000)
 }
 
 function stopAutoRefresh() {

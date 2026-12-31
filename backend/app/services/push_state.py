@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
@@ -521,6 +521,7 @@ async def _upsert_pool_result(
             module_name=module.name,
         )
         db.add(row)
+    row.owner_created_at = module.created_at
     was_skipped = row.status == POOL_SKIPPED
     row.status = final_status
     row.trigger = trigger
@@ -553,6 +554,7 @@ async def _mark_noop(
 
 @dataclass
 class SupplementInfo:
+    owner_created_at: datetime
     module_id: int
     module_key: str
     module_name: str
@@ -579,6 +581,9 @@ async def apply_or_probe(
     )
     if module is None or batch is None or not module.push_unified:
         return ApplyOrProbeResult(False, "not_unified")
+    created = result_data.get("owner_created_at")
+    if created is not None and module.created_at != created:
+        return ApplyOrProbeResult(False, "owner_changed")
     if batch.status in {BATCH_PENDING, BATCH_FAILED, BATCH_NOOP} and (not module.enabled or module.load_error is not None):
         return ApplyOrProbeResult(False, "not_unified")
     if await db.scalar(
@@ -603,7 +608,7 @@ async def apply_or_probe(
         reason = "expired" if batch.status == BATCH_EXPIRED else "terminal"
         supplement = None
         if reason != "expired":
-            supplement = SupplementInfo(module.id, module.key, module.name)
+            supplement = SupplementInfo(module.created_at, module.id, module.key, module.name)
         await db.rollback()
         return ApplyOrProbeResult(False, reason, supplement)
     await _upsert_pool_result(
@@ -760,6 +765,57 @@ async def _close_old_batch(
     return {"cycle_id": cycle, "kind": kind, "skipped": skipped}
 
 
+# A restart may miss the planned wakeup. Retain a cross-midnight primary for
+# one day after its own deadline, never borrowing the new day's fallback.
+_CROSS_DAY_RECOVERY = timedelta(days=1)
+
+
+def cross_day_window(batch: PushBatch, now: datetime) -> bool:
+    trigger = batch.trigger_at
+    return (
+        batch.status == BATCH_PENDING and trigger is not None
+        and trigger.astimezone(settings.timezone_info).date().isoformat() > batch.cycle_id
+        and now < trigger + _CROSS_DAY_RECOVERY
+    )
+
+
+async def sweep_candidates(db: AsyncSession, today: str, now: datetime) -> list[PushBatch]:
+    candidates = await db.scalars(select(PushBatch).where(or_(
+        and_(PushBatch.cycle_id == today, PushBatch.status.in_((BATCH_PENDING, BATCH_FAILED))),
+        and_(PushBatch.cycle_id < today, PushBatch.status == BATCH_PENDING,
+             PushBatch.trigger_at > now - _CROSS_DAY_RECOVERY),
+    )))
+    return [b for b in candidates if b.cycle_id == today or cross_day_window(b, now)]
+
+
+async def _restore_running_deadline(db: AsyncSession, batch: PushBatch, now: datetime) -> bool:
+    """Recover an invalidated plan only for pending rows with a running occurrence."""
+    if batch.delivery_started_at is not None:
+        return False
+    day = date.fromisoformat(batch.cycle_id)
+    running = await db.execute(
+        select(ModuleSchedule.scheduled_at, Module)
+        .join(Module, Module.id == ModuleSchedule.module_id)
+        .join(PushPool, PushPool.module_id == Module.id)
+        .where(ModuleSchedule.period_start == day, ModuleSchedule.status == SCHEDULE_RUNNING,
+               PushPool.cycle_id == batch.cycle_id, PushPool.group_id.is_(None),
+               PushPool.status == POOL_PENDING)
+    )
+    jobs = [(at, [module]) for at, module in running if at.astimezone(settings.timezone_info).date() == day]
+    if not jobs:
+        return False
+    # The configured cutoff lies in the original business day. Only an actual
+    # execution budget extending beyond midnight can keep this batch open.
+    day_start = datetime.combine(day, datetime.min.time(), tzinfo=settings.timezone_info)
+    deadline = max(await _execution_deadlines(db, jobs, day_start))
+    if deadline.astimezone(settings.timezone_info).date() <= day or now >= deadline + _CROSS_DAY_RECOVERY:
+        return False
+    batch.trigger_at = deadline
+    batch.timeout_at = None
+    await db.commit()
+    return True
+
+
 async def _cleanup_old_batches(today: str, status: str) -> list[dict[str, object]]:
     async with SessionLocal() as db:
         cycles = list(await db.scalars(select(PushBatch.cycle_id).where(
@@ -774,7 +830,10 @@ async def _cleanup_old_batches(today: str, status: str) -> list[dict[str, object
             ))
             if batch is None or await has_running_group(db, cycle):
                 continue
-            if has_active_delivery(batch, utcnow()):
+            now = utcnow()
+            if has_active_delivery(batch, now) or cross_day_window(batch, now):
+                continue
+            if status == BATCH_PENDING and await _restore_running_deadline(db, batch, now):
                 continue
             events.append(await _close_old_batch(db, batch))
     return events
@@ -783,22 +842,17 @@ async def _cleanup_old_batches(today: str, status: str) -> list[dict[str, object
 async def get_due_and_expire_batches(
     *, expired_events: list[dict[str, object]] | None = None,
 ) -> list[tuple[PushBatch, bool]]:
-    """Terminalize old FAILED batches and return current candidates."""
+    """Retain due cross-day primaries alongside the current business day."""
     today = cycle_id_for()
     expired = await _cleanup_old_batches(today, BATCH_FAILED)
     if expired_events is not None:
         expired_events.extend(expired)
     async with SessionLocal() as db:
-        batches = list(
-            (
-                await db.execute(
-                    select(PushBatch).where(
-                        PushBatch.cycle_id == today,
-                        PushBatch.status.in_((BATCH_PENDING, BATCH_FAILED)),
-                    )
-                )
-            ).scalars()
-        )
+        now = utcnow()
+        batches = [b for b in await sweep_candidates(db, today, now)
+                   if b.cycle_id == today or (b.trigger_at is not None and b.trigger_at <= now)]
+        if not batches:
+            return []
         candidate_ids = [batch.cycle_id for batch in batches]
         executing = set(
             (

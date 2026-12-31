@@ -14,6 +14,7 @@ from ..database import SessionLocal
 from ..models import Module, User
 from ..module_loader import SyncResult, sync_modules
 from ..security import hash_password, verify_password
+from .module_deletion import recover_module_deletions
 from .module_installation import recover_module_uploads
 
 logger = logging.getLogger(__name__)
@@ -73,7 +74,8 @@ async def load_all_modules() -> list[Module]:
 async def initialize_modules() -> SyncResult:
     async with SessionLocal() as db:
         try:
+            await recover_module_deletions(db)
             await recover_module_uploads(db)
         except Exception as exc:
-            raise ModuleRecoveryError("无法恢复模块安装，已保留暂存目录，请修复后重启") from exc
+            raise ModuleRecoveryError("无法恢复模块安装或删除，已保留暂存目录，请修复后重启") from exc
         return await sync_modules(db)

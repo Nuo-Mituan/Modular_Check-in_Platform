@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import datetime
 
 from sqlalchemy import inspect, select
@@ -249,6 +250,75 @@ async def _reserve_execution_ids(connection: AsyncConnection) -> None:
         await _advance_execution_sequence(connection, highest)
 
 
+async def _reserve_owner_ids(connection: AsyncConnection, table: str) -> None:
+    """Preserve legacy columns, constraints, indexes and triggers during the PK upgrade."""
+    ddl = (await connection.exec_driver_sql(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    )).scalar_one()
+    if "AUTOINCREMENT" not in ddl.upper():
+        # SQLite has no ALTER COLUMN for an INTEGER PRIMARY KEY. Change only
+        # that declaration, leaving any local extensions to the table intact.
+        ddl = re.sub(r',\s*PRIMARY\s+KEY\s*\(\s*"?id"?\s*\)', "", ddl, count=1, flags=re.I)
+        ddl, changed = re.subn(
+            r'([,(]\s*"?id"?\s+INTEGER)(?:\s+NOT NULL)?(?:\s+PRIMARY KEY)?(?=\s*[,)])',
+            r'\1 NOT NULL PRIMARY KEY AUTOINCREMENT', ddl, count=1, flags=re.I,
+        )
+        if not changed:
+            raise RuntimeError(f"无法识别 {table} 的旧主键，已停止迁移")
+        extras = (await connection.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE tbl_name=? "
+            "AND type IN ('index','trigger') AND sql IS NOT NULL", (table,)
+        )).scalars().all()
+        await connection.exec_driver_sql(f"ALTER TABLE {table} RENAME TO {table}_old_ids")
+        await connection.exec_driver_sql(ddl)
+        await connection.exec_driver_sql(f"INSERT INTO {table} SELECT * FROM {table}_old_ids")
+        await connection.exec_driver_sql(f"DROP TABLE {table}_old_ids")
+        for sql in extras:
+            await connection.exec_driver_sql(sql)
+
+    # A deleted owner can still be referenced by a historical receipt.
+    ref = "module_id" if table == "modules" else "supplement_group_id"
+    columns = await connection.exec_driver_sql("PRAGMA table_info(push_records)")
+    if ref in {row[1] for row in columns}:
+        upper = (await connection.exec_driver_sql(f"SELECT MAX({ref}) FROM push_records")).scalar()
+        if upper:
+            await connection.exec_driver_sql(
+                "INSERT INTO sqlite_sequence(name,seq) SELECT ?,? WHERE NOT EXISTS "
+                "(SELECT 1 FROM sqlite_sequence WHERE name=?)", (table, upper, table)
+            )
+            await connection.exec_driver_sql(
+                "UPDATE sqlite_sequence SET seq=? WHERE name=? AND seq<?", (upper, table, upper)
+            )
+
+
+async def _migrate_owner_ids(connection: AsyncConnection) -> None:
+    # Only this migration connection suspends FKs. No other writer can
+    # interleave during the swap. Keep references pointing at the final names.
+    await connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+    await connection.exec_driver_sql("PRAGMA legacy_alter_table=ON")
+    try:
+        await connection.exec_driver_sql("BEGIN IMMEDIATE")
+        try:
+            for table in ("modules", "module_groups"):
+                await _reserve_owner_ids(connection, table)
+            removed = await connection.exec_driver_sql(
+                "DELETE FROM module_schedules WHERE NOT EXISTS "
+                "(SELECT 1 FROM modules WHERE modules.id=module_schedules.module_id)"
+            )
+            if removed.rowcount:
+                logger.warning("迁移已清理 %s 条无所属模块的计划", removed.rowcount)
+            problems = (await connection.exec_driver_sql("PRAGMA foreign_key_check")).fetchmany(3)
+            if problems:
+                raise RuntimeError(f"数据库存在未解决的外键冲突：{problems}")
+            await connection.exec_driver_sql("COMMIT")
+        except BaseException:
+            await connection.exec_driver_sql("ROLLBACK")
+            raise
+    finally:
+        await connection.exec_driver_sql("PRAGMA legacy_alter_table=OFF")
+        await connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+
+
 async def _run_sqlite_td19(connection: AsyncConnection) -> None:
     """Run TD-19 rebuild with PRAGMA toggled outside the SQLite transaction."""
     await connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
@@ -294,6 +364,7 @@ async def migrate_schema() -> None:
         # PRAGMA foreign_keys is a no-op inside a transaction.
         async with engine.connect() as connection:
             connection = await connection.execution_options(isolation_level="AUTOCOMMIT")
+            await _migrate_owner_ids(connection)
             await _run_sqlite_td19(connection)
     else:
         async with engine.begin() as connection:
@@ -319,14 +390,18 @@ async def migrate_schema() -> None:
 def _add_supplement_columns(connection: Connection) -> None:
     """Keep historical channels intact. Never infer a destination from current settings."""
     inspector = inspect(connection)
+    timestamp = "TIMESTAMP WITHOUT TIME ZONE" if connection.dialect.name == "postgresql" else "DATETIME"
+    if inspector.has_table("push_pool") and not any(
+        c["name"] == "owner_created_at" for c in inspector.get_columns("push_pool")
+    ):
+        connection.exec_driver_sql(f"ALTER TABLE push_pool ADD COLUMN owner_created_at {timestamp}")
     if not inspector.has_table("push_records"):
         return
     existing = {column["name"] for column in inspector.get_columns("push_records")}
-    timestamp = "TIMESTAMP WITHOUT TIME ZONE" if connection.dialect.name == "postgresql" else "DATETIME"
     columns = {
         "config_revision": "VARCHAR(64)", "supplement_group_id": "INTEGER",
         "supplement_pool_id": "INTEGER", "claim_token": "VARCHAR(64)",
-        "claimed_at": timestamp, "next_attempt_at": timestamp,
+        "claimed_at": timestamp, "next_attempt_at": timestamp, "owner_created_at": timestamp,
     }
     for name, ddl in columns.items():
         if name not in existing:

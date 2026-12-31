@@ -56,3 +56,62 @@ it.each([true, false])('distinguishes saved settings from a pending refresh (%s)
     expect(ElMessage.warning).not.toHaveBeenCalled()
   }
 })
+
+
+function openPage() {
+  const slots = { template: '<section><slot /></section>' }
+  wrapper = mount(PushCenterView, {
+    global: {
+      stubs: {
+        RouterLink: true, ElTabs: slots, ElTabPane: slots, ElTable: true,
+        ElSelect: true, ElPagination: true, ElTimePicker: true,
+      },
+    },
+  })
+  return wrapper.getComponent(UnifiedTimeoutSettings)
+}
+
+it('首次载入未完成或失败时不能提交默认时间，重新读取后可编辑', async () => {
+  const first = Promise.withResolvers()
+  pushApi.getUnifiedSettings.mockReturnValueOnce(first.promise)
+  const control = openPage()
+  expect(control.getComponent({ name: 'ElSwitch' }).props('disabled')).toBe(true)
+  expect(control.getComponent({ name: 'ElTimePicker' }).props('disabled')).toBe(true)
+  control.vm.$emit('save', { enabled: true })
+  expect(pushApi.updateUnifiedSettings).not.toHaveBeenCalled()
+  first.reject(new Error('read error'))
+  await flushPromises()
+  expect(control.props('disabled')).toBe(true)
+  await wrapper.vm.loadAll()
+  expect(control.props('disabled')).toBe(false)
+})
+
+it('旧查询晚于保存返回，切换标签不会回退新设置', async () => {
+  const control = openPage()
+  await flushPromises()
+  const old = Promise.withResolvers()
+  pushApi.getUnifiedSettings.mockReturnValueOnce(old.promise)
+  wrapper.vm.handleTab()
+  pushApi.updateUnifiedSettings.mockResolvedValueOnce({ timeout_enabled: true, timeout_time: '22:00' })
+  control.vm.$emit('save', { enabled: true, time: '22:00' })
+  await flushPromises()
+  old.resolve({ timeout_enabled: false, timeout_time: '23:30' })
+  await flushPromises()
+  expect(control.props()).toMatchObject({ enabled: true, time: '22:00', saving: false })
+})
+
+it('保存中刷新标签不覆盖写入，重复保存仅提交一次', async () => {
+  const control = openPage()
+  await flushPromises()
+  const saving = Promise.withResolvers()
+  pushApi.updateUnifiedSettings.mockReturnValueOnce(saving.promise)
+  control.vm.$emit('save', { enabled: true, time: '22:00' })
+  control.vm.$emit('save', { enabled: false, time: '23:30' })
+  wrapper.vm.handleTab()
+  await flushPromises()
+  expect(pushApi.updateUnifiedSettings).toHaveBeenCalledOnce()
+  expect(pushApi.getUnifiedSettings).toHaveBeenCalledOnce()
+  saving.resolve({ timeout_enabled: true, timeout_time: '22:00' })
+  await flushPromises()
+  expect(control.props()).toMatchObject({ enabled: true, time: '22:00', saving: false })
+})

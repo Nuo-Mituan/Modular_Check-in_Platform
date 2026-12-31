@@ -49,6 +49,12 @@ async def sessions(tmp_path, monkeypatch) -> AsyncIterator[async_sessionmaker[As
         await engine.dispose()
 
 
+def _reconcile_mock() -> AsyncMock:
+    mock = modules.scheduler_service.reconcile
+    assert isinstance(mock, AsyncMock)
+    return mock
+
+
 def archive(filename: str = "physical.zip", prefix: str = "", **config) -> UploadFile:
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as out:
@@ -137,7 +143,7 @@ async def test_first_install_publishes_once(sessions, monkeypatch, rebuild, pref
         assert response.module.key == response.module.physical_directory == "physical"
         assert not response.module.enabled
     assert published == ["physical"]
-    modules.scheduler_service.reconcile.assert_awaited_once()
+    _reconcile_mock().assert_awaited_once()
     await assert_installation(sessions, "updated")
 
 
@@ -360,7 +366,7 @@ async def test_target_scan_errors_abort_before_commit(sessions, monkeypatch, reb
         with pytest.raises(HTTPException) as caught:
             await install(original, archive(), "oldAPI")
         assert caught.value.status_code == 400 and "invalid upload target" in caught.value.detail
-    modules.scheduler_service.reconcile.assert_not_awaited()
+    _reconcile_mock().assert_not_awaited()
     await assert_installation(sessions, "original")
 
 
@@ -394,8 +400,8 @@ async def test_validation_checks_target_before_any_commit(sessions, monkeypatch,
     await existing(sessions, "oldAPI")
     mark_missing = loader._mark_missing_modules
 
-    async def change_result(db, seen, result):
-        await mark_missing(db, seen, result)
+    def change_result(index, seen, result):
+        mark_missing(index, seen, result)
         (target,) = result.modules
         if issue == "physical_error":
             result.invalid.append(("physical", "physical directory failed"))
@@ -416,7 +422,7 @@ async def test_validation_checks_target_before_any_commit(sessions, monkeypatch,
             await install(db, archive(), "oldAPI")
         assert caught.value.status_code == (409 if issue == "new_identity" else 400)
         commit.assert_not_called()
-    modules.scheduler_service.reconcile.assert_not_called()
+    _reconcile_mock().assert_not_called()
     await assert_installation(sessions, "original")
 
 
@@ -479,13 +485,14 @@ async def test_post_commit_failure_retries_without_republishing(
                 db, "refresh", AsyncMock(side_effect=RuntimeError("refresh failed"))
             )
         else:
-            modules.scheduler_service.reconcile.side_effect = [
+            _reconcile_mock().side_effect = [
                 RuntimeError("reconcile failed"),
                 None,
             ]
         response = await install(db, archive())
         assert response.module.name == "updated"
     assert len(replacements) == 1
+    assert isinstance(modules.refresh_after_schedule_change, AsyncMock)
     modules.refresh_after_schedule_change.assert_awaited_once()
     await assert_installation(sessions, "updated")
 
@@ -572,7 +579,7 @@ async def test_cancel_waits_for_inflight_worker_or_commit(sessions, monkeypatch,
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 5)
     committed = stage in {"committing", "committed", "lost_ack"}
-    assert modules.scheduler_service.reconcile.await_count == int(committed)
+    assert _reconcile_mock().await_count == int(committed)
     await assert_installation(sessions, "updated" if committed else "original")
 
 
@@ -651,7 +658,7 @@ async def test_recheck_mapping_after_extraction(sessions, monkeypatch, change) -
 
     monkeypatch.setattr(module_upload, "_validate_extracted_module", after_extract)
     monkeypatch.setattr(modules, "reconcile_unified_after_module_delete", AsyncMock())
-    modules.scheduler_service.unschedule_module = Mock()
+    monkeypatch.setattr(modules.scheduler_service, "unschedule_module", Mock(), raising=False)
     async with sessions() as db:
         task = asyncio.create_task(install(db, archive(), owner.key))
         try:
@@ -713,3 +720,18 @@ async def test_filesystem_only_upload_cancellation_restores_previous_tree(
     finally:
         await upload.close()
     await assert_installation(sessions, "original")
+
+
+async def test_overwrite_rejected_during_execution(sessions) -> None:
+    from app.services import execution
+
+    owner = await existing(sessions)
+    async with execution.module_operation_guard(owner.id, busy_message="running"):
+        async with sessions() as db:
+            with pytest.raises(HTTPException) as exc:
+                await install(db, archive())
+            assert exc.value.status_code == 409
+        await assert_installation(sessions, "original")
+    async with sessions() as db:
+        await install(db, archive())
+    await assert_installation(sessions, "updated")

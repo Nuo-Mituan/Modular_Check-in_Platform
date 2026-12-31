@@ -64,7 +64,7 @@ async def test_start_resume_and_poll_while_members_run_without_request_session(a
     order = []
 
     async def member(module_id, **options):
-        assert options == {"suppress_push": True, "trigger": "manual"}
+        assert options == {"suppress_push": True, "trigger": "manual", "cycle_id": None}
         order.append(module_id)
         if module_id == 2:
             waiting.set()

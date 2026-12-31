@@ -160,8 +160,11 @@ def is_module_running(module_id: int) -> bool:
     return bool(lock and lock.locked())
 
 
+_active_runs: set[int] = set()
+
+
 def running_module_count() -> int:
-    return sum(1 for lock in _module_locks.values() if lock.locked())
+    return len(_active_runs)
 
 
 def active_task_count() -> int:
@@ -174,7 +177,14 @@ async def shutdown_background_tasks(timeout: float = 5.0) -> None:
         return
     for task in tasks:
         task.cancel()
-    await asyncio.wait(tasks, timeout=timeout)
+    _, pending = await asyncio.wait(tasks, timeout=timeout)
+    if pending:
+        logger.warning("后台执行未在 %.1f 秒内退出，重新取消 %d 项", timeout, len(pending))
+        for task in pending:
+            task.cancel()
+        _, remaining = await asyncio.wait(pending, timeout=min(1.0, timeout))
+        if remaining:
+            logger.error("后台执行仍未停止：%s", [task.get_name() for task in remaining])
 
 
 def track_background_task(task: asyncio.Task, lock: asyncio.Lock) -> None:
@@ -248,13 +258,19 @@ class _StartedExecution:
     retry: RetryAttempt | None
     taken: bool = False
 
-    async def run(self, *, suppress_push: bool = False) -> CommittedExecution:
+    async def run(
+        self, *, suppress_push: bool = False, cycle_id: str | None = None,
+    ) -> CommittedExecution:
         self.taken = True
-        return await _execute(
-            self.module_id, self.log_id, self.started_at, self.trigger, self.identity.key,
-            suppress_push=suppress_push or bool(self.retry and not self.retry.notify),
-            retry=self.retry,
-        )
+        _active_runs.add(self.module_id)
+        try:
+            return await _execute(
+                self.module_id, self.log_id, self.started_at, self.trigger, self.identity.key,
+                suppress_push=suppress_push or bool(self.retry and not self.retry.notify),
+                retry=self.retry, cycle_id=cycle_id,
+            )
+        finally:
+            _active_runs.discard(self.module_id)
 
     async def recover(self) -> None:
         if not self.taken:
@@ -395,12 +411,16 @@ async def run_scheduled(
 async def run_scheduled_result(
     module_id: int, *, suppress_push: bool = False, timeout_retry: bool = False,
     trigger: str = TRIGGER_SCHEDULE, plan: ScheduleIdentity | None = None,
+    cycle_id: str | None = None,
 ) -> CommittedExecution | None:
     """Return only a confirmed outcome. History may be purged immediately after commit."""
     if not timeout_retry:
         if trigger not in {TRIGGER_MANUAL, TRIGGER_SCHEDULE}:
             raise ExecutionRejectedError("无效的执行来源")
-        return await _run_scheduled(module_id, suppress_push, trigger=trigger, plan=plan)
+        return await _run_scheduled(
+            module_id, suppress_push, trigger=trigger, plan=plan,
+            cycle_id=plan.period_start.isoformat() if plan else cycle_id,
+        )
 
     from .module_groups import (
         GroupExecutionBusyError,
@@ -423,7 +443,7 @@ async def run_scheduled_result(
 
 
 async def _run_scheduled(
-    module_id: int, suppress_push: bool, *, trigger: str,
+    module_id: int, suppress_push: bool, *, trigger: str, cycle_id: str | None = None,
     plan: ScheduleIdentity | None = None,
     retry_target: tuple[ModuleIdentity | None, int | None] | None = None,
 ) -> CommittedExecution | None:
@@ -435,7 +455,7 @@ async def _run_scheduled(
         launch = await _start_attempt(module_id, trigger, plan=plan, retry_target=retry_target)
         if launch is None:
             return None
-        return await launch.run(suppress_push=suppress_push)
+        return await launch.run(suppress_push=suppress_push, cycle_id=cycle_id)
 
 @dataclass
 class _SyncWorker:
@@ -985,6 +1005,7 @@ async def _record_unified_completion(
             trigger=trigger,
             cycle_id=cycle_id,
             defer_early=retry_pending or trigger == TRIGGER_RETRY,
+            owner_created_at=module.created_at,
         )
     except Exception:
         logger.exception("写入统一推送池失败（模块 %s）", module_id)
@@ -1095,10 +1116,10 @@ async def _complete_attempt(
     suppress_push: bool,
     retry: RetryAttempt | None,
     *,
-    module_key: str,
+    module_key: str, cycle_id: str | None = None,
 ) -> bool:
     finished_at = utcnow()
-    cycle_id = retry.cycle_id if retry else started_at.astimezone(settings.timezone_info).date().isoformat()
+    cycle_id = retry.cycle_id if retry else cycle_id or started_at.astimezone(settings.timezone_info).date().isoformat()
     cancelled = outcome.cancelled
     try:
         due = await _finalize(
@@ -1112,6 +1133,7 @@ async def _complete_attempt(
             outcome=outcome,
             retry=retry,
             notify=not suppress_push and trigger != TRIGGER_MANUAL,
+            cycle_id=cycle_id,
             expected_key=module_key,
             expected_start=started_at,
         )
@@ -1127,6 +1149,7 @@ async def _complete_attempt(
         if isinstance(exc, asyncio.CancelledError) or cancelled:
             raise asyncio.CancelledError from exc
         raise ExecutionError("执行结果提交未确认") from exc
+    _active_runs.discard(module_id)
     if due is not None:
         _register_retry(module_id, due)
         capture.writeline(f"下次超时重试：{due.astimezone(settings.timezone_info):%Y-%m-%d %H:%M:%S}")
@@ -1159,6 +1182,7 @@ async def _execute(
     *,
     suppress_push: bool = False,
     retry: RetryAttempt | None = None,
+    cycle_id: str | None = None,
 ) -> CommittedExecution:
     capture = OutputCapture(hub, log_id, settings.log_max_chars, module_key)
     started_perf = time.perf_counter()
@@ -1180,7 +1204,7 @@ async def _execute(
         )
         cancelled = await _complete_attempt(
             module_id, log_id, started_at, trigger, outcome, capture, duration_ms,
-            suppress_push, retry, module_key=module_key,
+            suppress_push, retry, module_key=module_key, cycle_id=cycle_id,
         )
     if cancelled:
         raise asyncio.CancelledError
@@ -1211,6 +1235,7 @@ async def _finalize(
     outcome: ExecutionOutcome | None = None,
     retry: RetryAttempt | None = None,
     notify: bool = False,
+    cycle_id: str | None = None,
     expected_key: str | None = None,
     expected_start: datetime | None = None,
 ) -> datetime | None:
@@ -1258,7 +1283,7 @@ async def _finalize(
                 due = await store_next_retry(
                     db, module, log, finished_at,
                     [item.for_retry() for item in outcome.account_results],
-                    attempt=retry, notify=notify,
+                    attempt=retry, notify=notify, cycle_id=cycle_id,
                 )
         await db.commit()
         return due

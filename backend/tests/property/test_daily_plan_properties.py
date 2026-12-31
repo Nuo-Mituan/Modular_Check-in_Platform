@@ -61,3 +61,38 @@ def test_wait_only_for_plannable_groups(second, fixed, day_delta, due):
     assert push_state._awaiting_plan(group, day, now) == (
         due and day_delta == 0 and (second <= 300 if fixed else second < 0)
     )
+
+
+@given(lead=st.integers(0, 86400), offset=st.integers(-3600, 120))
+@pytest.mark.property
+def test_lead_fallback_never_precedes_start(lead, offset):
+    """ADR-INVARIANT: schedule-planning-window"""
+    from app.scheduling import random_scheduled_at
+    from unittest.mock import patch
+
+    start = datetime(2028, 2, 29, 8, tzinfo=config.timezone_info)
+    now = start + timedelta(seconds=offset)
+    with patch("random.SystemRandom.randint", return_value=0):
+        chosen = random_scheduled_at(start.date(), "08:00", "08:01", config.timezone_info,
+                                     now=now, min_lead_seconds=lead)
+    if chosen is not None:
+        assert start <= chosen <= start + timedelta(minutes=1)
+        assert chosen >= now
+    if offset < 0:
+        assert chosen is not None
+
+
+@given(lag=st.integers(-1, 86401), offset=st.integers(-1, 86400))
+@pytest.mark.property
+def test_cross_day_recovery_has_a_limit(lag, offset):
+    """ADR-INVARIANT: push-daily-plan-readiness"""
+    from app.models import PushBatch
+
+    midnight = datetime(2026, 5, 8, tzinfo=config.timezone_info)
+    trigger = midnight + timedelta(seconds=offset)
+    batch = PushBatch(cycle_id="2026-05-07", status="pending", trigger_at=trigger)
+    assert push_state.cross_day_window(batch, trigger + timedelta(seconds=lag)) == (
+        offset >= 0 and lag < 86400
+    )
+    batch.status = "sent"
+    assert not push_state.cross_day_window(batch, trigger)

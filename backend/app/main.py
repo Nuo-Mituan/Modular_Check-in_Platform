@@ -8,7 +8,8 @@ import socket
 import re
 import time
 from threading import Lock
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -17,8 +18,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.staticfiles import StaticFiles
 
+from .async_utils import finish_before_cancel
 from .config import settings
-from .module_loader import DatabaseUnavailableError, flush_decay_state_on_shutdown
+from .module_loader import DatabaseUnavailableError, flush_decay_state_on_shutdown, restore_decay_state
 from .core.metrics import register_provider
 from .database import SessionLocal, dispose_db, init_db
 from sqlalchemy import inspect, text
@@ -82,16 +84,63 @@ async def patch_schema() -> None:
         await conn.run_sync(_patch)
 
 
+async def _release(name: str, close: Callable[[], Awaitable[object]], timeout: float) -> None:
+    try:
+        async with asyncio.timeout(timeout):
+            await close()
+    except (Exception, asyncio.CancelledError):
+        logger.exception("释放%s失败，继续清理其余资源", name)
+
+
+async def _close_ring() -> None:
+    if ring_log.writer_started:
+        await asyncio.to_thread(ring_log.close)
+
+
+async def _close_streams() -> None:
+    hub.close_all()
+
+
+async def _stop_scheduler() -> None:
+    jobs = scheduler_service.shutdown()
+    # AsyncIOScheduler cancels its jobs on the next loop iteration. Wait for
+    # their finally blocks before closing streams, the writer or the database.
+    await asyncio.sleep(0)
+    if jobs:
+        _, pending = await asyncio.wait(jobs, timeout=5)
+        for task in pending:
+            task.cancel()
+        if pending:
+            _, remaining = await asyncio.wait(pending, timeout=1)
+            if remaining:
+                logger.error("调度任务未及时退出：%s", remaining)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    resources = AsyncExitStack()
+    try:
+        await _startup(resources)
+        yield
+    finally:
+        # Startup and shutdown share the same rollback sequence. Repeated
+        # cancellation must not interrupt the stack between two callbacks.
+        await finish_before_cancel(resources.aclose())
+        logger.info("服务已关闭")
+
+
+async def _startup(resources: AsyncExitStack) -> None:
     install_redaction()
-    hub.bind_loop()
     if not settings.cookie_secure:
         logger.info("当前为内网 HTTP 模式，登录 Cookie 未启用 Secure")
 
+    resources.push_async_callback(_release, "数据库", dispose_db, 10)
+    # init_db starts the writer internally, including on a lost acknowledgement.
+    resources.push_async_callback(_release, "环形日志", _close_ring, 12)
     await init_db()
     await patch_schema()
-    ring_log.initialize()
+    await restore_decay_state()
+    resources.push_async_callback(_release, "锁竞争指标", lambda: asyncio.to_thread(flush_decay_state_on_shutdown), 3)
     # Install the unified stdout/app-log router only after the ring store has
     # opened its tables.  Every logging handler and print() now has one path.
     install_stdout_router()
@@ -114,8 +163,6 @@ async def lifespan(app: FastAPI):
             logger.warning("模块 %s 异常：%s", key, error)
     except ModuleRecoveryError:
         # Never schedule an enabled row against a potentially uncommitted directory.
-        await asyncio.to_thread(ring_log.close)
-        await dispose_db()
         raise
     except Exception:
         logger.exception("启动时同步模块失败，仍继续启动服务；可在网页端重新扫描")
@@ -133,16 +180,17 @@ async def lifespan(app: FastAPI):
     # A due job must not see yesterday's expectations while today's module and
     # group plans are still being recovered. Queue jobs but delay dispatch.
     all_modules = await load_all_modules()
+    resources.push_async_callback(_release, "图标解码池", lambda: asyncio.to_thread(modules.shutdown_icon_decode_pool), 6)
+    hub.bind_loop()
+    resources.push_async_callback(_release, "日志订阅", _close_streams, 2)
+    resources.push_async_callback(_release, "后台执行", shutdown_background_tasks, 7)
+    resources.push_async_callback(_release, "调度器", _stop_scheduler, 7)
     scheduler_service.start(paused=True)
-    try:
-        await scheduler_service.reconcile_groups()
-        scheduled_count = await scheduler_service.reconcile(all_modules)
-        await refresh_after_schedule_change()
-        if scheduler_service.scheduler is not None:
-            scheduler_service.scheduler.resume()
-    except BaseException:
-        scheduler_service.shutdown()
-        raise
+    await scheduler_service.reconcile_groups()
+    scheduled_count = await scheduler_service.reconcile(all_modules)
+    await refresh_after_schedule_change()
+    if scheduler_service.scheduler is not None:
+        scheduler_service.scheduler.resume()
     logger.info(
         "%s v%s 启动完成 | 模块 %s | 已排程 %s | 时区 %s",
         settings.app_name,
@@ -156,17 +204,6 @@ async def lifespan(app: FastAPI):
             "默认管理员账号 %s 已就绪，请登录后立即在「用户设置」中修改账号凭据",
             settings.admin_user,
         )
-    try:
-        yield
-    finally:
-        modules.shutdown_icon_decode_pool()
-        flush_decay_state_on_shutdown()
-        scheduler_service.shutdown()
-        await shutdown_background_tasks()
-        hub.close_all()
-        ring_log.close()
-        await dispose_db()
-        logger.info("服务已关闭")
 
 
 app = FastAPI(

@@ -177,7 +177,9 @@ it.each(destructiveActions)('%s 已发出的请求迟到时不刷新新模块或
   vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm')
   await open()
   await flushPromises()
-  expect(api).toHaveBeenCalledExactlyOnceWith(1)
+  if (api === modulesApi.remove) {
+    expect(api).toHaveBeenCalledExactlyOnceWith(1, { key: 'm1', created_at: detail(1).created_at })
+  } else expect(api).toHaveBeenCalledExactlyOnceWith(1)
   await visit(2)
   const calls = logsApi.list.mock.calls.length
   response.resolve({ message: '旧操作已完成' })
@@ -205,7 +207,9 @@ it.each(destructiveActions)('%s 只在原页面确认时执行一次', async (_,
   dialog.querySelector('.el-message-box__btns button:last-child').click()
   await vi.waitFor(() => expect(dialog.isConnected).toBe(false))
   await flushPromises()
-  expect(api).toHaveBeenCalledExactlyOnceWith(1)
+  if (api === modulesApi.remove) {
+    expect(api).toHaveBeenCalledExactlyOnceWith(1, { key: 'm1', created_at: detail(1).created_at })
+  } else expect(api).toHaveBeenCalledExactlyOnceWith(1)
   if (api === modulesApi.remove) expect(router.currentRoute.value.path).toBe('/modules')
   else {
     expect(logsApi.list).toHaveBeenCalledTimes(2)
@@ -577,4 +581,52 @@ it.each(pageActions)('%s 请求未成功时仍采纳此前发出的执行终态�
   await flushPromises()
   expect(wrapper.get('.schedule-pill').text()).toBe('已执行')
   expect(ElMessage.success).not.toHaveBeenCalled()
+})
+
+
+it.each(['保存', '暂停', '重生成'])('%s 迟到时保留已确认的最新执行终态和后续草稿', async action => {
+  const started = '2026-05-10T08:00:00Z'
+  await openPage({ last_status: 'running', last_run_at: started })
+  await start()
+  const saved = Promise.withResolvers()
+  const stale = detail(1, {
+    last_status: 'running', last_message: '旧摘要', last_run_at: started,
+    enabled: action !== '暂停', schedule_status: action === '暂停' ? 'cancelled' : 'pending',
+  })
+  if (action === '保存') {
+    modulesApi.update.mockReturnValueOnce(saved.promise)
+    await saveDraft()
+  } else {
+    const [, api, selector] = pageActions.find(([name]) => name === action)
+    api.mockReturnValueOnce(saved.promise)
+    await wrapper.get(selector).trigger('click')
+  }
+  modulesApi.get.mockResolvedValueOnce(detail(1, {
+    last_status: 'success', last_message: '已完成', last_run_at: started, schedule_status: 'executed',
+  }))
+  finish()
+  await flushPromises()
+  await field().setValue('继续输入')
+  saved.resolve(action === '重生成' ? { module: stale } : stale)
+  await flushPromises()
+  const current = wrapper.getComponent(ModuleDetailView).vm.$.setupState.module
+  expect(current).toMatchObject({ last_status: 'success', last_message: '已完成', schedule_status: stale.schedule_status })
+  expect(field().element.value).toBe('继续输入')
+})
+
+it('终态查询迟到仍合并执行字段，暂停与计划不回退', async () => {
+  await openPage({ last_status: 'running' })
+  await start()
+  const finished = Promise.withResolvers()
+  modulesApi.get.mockReturnValueOnce(finished.promise)
+  finish()
+  await flushPromises()
+  modulesApi.toggle.mockResolvedValueOnce(detail(1, { enabled: false, schedule_status: 'cancelled', last_status: 'running' }))
+  await wrapper.get('.toggle-block .el-switch').trigger('click')
+  await flushPromises()
+  finished.resolve(detail(1, { enabled: true, schedule_status: 'executed', last_status: 'success', last_message: 'ok' }))
+  await flushPromises()
+  expect(wrapper.getComponent(ModuleDetailView).vm.$.setupState.module).toMatchObject({
+    enabled: false, schedule_status: 'cancelled', last_status: 'success', last_message: 'ok',
+  })
 })

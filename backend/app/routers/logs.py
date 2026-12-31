@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -295,11 +295,23 @@ class _LogStreamResponse(StreamingResponse):
 
 
 @router.get("/{log_id}/stream", summary="实时日志流（SSE，支持 last_seq 断点续读）")
-async def stream_log(
+async def _authenticated_stream(
     log_id: int,
     request: Request,
+    response: Response,
     last_seq: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
 ) -> StreamingResponse:
+    # This is the router auth dependency's cached session. Renewal has already
+    # committed, so release it before even the first short snapshot read.
+    await db.close()
+    stream = await stream_log(log_id, request, last_seq)
+    # FastAPI does not merge dependency cookies into a custom Response.
+    stream.raw_headers.extend((key, value) for key, value in response.raw_headers if key == b"set-cookie")
+    return stream
+
+
+async def stream_log(log_id: int, request: Request, last_seq: int = 0) -> StreamingResponse:
     resume = _resume_cursor(request, last_seq)
     snapshot = await _load_snapshot(log_id)
     if snapshot is None:

@@ -144,3 +144,27 @@ def test_stream_replay(capacity: int, gaps: list[int], resume: int, replay: int)
         assert hub.active_streams() == 0
 
     asyncio.run(check())
+
+
+@settings(max_examples=30, deadline=None)
+@given(chunks=st.lists(st.text(alphabet="abc", min_size=1, max_size=20), min_size=1, max_size=14),
+       cap=st.integers(0, 95), gap=st.integers(1, 5))
+@pytest.mark.property
+def test_capture_publishes_in_ring_order(chunks, cap, gap):
+    """ADR-INVARIANT: execution-stream-replay"""
+    from unittest.mock import Mock
+    from app.services.capture import OutputCapture
+
+    published = Mock()
+    capture = OutputCapture(published, 1, max_chars=cap)
+    with patch("app.services.capture.ring_log.append_execution",
+               side_effect=range(gap, 1000, gap)) as append:
+        for text in chunks:
+            capture.write(text)
+    parts = [c.kwargs["text"] for c in append.call_args_list]
+    assert "".join(parts) == capture.getvalue()
+    assert all(c.kwargs["block"] is False for c in append.call_args_list)
+    assert [c.args for c in published.publish.call_args_list] == [
+        (1, text, gap * i) for i, text in enumerate(parts, 1)
+    ]
+    assert capture.last_seq == gap * len(parts)

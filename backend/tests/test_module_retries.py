@@ -770,3 +770,29 @@ async def test_restart_only_restores_unconfirmed_matching_retry(runner, monkeypa
         assert await pending(mid) is None
     assert (await history(mid))[-1].status == ("success" if case == "committed" else "failed")
     runner.notify.assert_not_awaited()
+
+
+async def test_after_midnight_member_uses_original_group_cutoff(runner, monkeypatch):
+    from app.models import ModuleGroup, ModuleGroupMember
+    from app.services import module_groups
+
+    runner.now = datetime(2026, 4, 3, 16, 0, 10, tzinfo=timezone.utc)
+    runner.run.side_effect = TimeoutError("请求超时")
+    config = {"timeout_enabled": False, "timeout_time": "23:30"}
+    monkeypatch.setattr(module_retries, "load_unified_settings", AsyncMock(return_value=config))
+    async with SessionLocal.begin() as db:
+        group = ModuleGroup(name=f"midnight-{runner.module_id}", type="execution", push_unified=True)
+        db.add(group)
+        await db.flush()
+        member = ModuleGroupMember(group_id=group.id, module_id=runner.module_id)
+        db.add(member)
+        module = await db.get(Module, runner.module_id)
+    try:
+        assert await module_groups._run_group_members([(member, module)], cycle_id="2026-04-03") == 0
+        assert runner.run.await_count == 1
+        assert await pending(module.id) is None
+        runner.notify.assert_not_awaited()
+    finally:
+        async with SessionLocal.begin() as db:
+            await db.execute(delete(ModuleGroupMember).where(ModuleGroupMember.group_id == group.id))
+            await db.execute(delete(ModuleGroup).where(ModuleGroup.id == group.id))

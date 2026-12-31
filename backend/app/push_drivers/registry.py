@@ -16,7 +16,11 @@ import zipfile
 from pathlib import Path
 
 from ..config import settings
+from ..contracts import PushSendResult
+from ..services.redaction import sensitive_values
+from .receipt import normalize_receipt
 from .base import DriverLoadError, DriverRecord, DriverValidationError
+from .builtin_specs import RESERVED_CHANNELS
 from .validation import (
     validate_driver_directory,
     validate_driver_source,
@@ -38,6 +42,8 @@ def version_sort_key(version: str) -> tuple:
 class DriverRegistry:
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        # Coordinate disk publication with the config transaction, never network I/O.
+        self.mutation_lock = asyncio.Lock()
         self._modules: dict[str, ModuleType] = {}
         self._records: dict[str, DriverRecord] = {}
         self._root = Path(__file__).resolve().parent / "custom"
@@ -155,7 +161,7 @@ class DriverRegistry:
     def list_drivers(self) -> list[dict[str, object]]:
         with self._lock:
             records = [record.public() for record in self.builtin_records()]
-            for key in sorted(self._versions_set()):
+            for key in sorted(self._versions_set() - RESERVED_CHANNELS):
                 record = self._read_record(key)
                 if record is not None:
                     records.append(record.public())
@@ -320,12 +326,25 @@ class DriverRegistry:
             logger.info("自定义推送驱动已回滚：%s -> %s", key, target)
             return record
 
-    def delete(self, key: str) -> None:
+    def delete(self, key: str) -> bool:
+        """Return False only when the driver is inactive but cleanup must be retried."""
         with self._lock:
+            if key in RESERVED_CHANNELS:
+                raise DriverValidationError("内置驱动不可删除")
+            staging = self._root / f".removed-{uuid.uuid4().hex}"
+            try:
+                os.replace(self._driver_dir(key), staging)
+            except OSError as exc:
+                raise DriverLoadError("无法移出驱动目录，驱动保持原状态") from exc
             self._modules.pop(key, None)
             self._records.pop(key, None)
-            shutil.rmtree(self._driver_dir(key), ignore_errors=True)
-            logger.info("自定义推送驱动已删除：%s", key)
+        try:
+            shutil.rmtree(staging)
+        except OSError:
+            logger.warning("驱动已卸载，暂存目录待清理：%s", staging, exc_info=True)
+            return False
+        logger.info("自定义推送驱动已删除：%s", key)
+        return True
 
     # ---------------------------------------------------------------- dispatch
     def _sender(self, key: str) -> ModuleType:
@@ -341,7 +360,7 @@ class DriverRegistry:
 
     async def send(
         self, key: str, config: dict[str, object], title: str, body: str
-    ) -> dict[str, object]:
+    ) -> PushSendResult:
         module = await asyncio.to_thread(self._sender, key)
         try:
             if inspect.iscoroutinefunction(module.send):
@@ -356,7 +375,8 @@ class DriverRegistry:
             ) from exc
         if not isinstance(result, dict):
             raise DriverLoadError("自定义驱动 send() 必须返回 dict")
-        return result
+        with sensitive_values(config.values()):
+            return normalize_receipt(key, result)
 
 
 driver_registry = DriverRegistry()

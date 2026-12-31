@@ -11,7 +11,7 @@ import { groupsApi, logsApi, modulesApi, streamExecutionLog } from '@/api'
 vi.mock('@/api', async original => ({
   ...await original(),
   groupsApi: { list: vi.fn() },
-  modulesApi: { list: vi.fn(), run: vi.fn() },
+  modulesApi: { list: vi.fn(), run: vi.fn(), toggle: vi.fn() },
   logsApi: { list: vi.fn(), get: vi.fn() },
   streamExecutionLog: vi.fn(),
 }))
@@ -219,4 +219,104 @@ it('达到轮询次数上限后只核对一次列表，不把仍在运行的任�
   expect(status(1)).toContain('执行中')
   await tick(120000)
   expect(logsApi.list).toHaveBeenCalledTimes(count)
+})
+
+
+it.each([true, false])('目录刷新与暂停交错，先返回目录 %s', async listFirst => {
+  const catalog = Promise.withResolvers()
+  const toggle = Promise.withResolvers()
+  modulesApi.list.mockReturnValueOnce(catalog.promise)
+  modulesApi.toggle.mockReturnValueOnce(toggle.promise)
+  const before = { ...item(1, 'success'), schedule_status: 'pending' }
+  const after = { ...item(1, 'running'), enabled: false, schedule_status: 'cancelled' }
+  const reading = wrapper.vm.load(true)
+  const writing = wrapper.vm.toggleModule(wrapper.vm.modules[0])
+  if (listFirst) {
+    catalog.resolve([before])
+    await reading
+    toggle.resolve(after)
+  } else {
+    toggle.resolve(after)
+    await writing
+    catalog.resolve([before])
+  }
+  await Promise.all([reading, writing])
+  expect(wrapper.vm.modules[0]).toMatchObject({ enabled: false, schedule_status: 'cancelled', last_status: 'success' })
+})
+
+it('迟到的暂停不能影响同编号新实例', async () => {
+  const pause = Promise.withResolvers()
+  modulesApi.toggle.mockReturnValueOnce(pause.promise)
+  const writing = wrapper.vm.toggleModule(wrapper.vm.modules[0])
+  server[0].created_at = '2026-04-01T00:00:00Z'
+  await wrapper.vm.load(true)
+  pause.resolve({ ...item(1), enabled: false })
+  expect(await writing).toBe(false)
+  expect(wrapper.vm.modules[0].enabled).toBe(true)
+})
+
+it.each(['success', 'failed'])('接管服务端 running，日志结束 %s 后恢复按钮，不重复轮询', async final => {
+  const started = '2026-04-01T00:00:00Z'
+  server[0] = { ...item(1, 'running'), last_run_at: started }
+  logsApi.list.mockImplementation(async () => page({ ...log(1, server[0].last_status), started_at: started }))
+  await wrapper.vm.load(true)
+  await wrapper.vm.load(true)
+  await tick()
+  expect(logsApi.list).toHaveBeenCalledOnce()
+  expect(logsApi.get).not.toHaveBeenCalled()
+  expect(button(1).element.disabled).toBe(true)
+  server[0].last_status = final
+  await tick(5000)
+  expect(wrapper.vm.modules[0].last_status).toBe(final)
+  expect(button(1).element.disabled).toBe(false)
+  await tick(60000)
+  expect(logsApi.list).toHaveBeenCalledTimes(2)
+})
+
+it('接管时忽略旧日志，记录清空后用最新模块状态收尾', async () => {
+  server[0] = { ...item(1, 'running'), last_run_at: '2026-04-02T00:00:00Z' }
+  logsApi.list.mockResolvedValueOnce(page({ ...log(1, 'failed'), started_at: '2026-04-01T00:00:00Z' }))
+    .mockResolvedValueOnce(page())
+  await wrapper.vm.load(true)
+  await tick()
+  expect(status(1)).toContain('执行中')
+  server[0].last_status = 'success'
+  await tick(5000)
+  expect(status(1)).toContain('成功')
+  expect(button(1).element.disabled).toBe(false)
+})
+
+it('接管新一次运行时取消上一轮请求，旧执行号不能结束新任务', async () => {
+  const pending = Promise.withResolvers()
+  const second = '2026-04-03T00:00:00Z'
+  server[0] = { ...item(1, 'running'), last_run_at: '2026-04-02T00:00:00Z' }
+  logsApi.list.mockReturnValueOnce(pending.promise)
+  await wrapper.vm.load(true)
+  await tick()
+  server[0].last_run_at = second
+  await wrapper.vm.load(true)
+  expect(logsApi.list.mock.calls[0][1].signal.aborted).toBe(true)
+  pending.resolve(page(log(1, 'success')))
+  await flushPromises()
+  expect(button(1).element.disabled).toBe(true)
+  server[0].last_status = 'failed'
+  logsApi.list.mockResolvedValueOnce(page({ ...log(1, 'failed'), id: 12, started_at: second }))
+  await tick()
+  expect(status(1)).toContain('失败')
+})
+
+
+it('页面接管达到上限不会在最后一次目录刷新后重建同一轮轮询', async () => {
+  const started = '2026-04-01T00:00:00Z'
+  server[0] = { ...item(1, 'running'), last_run_at: started }
+  logsApi.list.mockResolvedValue(page({ ...log(1, 'running'), started_at: started }))
+  await wrapper.vm.load(true)
+  await tick(24 * 60 * 60 * 1000)
+  expect(logsApi.list).toHaveBeenCalledTimes(240)
+  await tick(60000)
+  expect(logsApi.list).toHaveBeenCalledTimes(240)
+  server[0].last_run_at = '2026-04-01T01:00:00Z'
+  await wrapper.vm.load(true)
+  await tick()
+  expect(logsApi.list).toHaveBeenCalledTimes(241)
 })

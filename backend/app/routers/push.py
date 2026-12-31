@@ -25,19 +25,19 @@ from ..schemas import (
     PushRecordOut,
     PushRecordPage,
 )
-from ..models import User
+from ..models import PushConfig, User
 from ..security import verify_password
 from ..services.auth_guard import lock_for_user, sensitive_limiter
 from ..push_drivers.base import DriverError
 from ..push_drivers.registry import driver_registry
+from ..async_utils import finish_before_cancel
 from ..services.push_pool import list_batches, list_records
 from ..services.auth_sessions import invalidate_all_sessions
 from ..services.push import (
     PushConfigError,
-    channel_specs,
     load_push_config,
     public_push_config,
-    save_push_config,
+    save_config_with_specs,
     load_unified_settings,
     save_unified_settings,
     send_test_notification,
@@ -103,15 +103,13 @@ async def update_push_config(
     context: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db),
 ) -> PushConfigOut:
-    specs = await asyncio.to_thread(channel_specs)
     try:
-        data = await save_push_config(
+        data, specs = await save_config_with_specs(
             db,
             payload.channel,
             payload.config,
             payload.title_template,
             payload.body_template,
-            specs=specs,
         )
     except PushConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -168,7 +166,7 @@ async def test_push() -> PushTestResponse:
         raise HTTPException(
             status_code=500, detail=f"推送测试失败：{type(exc).__name__}"
         ) from exc
-    sent = bool(result.get("sent"))
+    sent = result.get("sent") is True
     message = "测试消息已发送，请检查接收端" if sent else (
         result.get("error") or result.get("reason") or "测试消息发送失败"
     )
@@ -195,14 +193,11 @@ async def upload_push_driver(
 ) -> dict:
     data = await file.read()
     try:
-        record = await asyncio.to_thread(
-            driver_registry.install,
-            data,
-            filename=file.filename or "driver.py",
-            key=key,
-            name=name,
-            version=version,
-        )
+        async with driver_registry.mutation_lock:
+            record = await finish_before_cancel(asyncio.to_thread(
+                driver_registry.install, data,
+                filename=file.filename or "driver.py", key=key, name=name, version=version,
+            ))
     except DriverError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"message": "驱动已校验并热加载", "driver": record.public()}
@@ -213,9 +208,10 @@ async def rollback_push_driver(
     key: str, payload: DriverRollbackRequest
 ) -> dict:
     try:
-        record = await asyncio.to_thread(
-            driver_registry.rollback, key, payload.version
-        )
+        async with driver_registry.mutation_lock:
+            record = await finish_before_cancel(asyncio.to_thread(
+                driver_registry.rollback, key, payload.version
+            ))
     except DriverError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"message": f"驱动已回滚到 {record.version}", "driver": record.public()}
@@ -225,11 +221,19 @@ async def rollback_push_driver(
 async def delete_push_driver(
     key: str, db: AsyncSession = Depends(get_db)
 ) -> dict:
+    async with driver_registry.mutation_lock:
+        return await _delete_current_driver(key, db)
+
+
+async def _delete_current_driver(key: str, db: AsyncSession) -> dict:
     drivers = await driver_registry.list_drivers_async()
     if any(item["key"] == key and item["builtin"] for item in drivers):
         raise HTTPException(status_code=400, detail="内置驱动不可删除")
     if not any(item["key"] == key for item in drivers):
         raise HTTPException(status_code=404, detail="驱动不存在")
+    if db is not None:
+        # The route may have waited for a concurrent configuration commit.
+        await db.get(PushConfig, 1, populate_existing=True)
     try:
         config = await load_push_config(db)
     except PushConfigError as exc:
@@ -239,7 +243,12 @@ async def delete_push_driver(
             status_code=409,
             detail="该驱动仍是当前全局推送渠道，请先切换渠道再删除",
         )
-    await asyncio.to_thread(driver_registry.delete, key)
+    try:
+        cleaned = await finish_before_cancel(asyncio.to_thread(driver_registry.delete, key))
+    except DriverError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if not cleaned:
+        return {"message": "驱动已卸载，暂存目录待清理，请查看服务日志"}
     return {"message": "驱动已卸载并删除"}
 
 

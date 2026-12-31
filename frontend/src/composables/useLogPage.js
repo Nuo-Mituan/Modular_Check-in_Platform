@@ -7,11 +7,17 @@ export function useLogPage(fetchPage, pageSize, filters) {
   const loading = ref(false)
   const query = computed(() => ({ page: page.value, page_size: pageSize, ...filters() }))
   let latest = 0
+  let inFlight = null
+
+  function pollLogs() {
+    if (inFlight !== query.value) return loadLogs()
+  }
   let active = true
 
   async function loadLogs() {
     if (!active) return
     const params = query.value
+    inFlight = params
     const request = ++latest
     // A filter may already have changed before the control emits its change event.
     const current = () => active && request === latest && params === query.value
@@ -29,7 +35,10 @@ export function useLogPage(fetchPage, pageSize, filters) {
     } catch {
       // The HTTP layer reports errors. Leave the last successful page visible.
     } finally {
-      if (current()) loading.value = false
+      if (active && request === latest) {
+        inFlight = null
+        loading.value = false
+      }
     }
   }
 
@@ -39,5 +48,5 @@ export function useLogPage(fetchPage, pageSize, filters) {
   }
 
   onBeforeUnmount(() => { active = false })
-  return { logs, total, page, loading, loadLogs, reload, isActive: () => active }
+  return { logs, total, page, loading, loadLogs, pollLogs, reload, isActive: () => active }
 }

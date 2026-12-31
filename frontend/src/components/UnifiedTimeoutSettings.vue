@@ -10,6 +10,7 @@
       <el-switch
         v-model="enabledModel"
         :loading="saving"
+        :disabled="disabled || saving"
         active-text="开启兜底"
         inactive-text="不兜底"
         @change="save"
@@ -22,7 +23,7 @@
         format="HH:mm"
         value-format="HH:mm"
         :clearable="false"
-        :disabled="saving"
+        :disabled="disabled || saving"
         placeholder="23:30"
         @change="save"
       />
@@ -40,6 +41,7 @@ const props = defineProps({
   enabled: { type: Boolean, default: false },
   time: { type: String, default: '23:30' },
   saving: { type: Boolean, default: false },
+  disabled: { type: Boolean, default: false },
 })
 const emit = defineEmits(['update:enabled', 'update:time', 'save'])
 
@@ -49,6 +51,7 @@ watch(() => props.enabled, (value) => { enabledModel.value = value })
 watch(() => props.time, (value) => { timeModel.value = value })
 
 function save() {
+  if (props.disabled || props.saving) return
   timeModel.value ||= '23:30'
   emit('update:enabled', enabledModel.value)
   emit('update:time', timeModel.value)

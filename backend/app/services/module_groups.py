@@ -325,6 +325,24 @@ async def reset_execution_stats_for_module(
         _reset_execution_stats(group)
 
 
+@asynccontextmanager
+async def _group_name_write(db: AsyncSession) -> AsyncIterator[None]:
+    """The unique index arbitrates races after the friendly precheck."""
+    try:
+        yield
+    except IntegrityError as exc:
+        await db.rollback()
+        original = exc.orig
+        cause = getattr(original, "__cause__", None)
+        constraint = (getattr(original, "constraint_name", None)
+                      or getattr(cause, "constraint_name", None)
+                      or getattr(getattr(original, "diag", None), "constraint_name", None))
+        if (str(original) == "UNIQUE constraint failed: module_groups.name"
+                or constraint in {"ix_module_groups_name", "module_groups_name_key"}):
+            raise GroupValidationError("分组名称已存在") from exc
+        raise
+
+
 async def create_group(
     db: AsyncSession,
     *,
@@ -361,7 +379,8 @@ async def create_group(
         push_independent=push_independent,
     )
     db.add(group)
-    await db.commit()
+    async with _group_name_write(db):
+        await db.commit()
     await db.refresh(group)
     return await _load_group(db, group.id) or group
 
@@ -437,7 +456,7 @@ async def update_group(
         group.push_unified = push_unified
     if push_independent is not None:
         group.push_independent = push_independent
-    async with group_plan_lock(group_id):
+    async with group_plan_lock(group_id), _group_name_write(db):
         if schedule_changed:
             await db.execute(
                 update(ModuleGroupSchedule).where(
@@ -608,6 +627,7 @@ async def _send_group_push(
     details: str,
     push_unified: bool,
     push_independent: bool,
+    owner_created_at: datetime,
 ) -> None:
     from .push import send_independent_group
     from .push_pool import record_group_unified_result
@@ -616,6 +636,7 @@ async def _send_group_push(
         if push_unified:
             await record_group_unified_result(
                 group_id,
+                owner_created_at=owner_created_at,
                 cycle_id=cycle_id,
                 status=status,
                 message=message,
@@ -737,18 +758,20 @@ async def regenerate_and_refresh_group_schedule(
 
 
 async def _run_group_members(
-    members: list[tuple[ModuleGroupMember, Module]], *, scheduled: bool,
+    members: list[tuple[ModuleGroupMember, Module]], *, cycle_id: str | None,
     progress: GroupRun | None = None,
 ) -> int:
     """Members run silently. The group alone reports failures and the skipped tail."""
     from .execution import run_scheduled_result
 
     success = 0
-    trigger = TRIGGER_SCHEDULE if scheduled else TRIGGER_MANUAL
+    trigger = TRIGGER_SCHEDULE if cycle_id is not None else TRIGGER_MANUAL
     for _, module in members:
         if not module.enabled or module.load_error:
             break
-        result = await run_scheduled_result(module.id, suppress_push=True, trigger=trigger)
+        result = await run_scheduled_result(
+            module.id, suppress_push=True, trigger=trigger, cycle_id=cycle_id,
+        )
         if result is None or result.status != STATUS_SUCCESS:
             break
         success += 1
@@ -775,7 +798,9 @@ async def _execute_group_locked(
     if not members:
         logger.info("执行分组 %s 没有成员，跳过本次执行", group.name)
         return {"success": 0, "failed": 0}
-    success = await _run_group_members(members, scheduled=plan is not None, progress=progress)
+    success = await _run_group_members(
+        members, cycle_id=plan.period_start.isoformat() if plan else None, progress=progress,
+    )
     total = len(members)
     failed = total - success
     async with SessionLocal() as db:
@@ -795,6 +820,7 @@ async def _execute_group_locked(
         rate = round(success * 100 / total)
         await _send_group_push(
             group_id,
+            owner_created_at=current.created_at,
             cycle_id=plan.period_start.isoformat(),
             group_name=name,
             status="failed" if failed else "success",

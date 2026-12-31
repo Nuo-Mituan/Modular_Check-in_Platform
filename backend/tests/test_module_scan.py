@@ -112,11 +112,11 @@ async def test_scan_releases_failed_writer_before_rebuilding_session(sessions, m
     create = loader._create_or_get_module
     async with sessions() as original:
 
-        async def fail_after_first_insert(db, key, config):
+        async def fail_after_first_insert(db, key, config, **kwargs):
             if db is original and await db.scalar(select(Module.id)) is not None:
                 monkeypatch.setattr(db, "execute", AsyncMock(side_effect=RuntimeError("offline")))
                 raise loader.ModuleError("lookup failed")
-            return await create(db, key, config)
+            return await create(db, key, config, **kwargs)
 
         monkeypatch.setattr(loader, "_create_or_get_module", fail_after_first_insert)
         result = await loader.sync_modules(original)
@@ -318,7 +318,7 @@ async def test_pause_without_reading_bad_config_cancels_jobs_and_retry(
     async with sessions() as db:
         with monkeypatch.context() as mp:
             read = AsyncMock(side_effect=AssertionError("pause must not read the live config"))
-            mp.setattr(modules, "_live_config", read)
+            mp.setattr("app.services.module_update._live_config", read)
             paused = await modules.toggle_module(module_id, ToggleRequest(enabled=False), db)
             read.assert_not_awaited()
         assert not paused.enabled and not job_kinds(module_id)
@@ -549,3 +549,32 @@ async def test_retry_recovery_that_started_before_pause_cannot_restore_a_job(
             await modules.toggle_module(module_id, ToggleRequest(enabled=False), db)
         resume.set()
     assert not job_kinds(module_id)
+
+
+@pytest.mark.parametrize("count", [1, 24, 96])
+async def test_scan_select_count_is_batched(sessions, count):
+    from sqlalchemy import event
+
+    scanned = [loader.ScannedModule(key=f"m{i}", path=settings.modules_dir / f"m{i}",
+                                    config=loader.ModuleConfig(name=f"m{i}")) for i in range(count)]
+    engine = sessions.kw["bind"].sync_engine
+    statements = []
+
+    def record(_conn, _cursor, sql, *_):
+        if sql.lstrip().upper().startswith("SELECT"):
+            statements.append(sql)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        counts = []
+        for fresh in [True, False]:
+            statements.clear()
+            async with sessions() as db:
+                result = await loader._apply_scan(db, scanned, None)
+                assert result.added == (count if fresh else 0)
+                assert result.updated == (0 if fresh else count)
+                assert [row.key for row in result.modules] == [f"m{i}" for i in range(count)]
+            counts.append(len(statements))
+        assert counts == [2, 2], (count, counts)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)

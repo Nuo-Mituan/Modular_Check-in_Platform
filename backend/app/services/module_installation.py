@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -15,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..models import AppSetting, Module
 from ..module_loader import DatabaseUnavailableError, ScanPublication, SyncResult
+from .execution import module_operation_guard
 from .auth_sessions import invalidate_all_sessions
 from .module_directories import (
     DirectoryConflictError,
@@ -175,7 +177,9 @@ async def install_and_sync(
     failure: Exception | asyncio.CancelledError | None = None
     try:
         await finish_before_cancel(asyncio.to_thread(staged.extract, upload.file, archive))
-        async with directory_changes.mutation():
+        guard = (module_operation_guard(target.identity[0], busy_message="模块正在执行，请稍后再覆盖")
+                 if target.identity is not None else nullcontext())
+        async with guard, directory_changes.mutation():
             started = True
             try:
                 if await _resolve_target(db, archive.key) != target:

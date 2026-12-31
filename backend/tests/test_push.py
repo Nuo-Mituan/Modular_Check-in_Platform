@@ -101,6 +101,13 @@ def test_signature_helpers_do_not_leak_and_are_well_formed() -> None:
     )
     assert "timestamp=" in signed and "sign=" in signed
     assert "secret" not in signed
+    from urllib.parse import parse_qs, urlsplit
+    from app.services.push import _append_query
+
+    params = parse_qs(urlsplit(signed).query)
+    assert params["access_token"] == ["abc"]
+    assert params["sign"][0].endswith("=") and "%" not in params["sign"][0]
+    assert parse_qs(urlsplit(_append_query("https://example.org/", {"sign": "+/="})).query)["sign"] == ["+/="]
 
 
 @pytest.mark.asyncio

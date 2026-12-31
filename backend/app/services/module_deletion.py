@@ -4,21 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+from functools import partial
 import shutil
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from sqlalchemy import delete, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..config import settings
-from ..models import Module, ModuleGroup, ModuleGroupMember, ModuleSchedule, PushBatch, PushPool
+from ..models import AppSetting, Module, ModuleGroup, ModuleGroupMember, ModuleSchedule, PushBatch, PushPool
 from ..module_loader import ModuleConfigError, get_module_physical_path
 from . import module_groups
 from .chrome_sync import delete_module_sync, invalidate_module_support
 from .maintenance import delete_execution_history
-from .module_directories import require_exclusive_directory
+from .module_directories import directory_changes, finish_before_cancel, require_exclusive_directory
 from .module_retries import cancel_retry
 from .push_pool import detach_group_placeholders_for_module
 from .push_state import _refresh_batch_counts, invalidate_report_time, plan_is_frozen
@@ -28,12 +31,12 @@ logger = logging.getLogger(__name__)
 
 
 class ModuleDeletionError(RuntimeError):
-    """The delete did not commit."""
+    """The deletion failed or requires recovery."""
 
 
 @dataclass(frozen=True)
 class CommittedDeletion:
-    trash_path: Path | None
+    cleaned: bool
     cancelled: asyncio.CancelledError | None
 
 
@@ -72,64 +75,144 @@ async def _remove_rows(db: AsyncSession, module: Module) -> None:
             await invalidate_report_time(db, batch.cycle_id)
 
 
+_DELETE_PREFIX = "module-delete:"
+_TRASH = re.compile(r"\.trash-v2-([0-9a-f]{32})-([0-9]+)-([0-9]{20})-([a-zA-Z0-9][a-zA-Z0-9_-]{0,79})")
+
+
+def _stage_path(module: Module, physical: Path, token: str) -> Path:
+    # One rename records the operation, original owner and physical directory.
+    stamp = module.created_at.strftime("%Y%m%d%H%M%S%f")
+    return physical.with_name(f".trash-v2-{token}-{module.id}-{stamp}-{physical.name}")
+
+
+def _restore(staged: Path, physical: Path) -> None:
+    if not staged.exists():
+        return
+    if physical.exists() or physical.is_symlink() or staged.is_symlink():
+        raise ModuleDeletionError("模块目录已变更，保留删除暂存目录供核对")
+    staged.rename(physical)
+
+
+async def _cleanup_committed(
+    sessions: async_sessionmaker[AsyncSession], marker: str, staged: Path | None,
+) -> bool:
+    try:
+        if staged is not None:
+            try:
+                await asyncio.to_thread(shutil.rmtree, staged)
+            except FileNotFoundError:
+                pass
+        async with sessions.begin() as db:
+            await db.execute(delete(AppSetting).where(AppSetting.key == marker))
+        return True
+    except (OSError, SQLAlchemyError):
+        logger.exception("删除已提交，待启动时清理暂存目录或标记：%s", marker)
+        return False
+
+
+async def _recover_one(
+    sessions: async_sessionmaker[AsyncSession], marker: str, staged: Path | None,
+) -> bool:
+    """Use a new transaction after a lost acknowledgement or process restart."""
+    async with sessions() as db:
+        receipt = await db.get(AppSetting, marker)
+        if receipt is not None:
+            if staged is not None and receipt.value != staged.name:
+                raise ModuleDeletionError("删除确认记录与暂存目录不匹配")
+        elif staged is not None:
+            match = _TRASH.fullmatch(staged.name)
+            if match is None:
+                raise ModuleDeletionError("无法识别删除暂存目录")
+            token, owner, _, directory = match.groups()
+            module = await db.get(Module, int(owner))
+            physical = staged.parent / directory
+            if (module is None or (module.directory_name or module.key) != directory
+                    or _stage_path(module, physical, token) != staged):
+                raise ModuleDeletionError("模块身份已变更，保留删除暂存目录供核对")
+            await asyncio.to_thread(_restore, staged, physical)
+    if receipt is None:
+        return False
+    await _cleanup_committed(sessions, marker, staged)
+    return True
+
+
+async def recover_module_deletions(db: AsyncSession) -> None:
+    """Ignore unrelated hidden directories and unidentifiable legacy names."""
+    sessions = async_sessionmaker(bind=db.bind)
+    async with directory_changes.mutation():
+        stages = await asyncio.to_thread(lambda: list(settings.modules_dir.glob(".trash-v2-*")))
+        pending: dict[str, Path | None] = {
+            key: None for key in await db.scalars(select(AppSetting.key).where(
+                AppSetting.key.startswith(_DELETE_PREFIX, autoescape=True)
+            )) if re.fullmatch("[0-9a-f]{32}", key.removeprefix(_DELETE_PREFIX))
+        }
+        for staged in stages:
+            match = _TRASH.fullmatch(staged.name)
+            if match is not None:
+                pending[_DELETE_PREFIX + match[1]] = staged
+        for marker, path in pending.items():
+            await finish_before_cancel(_recover_one(sessions, marker, path))
+
+
 async def delete_module_data(
-    db: AsyncSession,
-    module: Module,
-    *,
-    delete_files: bool,
+    db: AsyncSession, module: Module, *, delete_files: bool,
 ) -> CommittedDeletion:
-    """Roll back on failure. Once COMMIT starts, wait for its actual outcome."""
-    key = module.key
+    """The caller holds operation, plan and directory locks through resolution."""
+    key, token = module.key, uuid.uuid4().hex
+    marker = _DELETE_PREFIX + token
     physical = None
     if delete_files:
         await require_exclusive_directory(db, key, module.directory_name or key)
         physical = await asyncio.to_thread(_deletion_directory, module)
-    trash_path: Path | None = None
+    staged = _stage_path(module, physical, token) if physical is not None else None
+    sessions = async_sessionmaker(bind=db.bind)
+    committed = cleaned = False
     cancelled = None
+
+    async def settle(error: BaseException | None) -> None:
+        nonlocal committed, cleaned
+        if error is None:
+            try:
+                await db.commit()
+            except (Exception, asyncio.CancelledError) as exc:
+                error = exc
+            else:
+                committed = True
+                cleaned = await _cleanup_committed(sessions, marker, staged)
+        if not committed:
+            recover = partial(_recover_one, sessions, marker, staged)
+            try:
+                try:
+                    await db.rollback()
+                except SQLAlchemyError:
+                    await db.invalidate()
+                committed = await recover()
+            except (OSError, SQLAlchemyError, ModuleDeletionError) as exc:
+                directory_changes.defer_recovery(recover)
+                raise ModuleDeletionError("无法确认删除结果，已保留暂存目录等待恢复") from exc
+            if not committed:
+                if isinstance(error, (asyncio.CancelledError, ModuleDeletionError)):
+                    raise error
+                raise ModuleDeletionError("数据库删除失败，模块目录已保留") from error
+            cleaned = staged is None or not await asyncio.to_thread(staged.exists)
+            logger.warning("模块删除已提交，已通过独立会话确认：%s", key)
+        invalidate_module_support(key)
+
+    failure = None
     try:
         await _remove_rows(db, module)
-        if physical is not None:
-            staged = physical.parent / f".trash-{key}-{uuid.uuid4().hex[:8]}"
-            move = asyncio.create_task(asyncio.to_thread(physical.rename, staged))
+        db.add(AppSetting(key=marker, value=staged.name if staged else "record"))
+        if physical is not None and staged is not None:
             try:
-                trash_path = await asyncio.shield(move)
-            except asyncio.CancelledError:
-                # The worker can still complete rename after the request stops.
-                trash_path = await move
-                raise
+                await finish_before_cancel(asyncio.to_thread(physical.rename, staged))
             except OSError as exc:
                 raise ModuleDeletionError("无法移动模块目录，删除已取消") from exc
-        commit = asyncio.create_task(db.commit())
-        try:
-            await asyncio.shield(commit)
-        except asyncio.CancelledError as exc:
-            await commit
-            cancelled = exc  # propagate only after post-commit cleanup
     except (Exception, asyncio.CancelledError) as exc:
-        try:
-            await db.rollback()
-        finally:
-            if trash_path is not None and physical is not None:
-                try:
-                    await asyncio.to_thread(trash_path.rename, physical)
-                except OSError as restore_error:
-                    logger.exception("数据库删除失败且无法恢复模块目录：%s", trash_path)
-                    raise ModuleDeletionError(
-                        "数据库删除失败，模块目录需手动恢复，请查看服务日志"
-                    ) from restore_error
-        if isinstance(exc, (ModuleDeletionError, asyncio.CancelledError)):
+        failure = exc
+    try:
+        await finish_before_cancel(settle(failure))
+    except asyncio.CancelledError as exc:
+        if not committed:
             raise
-        raise ModuleDeletionError("数据库删除失败，模块目录已保留") from exc
-
-    invalidate_module_support(key)
-    return CommittedDeletion(trash_path, cancelled)
-
-
-async def clean_staged_directory(trash_path: Path | None) -> bool:
-    if trash_path is not None:
-        try:
-            await asyncio.to_thread(shutil.rmtree, trash_path)
-        except OSError:
-            logger.exception("模块数据库已删除，但物理目录清理失败：%s", trash_path)
-            return False
-    return True
+        cancelled = exc
+    return CommittedDeletion(cleaned, cancelled)

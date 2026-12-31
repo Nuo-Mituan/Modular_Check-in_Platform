@@ -159,3 +159,28 @@ it('自动刷新、测试执行筛选和换页交错时只更新新页，卸载�
   }
   expect(requests).toHaveLength(4)
 })
+
+
+it('10 秒轮询遇到 12 秒请求时保留在途结果，完成后继续刷新', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  const { wrapper, vm, requests } = mountLogs(LogsView, '/logs')
+  try {
+    vm.autoRefresh = true
+    await flushPromises()
+    vi.advanceTimersByTime(12000)
+    expect(requests).toHaveLength(1)
+    requests[0].resolve(response('慢查询'))
+    await flushPromises()
+    expect(vm.logs).toEqual([{ text: '慢查询' }])
+    expect(vm.loading).toBe(false)
+    vi.advanceTimersByTime(20000)
+    expect(requests).toHaveLength(2)
+    requests[1].resolve(response('下一次刷新'))
+    await flushPromises()
+    expect(vm.logs).toEqual([{ text: '下一次刷新' }])
+    expect(vm.loading).toBe(false)
+  } finally {
+    wrapper.unmount()
+    vi.useRealTimers()
+  }
+})

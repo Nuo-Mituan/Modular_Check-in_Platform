@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
+from ..async_utils import finish_before_cancel as finish_before_cancel
 from ..config import settings
 from ..models import Module
 from .lock_registry import KeyLockRegistry
@@ -54,23 +54,6 @@ class DirectoryChanges:
 
 
 directory_changes = DirectoryChanges()
-
-
-async def finish_before_cancel[T](operation: Coroutine[Any, Any, T]) -> T:
-    """Never race rollback or file cleanup against an in-flight worker or COMMIT."""
-    task = asyncio.create_task(operation)
-    cancelled = None
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as exc:
-            cancelled = exc
-        except Exception:
-            # Read the result below so a concurrent cancellation is not lost.
-            break
-    if cancelled is not None:
-        raise cancelled from (None if task.cancelled() else task.exception())
-    return task.result()
 
 
 def owns_directory(directory: str) -> ColumnElement[bool]:

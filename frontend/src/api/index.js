@@ -16,7 +16,9 @@ export const modulesApi = {
   update: (id, payload) => http.put(`/modules/${id}`, payload),
   toggle: (id, enabled) => http.patch(`/modules/${id}/enabled`, { enabled }),
   run: (id) => http.post(`/modules/${id}/run`),
-  remove: (id) => http.delete(`/modules/${id}`),
+  remove: (id, target) => http.delete(`/modules/${id}`, {
+    params: { expected_key: target?.key, expected_created_at: target?.created_at },
+  }),
   scan: () => http.post('/modules/scan'),
   upload: (formData, overwrite = false) =>
     http.post('/modules/upload', formData, {

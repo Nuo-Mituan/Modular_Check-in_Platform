@@ -307,11 +307,11 @@
               <el-icon><View /></el-icon>
               显示凭据
             </el-button>
-            <el-button :loading="testingPush" :disabled="pushForm.channel === 'none'" @click="testPush">
+            <el-button :loading="testingPush" :disabled="savingPush || pushForm.channel === 'none'" @click="testPush">
               <el-icon><Promotion /></el-icon>
               发送测试
             </el-button>
-            <el-button type="primary" :loading="savingPush" @click="savePush">
+            <el-button type="primary" :loading="savingPush" :disabled="testingPush" @click="savePush">
               <el-icon v-if="!savingPush"><Select /></el-icon>
               保存推送配置
             </el-button>
@@ -618,31 +618,55 @@ function validatePush() {
   return true
 }
 
-async function savePush(showSuccess = true) {
-  if (!validatePush()) return false
-  savingPush.value = true
+function pushSnapshot() {
+  return {
+    channel: pushForm.channel,
+    config: Object.fromEntries(activeFields.value.map(field => [field.key, pushForm.config[field.key] ?? ''])),
+    title_template: pushForm.title_template,
+    body_template: pushForm.body_template,
+  }
+}
+
+function mergeSavedPush(submitted, saved) {
+  if (pushForm.channel !== submitted.channel || saved.channel !== submitted.channel) return
+  for (const [key, value] of Object.entries(submitted.config)) {
+    if ((pushForm.config[key] ?? '') === value) pushForm.config[key] = saved.config?.[key] ?? ''
+  }
+  for (const field of ['title_template', 'body_template']) {
+    if (pushForm[field] === submitted[field]) pushForm[field] = saved[field]
+  }
+}
+
+async function submitPush(test) {
+  if (savingPush.value || testingPush.value || !validatePush()) return false
+  const busy = test ? testingPush : savingPush
+  busy.value = true
   try {
-    const config = {}
-    for (const field of activeFields.value) {
-      config[field.key] = pushForm.config[field.key] || ''
+    const submitted = pushSnapshot()
+    const saved = await pushApi.saveConfig(submitted)
+    mergeSavedPush(submitted, saved)
+    if (!test) {
+      ElMessage.success('推送配置已保存')
+      return true
     }
-    const saved = await pushApi.saveConfig({
-      channel: pushForm.channel,
-      config,
-      title_template: pushForm.title_template,
-      body_template: pushForm.body_template,
-    })
-    pushForm.channel = saved.channel
-    pushForm.config = { ...(saved.config || {}) }
-    pushForm.title_template = saved.title_template
-    pushForm.body_template = saved.body_template
-    if (showSuccess) ElMessage.success('推送配置已保存')
-    return true
+    const result = await pushApi.test()
+    if (result.sent === true) ElMessage.success(result.message || '测试消息已发送')
+    else ElMessage.error(result.message || '测试消息发送失败')
+    return result.sent === true
   } catch {
+    // The HTTP layer reports save and test errors.
     return false
   } finally {
-    savingPush.value = false
+    busy.value = false
   }
+}
+
+function savePush() {
+  return submitPush(false)
+}
+
+function testPush() {
+  if (pushForm.channel !== 'none') return submitPush(true)
 }
 
 async function logoutAllSessions() {
@@ -696,23 +720,6 @@ async function revealPushSecrets() {
     ElMessage.success('推送凭据已临时显示')
   } catch {
     // HTTP layer displays validation / password errors.
-  }
-}
-
-async function testPush() {
-  if (!(await savePush(false))) return
-  testingPush.value = true
-  try {
-    const result = await pushApi.test()
-    if (result.sent) {
-      ElMessage.success(result.message || '测试消息已发送')
-    } else {
-      ElMessage.error(result.message || '测试消息发送失败')
-    }
-  } catch {
-    // HTTP layer reports errors.
-  } finally {
-    testingPush.value = false
   }
 }
 

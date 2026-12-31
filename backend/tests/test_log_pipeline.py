@@ -297,3 +297,120 @@ async def test_retention_snapshot_precedes_flush_and_excludes_late_finish(
     assert [row["text"] for row in await store.read_execution_async(2)] == ["running"]
     assert await maintenance.purge_old_logs(1) == (1, 0)
     assert await store.read_execution_async(2) == []
+
+
+@pytest.mark.parametrize("renew", [False, True])
+async def test_live_stream_releases_auth_connection_before_first_event(sessions, renew, monkeypatch):
+    from app.models import User, AuthSession
+    from app.services import auth_sessions
+
+    now = utcnow()
+    sid = auth_sessions.new_session_id()
+    prior = now - timedelta(hours=1) if renew else now
+    monkeypatch.setattr(settings, "session_renew_interval_seconds", 300)
+    async with sessions.begin() as db:
+        db.add(User(id=1, username="test", password_hash="unused"))
+        await db.flush()
+        db.add(AuthSession(user_id=1, session_hash=auth_sessions.hash_session_id(sid),
+                           expires_at=now + timedelta(hours=2), last_renewed_at=prior))
+        db.add(_log(1, status="running"))
+    logs.hub.begin(1)
+    store = logs.ring_log
+    store.append_execution(module_key="m", log_id=1, text="hello", block=False)
+    await store.flush_async()
+
+    async def database():
+        async with sessions() as db:
+            yield db
+
+    app = FastAPI()
+    app.include_router(logs.router)
+    app.dependency_overrides[logs.get_db] = database
+    cookie = auth_sessions.encode_cookie(auth_sessions.new_payload(1, sid))
+    pool = sessions.kw["bind"].pool
+    baseline = pool.checkedout()
+    started, resume = asyncio.Event(), asyncio.Event()
+    headers = []
+
+    async def send(msg):
+        if msg["type"] == "http.response.start":
+            assert msg["status"] == 200
+            headers.extend(msg["headers"])
+        elif msg.get("body") and not started.is_set():
+            started.set()
+            await resume.wait()
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "method": "GET", "path": "/logs/1/stream", "query_string": b"",
+        "headers": [(b"cookie", f"{auth_sessions.COOKIE_NAME}={cookie}".encode())],
+    }
+    task = asyncio.create_task(app(scope, receive, send))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        assert logs.hub.active_streams() == 1
+        assert pool.checkedout() == baseline
+        assert any(key == b"set-cookie" for key, _ in headers) is renew
+    finally:
+        logs.hub.finish(1, "success", "ok", 2)
+        resume.set()
+        await asyncio.wait_for(task, 3)
+    assert pool.checkedout() == baseline and logs.hub.active_streams() == 0
+    async with sessions() as db:
+        assert ((await db.scalar(select(AuthSession))).last_renewed_at > prior) is renew
+
+
+async def test_concurrent_capture_orders_live_stream_and_replay(sessions, monkeypatch):
+    import threading
+    from app.services import capture
+
+    store, hub = logs.ring_log, logs.hub
+    monkeypatch.setattr(capture, "ring_log", store)
+    hub.begin(1)
+    hub.bind_loop()
+    output = capture.OutputCapture(hub, 1, max_chars=11, module_key="m")
+    first, second, release = threading.Event(), threading.Event(), threading.Event()
+    append = store.append_execution
+
+    def delayed(**kwargs):
+        assert kwargs["block"] is False
+        seq = append(**kwargs)
+        if kwargs["text"] == "first":
+            first.set()
+            assert release.wait(4)
+        return seq
+
+    def write_second():
+        second.set()
+        output.write("second!")
+
+    monkeypatch.setattr(store, "append_execution", delayed)
+    live = logs._event_stream(1, Request({"type": "http"}), logs._LogSnapshot("running", None, None, ""), 0)
+    pending = asyncio.create_task(anext(live))
+    async with asyncio.timeout(5):
+        while hub.active_streams() == 0:
+            await asyncio.sleep(0)
+        task = asyncio.create_task(asyncio.to_thread(output.write, "first"))
+        assert await asyncio.to_thread(first.wait, 3)
+        other = asyncio.create_task(asyncio.to_thread(write_second))
+        try:
+            assert await asyncio.to_thread(second.wait, 3)
+            await asyncio.wait([other], timeout=0.08)
+        finally:
+            release.set()
+        await asyncio.gather(task, other)
+        await store.flush_async()
+        hub.finish(1, "success", "ok", 5)
+        frames = [await pending] + [item async for item in live]
+    chunks = _payloads("".join(frames))
+    assert [item["text"] for item in chunks[:-1]] == ["first", "second", "\n[日志输出超过上限，后续内容已截断]\n"]
+    assert sum("event: done" in item for item in frames) == 1
+    saved = await asyncio.to_thread(store.read_execution, 1, 0)
+    assert [r["seq"] for r in saved] == [item["seq"] for item in chunks[:-1]]
+    assert output.last_seq == saved[-1]["seq"]
+    assert "".join(row["text"] for row in saved) == output.getvalue()
+    replay = logs._event_stream(1, Request({"type": "http"}), logs._LogSnapshot("success", "ok", 5, ""), saved[0]["seq"])
+    assert _payloads("".join([item async for item in replay])) == chunks[1:]
