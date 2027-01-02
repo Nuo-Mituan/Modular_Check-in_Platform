@@ -25,11 +25,12 @@ from datetime import date, datetime, time, timedelta, timezone
 
 from sqlalchemy import select
 
-from apscheduler.executors.asyncio import AsyncIOExecutor
+from apscheduler.executors.base import BaseExecutor, run_coroutine_job, run_job
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
+from apscheduler.util import iscoroutinefunction_partial
 
 from ..config import settings
 from ..database import SessionLocal
@@ -77,11 +78,51 @@ UNIFIED_SWEEP_JOB_ID = "system:unified-batch-sweep"
 UNIFIED_SWEEP_MAX_IDLE = timedelta(minutes=5)
 
 
-class _JobExecutor(AsyncIOExecutor):
-    """Expose the APScheduler 3 executor's in-flight jobs without wrapping callbacks."""
+class _JobExecutor(BaseExecutor):
+    """Track submitted jobs using APScheduler's executor extension points."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._inflight: set[asyncio.Future[Any]] = set()
+        self._logger_name = "apscheduler.executors.default"
+
+    def start(self, scheduler, alias) -> None:
+        super().start(scheduler, alias)
+        self._logger_name = f"apscheduler.executors.{alias}"
+
+    def _do_submit_job(self, job, run_times) -> None:
+        loop = asyncio.get_running_loop()
+        # This application registers all jobs in APScheduler's default job store.
+        jobstore_alias = "default"
+        future: asyncio.Future[Any]
+        if iscoroutinefunction_partial(job.func):
+            future = loop.create_task(
+                run_coroutine_job(job, jobstore_alias, run_times, self._logger_name)
+            )
+        else:
+            future = loop.run_in_executor(
+                None, run_job, job, jobstore_alias, run_times, self._logger_name
+            )
+        self._inflight.add(future)
+
+        def completed(task: asyncio.Future[Any]) -> None:
+            self._inflight.discard(task)
+            try:
+                events = task.result()
+            except BaseException as exc:
+                self._run_job_error(job.id, exc, exc.__traceback__)
+            else:
+                self._run_job_success(job.id, events)
+
+        future.add_done_callback(completed)
 
     def pending(self) -> tuple[asyncio.Future[Any], ...]:
-        return tuple(self._pending_futures)
+        return tuple(self._inflight)
+
+    def shutdown(self, wait: bool = True) -> None:
+        for future in self.pending():
+            if not future.done():
+                future.cancel()
 
 
 class SchedulerService:

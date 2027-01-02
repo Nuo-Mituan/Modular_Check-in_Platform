@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -308,6 +309,84 @@ async def test_stop_scheduler_waits_for_real_job_cleanup(monkeypatch):
         await asyncio.wait_for(started.wait(), 2)
         await main._stop_scheduler()
         assert finished.is_set() and service.scheduler is None
+    finally:
+        service.shutdown()
+
+
+async def test_executor_tracks_queued_submission_before_shutdown_and_releases_it(monkeypatch):
+    from app import main
+    from app.services.scheduler import SchedulerService
+    from apscheduler.triggers.date import DateTrigger
+
+    service = SchedulerService()
+    monkeypatch.setattr(main, "scheduler_service", service)
+    started = asyncio.Event()
+
+    async def work():
+        started.set()
+        await asyncio.Event().wait()
+
+    service.start(paused=True)
+    try:
+        assert service.scheduler is not None and service._executor is not None
+        job = service.scheduler.add_job(
+            work, trigger=DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(minutes=1)),
+            id="test:queued-cleanup", max_instances=1,
+        )
+        executor = service._executor
+        executor.submit_job(job, [datetime.now(timezone.utc)])
+
+        # create_task() has not entered the coroutine yet. Shutdown must still
+        # snapshot this accepted submission before its first event-loop turn.
+        (submitted,) = executor.pending()
+        assert not started.is_set() and not submitted.done()
+        pending = service.shutdown()
+
+        assert pending == (submitted,)
+        await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 2)
+        await asyncio.sleep(0)
+        assert submitted.done()
+        assert executor.pending() == ()
+    finally:
+        service.shutdown()
+
+
+async def test_executor_runs_sync_job_in_worker_and_releases_instance_slot():
+    import threading
+    from apscheduler.executors.base import MaxInstancesReachedError
+    from apscheduler.triggers.date import DateTrigger
+    from app.services.scheduler import SchedulerService
+
+    service = SchedulerService()
+    service.start(paused=True)
+    try:
+        assert service.scheduler is not None and service._executor is not None
+        loop_thread = threading.get_ident()
+        worker_threads = []
+
+        def work():
+            worker_threads.append(threading.get_ident())
+
+        job = service.scheduler.add_job(
+            work, trigger=DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(minutes=1)),
+            id="test:sync-slot", max_instances=1,
+        )
+        executor = service._executor
+        executor.submit_job(job, [datetime.now(timezone.utc)])
+        (first,) = executor.pending()
+        with pytest.raises(MaxInstancesReachedError):
+            executor.submit_job(job, [datetime.now(timezone.utc)])
+
+        await first
+        await asyncio.sleep(0)
+        assert executor.pending() == ()
+        assert len(worker_threads) == 1 and worker_threads[0] != loop_thread
+
+        executor.submit_job(job, [datetime.now(timezone.utc)])
+        (second,) = executor.pending()
+        await second
+        await asyncio.sleep(0)
+        assert executor.pending() == () and len(worker_threads) == 2
     finally:
         service.shutdown()
 

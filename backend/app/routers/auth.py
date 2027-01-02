@@ -82,7 +82,8 @@ async def _login_record_failure(user_id: int | None, ip: str | None) -> None:
         await login_ip_limiter.record_failure(_ip_key(ip))
 
 
-async def _login_reset(user_id: int, ip: str | None) -> None:
+async def _login_reset(user_id: int) -> None:
+    # Known-user failures are keyed by user ID; IP buckets track unknown names separately.
     await login_user_limiter.reset(user_id)
 
 
@@ -150,7 +151,7 @@ async def login(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="用户名或密码错误",
         )
-    await _login_reset(user.id, ip)
+    await _login_reset(user.id)
 
     now = datetime.now(timezone.utc)
     await db.execute(
